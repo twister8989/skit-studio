@@ -1,0 +1,41 @@
+namespace capture
+
+priv const CAM: str = "# cameras\n3 SIMPLE_PINHOLE 800 600 300 400 300\n"
+priv const IMG: str = "# images\n9 1 0 0 0 -1 0 0 3 second.jpg\n1 2 41\n1 1 0 0 0 0 0 0 3 first.jpg\n\n"
+priv const PTS: str = "# cloud\n41 1 0 2 255 63 31 0.3\n42 1.001 0 2 0 4 8 0.2\n43 0 1 9999 0 4 8 2\n44 0 0 2 0 0 1 0.1\n45 0 1 1 0 0 1 9.2\n"
+
+test "sparse survey scales positions, skips empty observations, quality filters and reloads" {
+    let o = options(["src","dst","--distance","41","44","2"])?
+    let d = import_model(CAM,IMG,PTS,o)?
+    assert d.objects.len() == 6
+    assert d.objects[2].name == "View 1"
+    assert std.f32.abs(d.objects[2].fov-90.0) < 0.0001
+    assert d.objects[3].pos == studio.v3(2.0,0.0,0.0)
+    assert d.objects[4].pos == studio.v3(2.0,0.0,-4.0)
+    assert d.objects[4].color == 0xff3f1f
+    assert d.objects[5].name == "Point 44"
+    let text = ""
+    studio.put_doc(mut text,d)
+    assert studio.read_doc(text)? == d
+}
+
+test "nonidentity reference rotation, shifted origin and caps" {
+    let img = "2 0 0 1 0 0 0 2 3 ref.jpg\n\n5 1 0 0 0 0 0 0 3 other.jpg\n\n"
+    let pts = "5 2 1 -1 20 30 40 0\n6 1 1 1 10 20 10 0\n"
+    let d = import_model(CAM,img,pts,Options { limit:1 })?
+    assert d.objects.len() == 5
+    assert d.objects[4].pos == studio.v3(-2.0,-1.0,-3.0)
+    assert d.objects[3].pos == studio.v3(0.0,0.0,-2.0)
+    assert studio.turn_quat(d.objects[3].turn).mul_vec3(math.Vec3.Z).z < -0.999
+    let single = import_model(CAM,img,pts,Options { cameras:1 })?
+    assert single.objects.len() == 5 && single.objects[3].kind == .Shape
+}
+
+test "bad controls, invalid models and stale anchors reject" {
+    assert (try options(["src","dst"])).is_err()
+    assert (try options(["src","dst","--scale","nan"])).is_err()
+    assert (try options(["src","dst","--scale","1","--points","8193"])).is_err()
+    assert (try import_model(CAM,IMG,PTS,Options { anchors:.Some((41,99)) })).is_err()
+    assert (try import_model(CAM,IMG,"1 0 0 1 300 0 0 0",Options {})).is_err()
+    assert (try import_model(CAM,"1 0 0 0 0 0 0 0 3 ref.jpg",PTS,Options {})).is_err()
+}

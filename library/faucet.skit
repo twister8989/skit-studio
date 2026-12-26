@@ -1,0 +1,12 @@
+{"part":{"name":"Faucet","kind":"model","about":"Single lever mixer with arched chrome spout and ceramic hot and cold marks","tags":["kitchen","sink","tap","water","plumbing","chrome"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0933,0.383,0.2441],"count":9},"skit":1,"name":"Faucet","next":11,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Faucet","kind":"group"},
+{"id":2,"name":"Faucet body","kind":"group","parent":1,"pos":[-0.012727944,-0.0,0.0027452447],"scale":[0.99827015,0.99827015,0.99827015]},
+{"id":3,"name":"Faucet collar","kind":"shape","shape":"lathe","profile":[[0,0],[0.034,0],[0.034,0.006],[0.031,0.009],[0.025,0.01],[0.025,0.157],[0.022,0.163],[0,0.163]],"sides":32,"parent":2,"pos":[0,0,-0.091],"size":[0.068,0.163,0.068],"center":[0,0.0815,0],"color":"#9ca4a5","rough":0.19,"metal":0.91},
+{"id":4,"name":"Faucet swan neck","kind":"shape","shape":"sweep","path":[[0,0.152,0],[0,0.256,0],[0,0.318,0.013],[0,0.357,0.05],[0,0.368,0.102],[0,0.35,0.16],[0,0.314,0.183],[0,0.262,0.189]],"thick":0.031,"sides":12,"curve":true,"parent":2,"pos":[0,0,-0.091],"size":[0.031000007,0.23186126,0.22091596],"center":[0,0.26773304,0.09399503],"color":"#bcc6ca","rough":0.16,"metal":0.94},
+{"id":5,"name":"Faucet aerator","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004}],"parent":2,"pos":[0,0.241,0.098],"size":[0.042,0.051,0.042],"color":"#837e74","rough":0.23,"metal":0.75},
+{"id":6,"name":"Faucet seal","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.22,0.098],"size":[0.043,0.004,0.043],"color":"#353534"},
+{"id":7,"name":"Faucet cartridge","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004}],"parent":2,"pos":[0.03,0.076,-0.091],"turn":[0,0,90],"size":[0.047,0.056,0.047],"color":"#959fa0","rough":0.26,"metal":0.94},
+{"id":8,"name":"Faucet lever","kind":"shape","shape":"cylinder","steps":[{"bevel":0.005}],"parent":2,"pos":[0.052,0.125,-0.091],"size":[0.013,0.111,0.013],"color":"#cfd3d1","rough":0.22,"metal":0.85},
+{"id":9,"name":"Faucet red","kind":"shape","shape":"ball","parent":2,"pos":[0.047,0.079,-0.067],"size":[0.007,0.007,0.004],"color":"#b34131"},
+{"id":10,"name":"Faucet blue","kind":"shape","shape":"ball","parent":2,"pos":[0.056,0.079,-0.067],"size":[0.007,0.007,0.004],"color":"#20829f"}
+]}

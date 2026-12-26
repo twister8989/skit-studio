@@ -1,0 +1,81 @@
+namespace studio
+
+test "spline reproduces cubic motion on irregular times and replays with its undo" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Dolly","shape":"camera"},
+        {"op":"key","object":"Dolly","time":0,"pos.x":0},
+        {"op":"key","object":"Dolly","time":0.25,"pos.x":0.015625},
+        {"op":"key","object":"Dolly","time":1,"pos.x":1},
+        {"op":"key","object":"Dolly","time":2,"pos.x":8}
+    ]"#,"a",0,false)?
+    let before = s.doc.clone()
+    let cmd = r#"{"op":"spline","object":"Dolly","channel":"pos","start_rate":0,"end_rate":12}"#
+    let _ = s.run_json(cmd,"a",0,true)?
+    assert s.doc == before
+    let cmds = s.run_json(cmd,"a",0,false)?
+    assert cmds.len() == 4
+    for i in 0..83 {
+        let t = i.to_f32() / 41.0
+        assert std.f32.abs(s.doc.objects[0].pose(t).pos.x - t*t*t) < 0.00001
+    }
+    let after = s.doc.clone()
+    let saved = ""
+    put_doc(mut saved,after)
+    assert read_doc(saved)? == after
+    assert s.run_json(cmd,"a",0,false)?.len() == 0
+    assert s.undo() && s.doc == before
+    assert s.redo() && s.doc == after
+    assert s.undo()
+    let log = "["
+    for i in 0..cmds.len() {
+        if i > 0 { log.push(",") }
+        put_cmd(mut log,cmds[i])
+    }
+    log.push("]")
+    let _ = s.run_json(log,"a",0,false)?
+    assert s.doc == after
+}
+
+test "spline isolates cuts, preserves multiple revolutions and splits at rest" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Roll","shape":"group"},
+        {"op":"key","object":"Roll","time":0,"turn.z":0},
+        {"op":"key","object":"Roll","time":1,"turn.z":720,"ease":"hold"},
+        {"op":"key","object":"Roll","time":1.005,"turn.z":-720},
+        {"op":"key","object":"Roll","time":2.005,"turn.z":-360,"ease":"rest"},
+        {"op":"key","object":"Roll","time":3.005,"turn.z":-360},
+        {"op":"key","object":"Roll","time":4.005,"turn.z":0},
+        {"op":"spline","object":"Roll"}
+    ]"#,"a",0,false)?
+    let tr = s.doc.objects[0].tracks[0]
+    assert tr.at(0.25) == 180.0 && tr.at(1.003) == 720.0
+    assert tr.keys[1].ease == .Hold && tr.keys[1].tangent == .Some(720.0)
+    assert std.f32.abs((tr.keys[2].tangent ?? 0.0) - 540.0) < 0.0001 && tr.keys[3].tangent == .Some(0.0)
+    assert tr.at(2.95) == -360.0 && tr.keys[4].tangent == .Some(0.0)
+    let _ = s.run_json(r#"{"op":"shift","object":"Roll","stretch":2}"#,"a",0,false)?
+    assert s.doc.objects[0].tracks[0].keys[1].tangent == .Some(360.0)
+    assert s.doc.objects[0].pose(0.5).turn.z == 180.0
+}
+
+test "spline refuses invalid controls atomically and stays within selected channels" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Head","shape":"group"},
+        {"op":"key","object":"Head","time":0,"turn":[0,0,0]},
+        {"op":"key","object":"Head","time":1,"turn":[10,20,30]},
+        {"op":"key","object":"Head","time":2,"turn":[30,40,50]}
+    ]"#,"a",0,false)?
+    let before = s.doc.clone()
+    for args in [r#""channel":"bad""#, r#""from":2,"to":1"#, r#""from":2"#, r#""end_rate":"fast""#, r#""value":4"#] {
+        let cmd = "[{\"op\":\"edit\",\"id\":1,\"pos\":[2,0,0]},{\"op\":\"spline\",\"id\":1,$args}]"
+        assert (try s.run_json(cmd,"a",0,false)) is .Err(_)
+        assert s.doc == before
+    }
+    let _ = s.run_json(r#"{"op":"spline","id":1,"channel":"turn.x","from":1}"#,"a",0,false)?
+    let o = s.doc.objects[0]
+    assert o.tracks[1] == before.objects[0].tracks[1] && o.tracks[2] == before.objects[0].tracks[2]
+    assert o.tracks[0].keys[0].tangent is .None
+    assert o.pose(0.5).turn.x == before.objects[0].pose(0.5).turn.x
+}

@@ -1,0 +1,269 @@
+/// Skin: one soft surface that bends with the joints inside it.
+namespace studio
+
+/// How a mesh hangs on its joints. It is worked out from the resting pose, before any keys.
+pub struct Rig {
+    pub joints: Vec<u32>
+    /// From the mesh as drawn, at rest, into each joint's own space.
+    pub back: Vec<math.Transform>
+    /// Four joints for every point, as places in `joints`, and how much each one matters.
+    pub who: Vec<u8>
+    pub much: Vec<f32>
+}
+
+pub const MOST_JOINTS: u64 = 60
+
+/// Where an object is when nothing is animated.
+pub fn Doc.rest_world(d: Doc, i: u64) -> math.Transform {
+    let o = d.objects[i]
+    let m = Pose { pos: o.pos, turn: o.turn, scale: o.scale, fov: 0.0 }.matrix()
+    let up = o.parent
+    for _ in 0..64 {
+        let .Some(p) = d.index(up) else { break }
+        let q = d.objects[p]
+        m = Pose { pos: q.pos, turn: q.turn, scale: q.scale, fov: 0.0 }.matrix().mul(m)
+        up = q.parent
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn stir_place(h: u64, m: math.Transform) -> u64 {
+    let k = h
+    for v in [m.x_axis, m.y_axis, m.z_axis, m.translation] { for f in [v.x, v.y, v.z] { k = (k ^ f.to_bits().to_u64()) * 1099511628211 } }
+    k
+}
+
+/// Names a rig: the same mesh on the same joints in the same resting places.
+pub fn rig_key(d: Doc, i: u64) -> u64 {
+    let o = d.objects[i]
+    let h = stir(stir(1469598103934665603, o.cast), o.shape.to_u64())
+    h = stir_place(h, d.rest_world(i))
+    h = stir_place(h, math.Transform.from_scale_rotation_translation(o.span(), math.Quat.IDENTITY, o.center))
+    for j in o.skin { if d.index(j) is .Some(k) { h = stir_place(stir(h, j.to_u64()), d.rest_world(k)) } }
+    if h == 0 { 1 } else { h }
+}
+
+/// How far a point is from a bone. Behind the start of a bone that hangs from another one counts
+/// double, so a chest isn't pulled about by the thighs below it.
+priv fn to_bone(p: math.Vec3, a: math.Vec3, b: math.Vec3, hangs: bool) -> f32 {
+    let ab = b.sub(a)
+    let l = ab.length_sq()
+    let u: f32 = if l > 0.0 { p.sub(a).dot(ab) / l } else { 0.0 }
+    p.distance(a.add(ab.scale(std.f32.clamp(u, 0.0, 1.0)))) + (if hangs && u < 0.0 { -u * std.f32.sqrt(l) } else { 0.0 })
+}
+
+/// The bones inside a skin, in the world at rest.
+pub struct Bones { pub joints: Vec<u32>, pub back: Vec<math.Transform>, shape: math.Transform, from: Vec<math.Vec3>, to: Vec<math.Vec3>, own: Vec<u64>, hangs: Vec<bool> }
+
+pub fn bones_of(d: Doc, i: u64) -> Bones {
+    let o = d.objects[i]
+    let r = Bones { joints: [], back: [], from: [], to: [], own: [], hangs: [], shape: d.rest_world(i).mul(math.Transform.from_scale_rotation_translation(o.span(), math.Quat.IDENTITY, o.center)) }
+    let at: Vec<math.Vec3> = []
+    let up: Vec<i64> = []
+    for j in o.skin {
+        let .Some(k) = d.index(j) else { continue }
+        if r.joints.len() >= MOST_JOINTS { break }
+        let m = d.rest_world(k)
+        r.joints.push(j)
+        r.back.push(m.inverse().mul(r.shape))
+        at.push(m.translation)
+        // Its nearest ancestor that is also a joint.
+        let q = d.objects[k].parent
+        let found: i64 = -1
+        for _ in 0..64 {
+            if q == 0 || found >= 0 { break }
+            for e in 0..o.skin.len() { if o.skin[e] == q { found = e.to_i64() } }
+            if d.index(q) is .Some(z) { q = d.objects[z].parent } else { break }
+        }
+        up.push(found)
+    }
+    // Each joint owns the bones to its children; the last joint of a chain runs on a little way.
+    let n = r.joints.len()
+    for k in 0..n {
+        let ends = true
+        for c in 0..n { if up[c] == k.to_i64() { ends = false; r.from.push(at[k]); r.to.push(at[c]); r.own.push(k); r.hangs.push(up[k] >= 0) } }
+        if ends {
+            let run = if up[k] >= 0 { at[k].sub(at[up[k].to_u64()]).scale(0.4) } else { math.Vec3.ZERO }
+            r.from.push(at[k])
+            r.to.push(at[k].add(run))
+            r.own.push(k)
+            r.hangs.push(up[k] >= 0)
+        }
+    }
+    // Then point it at the middle of the part it carries: a foot's bone runs to its toes.
+    let points: Vec<math.Vec3> = []
+    if o.cast != 0 { for q in o.rim { points.push(r.shape.transform_point3(q)) } }
+    let sum: Vec<math.Vec3> = []
+    let many: Vec<f32> = []
+    for _ in r.own { sum.push(math.Vec3.ZERO); many.push(0.0) }
+    for q in points {
+        let best: f32 = 1.0e9
+        let hit: u64 = 0
+        for b in 0..r.own.len() { let x = to_bone(q, r.from[b], r.to[b], r.hangs[b]); if x < best { best = x; hit = b } }
+        sum[hit] = sum[hit].add(q)
+        many[hit] += 1.0
+    }
+    for b in 0..r.own.len() {
+        let k = r.own[b]
+        let last = true
+        for c in 0..n { if up[c] == k.to_i64() { last = false } }
+        if last && many[b] >= 3.0 { r.to[b] = r.from[b].lerp(sum[b].scale(1.0 / many[b]), 1.15) }
+    }
+    r
+}
+
+/// The four joints that matter most to a point, and how much, biggest first.
+priv fn Bones.share(r: Bones, p: math.Vec3, mut far: Vec<f32>, mut who: [u32; 4], mut much: [f32; 4]) {
+    let q = r.shape.transform_point3(p)
+    let n = r.joints.len()
+    let near: f32 = 1.0e9
+    far.clear()
+    for _ in 0..n { far.push(1.0e9) }
+    for b in 0..r.own.len() { let x = to_bone(q, r.from[b], r.to[b], r.hangs[b]); if x < far[r.own[b]] { far[r.own[b]] = x }; near = std.f32.min(near, x) }
+    near = std.f32.max(near, 0.00001)
+    // The nearest bone leads; others fade quickly, so joints bend smoothly and limbs stay apart.
+    for e in 0..4 { who[e] = 0; much[e] = 0.0 }
+    for k in 0..n {
+        let s = near / std.f32.max(far[k], near)
+        let w = s * s * s * s * s
+        if w < 0.004 { continue }
+        let e: u64 = 0
+        while e < 4 && much[e] >= w { e += 1 }
+        if e >= 4 { continue }
+        let z: u64 = 3
+        while z > e { much[z] = much[z - 1]; who[z] = who[z - 1]; z -= 1 }
+        much[e] = w
+        who[e] = k.to_u32()
+    }
+    let sum = much[0] + much[1] + much[2] + much[3]
+    if sum > 0.0 { for e in 0..4 { much[e] /= sum } }
+}
+
+pub fn make_rig(d: Doc, i: u64, mesh: Mesh) -> Rig {
+    let b = bones_of(d, i)
+    let r = Rig { joints: b.joints.clone(), back: b.back.clone(), who: [], much: [] }
+    let far: Vec<f32> = []
+    let who: [u32; 4] = [0; 4]
+    let much: [f32; 4] = [0.0; 4]
+    for p in mesh.p {
+        b.share(p, mut far, mut who, mut much)
+        for e in 0..4 { r.who.push(who[e].to_u8()); r.much.push(much[e]) }
+    }
+    r
+}
+
+/// The outermost points of a skin as it is now, and the joint that leads each one. With `only`, just
+/// the points led by that joint or one inside it, which is how a foot of a soft body is measured.
+pub fn soft_points(d: Doc, i: u64, w: Vec<math.Transform>, only: u32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let b = bones_of(d, i)
+    if b.joints.len() == 0 { return out }
+    let span = d.objects[i].span()
+    let stock: Vec<math.Vec3> = []
+    if d.objects[i].cast == 0 { for p in make_mesh(d.objects[i].shape).p { stock.push(p) } } else { for p in d.objects[i].rim { stock.push(p.div(span)) } }
+    let far: Vec<f32> = []
+    let who: [u32; 4] = [0; 4]
+    let much: [f32; 4] = [0.0; 4]
+    let mats: Vec<math.Transform> = []
+    let good: Vec<bool> = []
+    for k in 0..b.joints.len() {
+        if d.index(b.joints[k]) is .Some(j) { mats.push(w[j].mul(b.back[k])); good.push(only == 0 || inside(d, j, only)) } else { mats.push(b.back[k]); good.push(false) }
+    }
+    for p in stock {
+        b.share(p, mut far, mut who, mut much)
+        if !good[who[0].to_u64()] { continue }
+        let q = math.Vec3.ZERO
+        for e in 0..4 { if much[e] > 0.0 { q = q.add(mats[who[e].to_u64()].transform_point3(p).scale(much[e])) } }
+        out.push(q)
+    }
+    out
+}
+
+/// The world box round an object as it is now, bent or stiff.
+pub fn box_of(d: Doc, i: u64, w: Vec<math.Transform>) -> math.Aabb {
+    if d.objects[i].skin.len() == 0 { return shape_box(d.objects[i], w[i]) }
+    if d.objects[i].kind != .Shape || d.objects[i].hidden { return math.Aabb.EMPTY }
+    round_all(soft_points(d, i, w, 0))
+}
+priv fn round_all(p: [math.Vec3]) -> math.Aabb {
+    let b = math.Aabb.EMPTY
+    for q in p { b = math.Aabb { min: b.min.min(q), max: b.max.max(q) } }
+    b
+}
+
+/// The part of any skin that a joint carries, for joints with no shapes of their own.
+pub fn carried(d: Doc, id: u32, w: Vec<math.Transform>) -> math.Aabb {
+    let b = math.Aabb.EMPTY
+    for i in 0..d.objects.len() {
+        if d.objects[i].skin.len() == 0 || d.objects[i].hidden || inside(d, i, id) { continue }
+        let mine = false
+        for j in d.objects[i].skin { if d.index(j) is .Some(k) { if inside(d, k, id) { mine = true } } }
+        if mine { b = join(b, round_all(soft_points(d, i, w, id))) }
+    }
+    b
+}
+
+/// A stiff stand-in for a skin as it is now, for measuring gaps: its outermost points in the world.
+pub fn frozen(d: Doc, i: u64, w: Vec<math.Transform>) -> Object {
+    let o = posed_object(d.objects[i])
+    let p = soft_points(d, i, w, 0)
+    let b = round_all(p)
+    if p.len() > 0 { o.center = b.min.add(b.max).scale(0.5) }
+    for q in p { o.rim.push(q.sub(o.center)) }
+    o
+}
+pub fn gap_of(d: Doc, i: u64, j: u64, w: Vec<math.Transform>) -> f32 {
+    capped_gap(d, i, j, w, std.f32.INFINITY)
+}
+
+priv fn capped_gap(d: Doc, i: u64, j: u64, w: Vec<math.Transform>, limit: f32) -> f32 {
+    let si = d.objects[i].skin.len() > 0
+    let sj = d.objects[j].skin.len() > 0
+    if si && sj { return capped_between(frozen(d, i, w), math.Transform.IDENTITY, frozen(d, j, w), math.Transform.IDENTITY, limit) }
+    if si { return capped_between(frozen(d, i, w), math.Transform.IDENTITY, d.objects[j], w[j], limit) }
+    if sj { return capped_between(d.objects[i], w[i], frozen(d, j, w), math.Transform.IDENTITY, limit) }
+    capped_between(d.objects[i], w[i], d.objects[j], w[j], limit)
+}
+
+/// Where a joint has carried its share of the skin.
+@inline
+pub fn Rig.carry(r: Rig, d: Doc, k: u64, w: Vec<math.Transform>) -> math.Transform {
+    if d.index(r.joints[k]) is .Some(j) { w[j].mul(r.back[k]) } else { r.back[k] }
+}
+
+/// The skin as it is now, in the world.
+pub fn Meshes.posed(m: Meshes, d: Doc, i: u64, w: Vec<math.Transform>) -> Mesh {
+    let mesh = m.all[m.of(d.objects[i])]
+    let out = Mesh { p: [], n: [], ix: mesh.ix.clone() }
+    let .Some(at) = m.rig_at.lookup(rig_key(d, i)) else { return out }
+    let r = m.rigs[at.to_u64()]
+    let mats: Vec<math.Transform> = []
+    for k in 0..r.joints.len() { mats.push(r.carry(d, k, w)) }
+    for i in 0..mesh.p.len() {
+        let x = math.Vec3.ZERO
+        let y = math.Vec3.ZERO
+        let z = math.Vec3.ZERO
+        let t = math.Vec3.ZERO
+        for e in 0..4 {
+            let g = r.much[i * 4 + e]
+            if g <= 0.0 { continue }
+            let b = mats[r.who[i * 4 + e].to_u64()]
+            x = x.add(b.x_axis.scale(g))
+            y = y.add(b.y_axis.scale(g))
+            z = z.add(b.z_axis.scale(g))
+            t = t.add(b.translation.scale(g))
+        }
+        let p = mesh.p[i]
+        let n = mesh.n[i]
+        out.p.push(x.scale(p.x).add(y.scale(p.y)).add(z.scale(p.z)).add(t))
+        out.n.push(unit(y.cross(z).scale(n.x).add(z.cross(x).scale(n.y)).add(x.cross(y).scale(n.z))))
+    }
+    out
+}
+
+/// A stand-in that draws a posed mesh exactly where its points are.
+pub fn posed_object(o: Object) -> Object {
+    let q = Object { id: o.id, name: "", tracks: [], pins: [], cast: 1 }
+    q
+}

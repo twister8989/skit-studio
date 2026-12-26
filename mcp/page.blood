@@ -1,0 +1,112 @@
+/// The live view: the studio page, fed by the same scene the agent works on. This machine only.
+namespace skit
+
+priv const FILES: [str; 4] = ["index.html", "studio.js", "engine.js", "start.skit"]
+
+pub layer Page(move dir: str, port: u16): http.Exchange needs { Studio, std.sys.Fs } {
+    // Which waiting agent each open request belongs to.
+    let held: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new<Vec<(u64, u64)>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/{file}", 1)?
+        b.add(.Get, "/live/rev", 2)?
+        b.add(.Get, "/live/state", 3)?
+        b.add(.Post, "/live/run/{group}", 4)?
+        b.add(.Post, "/live/step/{way}", 5)?
+        // Agents in other programs join the same scene here, each under a name of its own.
+        b.add(.Post, "/mcp/{who}", 6)?
+        b.add(.Post, "/live/post", 7)?
+        b.add(.Get, "/live/state/{epoch}/{since}", 8)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // Renders and board waits return a ticket. Other requests can keep moving.
+        if req.route_id() == 6 && welcome(req, port) is .None {
+            let (t, reply) = Studio.answer(req.body_bytes(), req.param(0) ?? "agent", false)
+            if t > 0 {
+                std.sync.Mutex.with(held, { mut h => h.push((meta.request_id, t)) })
+                let head = try { http.ResponseHead.ok().with_content_type("application/json")? } catch { _ => http.ResponseHead.ok() }
+                return http.Outcome.Pull { head: move head, flight: http.FlightId.new(t) }
+            }
+            if reply == "" { return .Reply(http.Response.status(202)) }
+            return .Reply(http.Response.text(200, reply).with_content_type("application/json"))
+        }
+        http.Outcome.Reply(reply_to(mut req, dir, port)
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("X-Frame-Options", "DENY")
+            .with_header("Cross-Origin-Resource-Policy", "same-origin"))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let .Some(text) = Studio.due(flight.raw()) else { return .Wait }
+        out.push_str(text.0)
+        if text.1 { .Done } else { .More }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with(held, { mut h => {
+            let left: Vec<(u64, u64)> = []
+            for x in h { if x.0 == meta.request_id { Studio.unpark(x.1) } else { left.push(x) } }
+            h = move left
+        } })
+    }
+}
+
+/// Why an agent's request is refused, if it is.
+priv fn welcome(req: http.Request, port: u16) -> Option<u16> {
+    let host = req.header("host") ?? ""
+    let bare = port == 80 && (host == "127.0.0.1" || host == "localhost")
+    if !bare && host != "127.0.0.1:$port" && host != "localhost:$port" { return .Some(403) }
+    // Browser actions must come from the local page. The MCP endpoint is for
+    // local non-browser clients only, even when an Origin matches the page.
+    if req.header("origin") is .Some(origin) {
+        if req.route_id() == 6 || origin != "http://$host" { return .Some(403) }
+    }
+    if req.route_id() != 6 { return .None }
+    let media = (req.header("content-type") ?? "").split(";")
+    if media.len() == 0 || !media[0].trim().eq_ignore_ascii_case("application/json") { return .Some(415) }
+    .None
+}
+
+priv fn reply_to(mut req: http.Request, dir: str, port: u16) -> http.Response needs { Studio, std.sys.Fs } {
+    if http.unmatched_response(req) is .Some(r) { return r }
+    if welcome(req, port) is .Some(code) { return http.Response.status(code) }
+    let id = req.route_id()
+    if id == 8 {
+        let epoch = std.num.parse_u64(req.param(0) ?? "") ?? 0
+        let since = std.num.parse_u64(req.param(1) ?? "") ?? 0
+        let body = Studio.state(epoch, since)
+        if body == "" { return http.Response.status(204) }
+        return http.Response.text(200, move body).with_content_type("application/json")
+    }
+    if id >= 4 && (req.header("x-skit") ?? "") != "1" { return http.Response.status(403) }
+    if id < 2 {
+        let name: str = if id == 0 { "index.html" } else { req.param(0) ?? "" }
+        let known = false
+        for f in FILES { if f == name { known = true } }
+        if !known { return http.Response.status(404) }
+        let kind: str = if name.ends_with(".html") { "text/html; charset=utf-8" } else if name.ends_with(".js") { "text/javascript; charset=utf-8" } else { "application/json" }
+        let data = try { std.sys.Fs.read("$dir/$name")? } catch { _ => return http.Response.status(404) }
+        // build.sh appends the offline starter to the engine. Live tabs already
+        // have the shared scene, so leave that last script line on disk.
+        if name == "engine.js" {
+            if std.bytes.rfind(data, std.bytes.of_str("\nwindow.SKIT_START=")) is .Some(i) { data.truncate(i + 1) }
+        }
+        return http.Response.bytes(200, move data).with_content_type(kind)
+    }
+    if id == 2 { return http.Response.text(200, "${Studio.rev()}") }
+    if id == 3 { return http.Response.text(200, Studio.state(0, 0)).with_content_type("application/json") }
+    if id == 4 {
+        let group = (std.num.parse_u64(req.param(0) ?? "0") ?? 0).to_u32()
+        let (ok, msg) = Studio.run(std.text.from_utf8_lossy(req.body_bytes()), group)
+        return http.Response.text(if ok { 200 } else { 422 }, if ok { "${Studio.rev()}" } else { move msg })
+    }
+    if id == 7 {
+        Studio.post(std.text.from_utf8_lossy(req.body_bytes()))
+        return http.Response.text(200, "${Studio.rev()}")
+    }
+    Studio.step((req.param(0) ?? "") == "undo")
+    http.Response.text(200, "${Studio.rev()}")
+}

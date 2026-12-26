@@ -1,0 +1,28 @@
+namespace photo
+
+test "light packs preserve ordered weights, zero-fill unused lanes and reject back lights" {
+    let n = math.Vec3.Y
+    let b = BSDF { n, v: n, nv: 1.0, f: math.Vec3.ONE, diffuse: math.Vec3.ONE, a2: 0.5, reflectance: 1.0 }
+    for count in [0u64,1,7,8,9,15,16,63,64] {
+        let lamps: Vec<Lamp> = []
+        for j in 0..count {
+            let x = if j%3 == 1 { -2.0 } else { 2.0 }
+            lamps.push(Lamp { at: n.scale(x), power: j.to_f32()+1.0, radius: 0.0, down: 0.0, tint: math.Vec3.ONE })
+        }
+        let set = fixtures(move lamps)
+        assert set.packs.len() == (count+7)/8 && set.lamps.len() == count
+        let scale: f32 = 0.0
+        for i in 0..set.packs.len() {
+            let w = weights(b,math.Vec3.ZERO,1.0,set.packs[i])
+            if i == 0 { scale = w[0]; assert scale > 0.0 }
+            for k in 0..8 {
+                let j = i*8+k
+                if j >= count || j%3 == 1 {
+                    assert w[k] == 0.0
+                } else {
+                    assert std.f32.abs(w[k]-scale*(j.to_f32()+1.0)) < 0.00001
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace studio
+
+test "cabinet doors hinge at the outer edges and carry editable pulls" {
+    let s = Session.new()
+    let src = r#"{"op":"cabinet","name":"Hutch","size":[1,0.8,0.4],"pulls":"red","top":"blue","plinth":false}"#
+    let _ = s.run_json(src,"worker",0,true)?
+    assert s.doc.objects.len() == 0 && s.done.len() == 0
+    let _ = s.run_json(src,"worker",0,false)?
+    let d = s.doc.clone()
+    assert d.objects.len() == 12 && d.objects[0].kind == .Group
+    assert d.objects[1].name == "Hutch top" && d.objects[1].color == (color_named("blue") ?? 0)
+    let left = d.objects[8]
+    let right = d.objects[10]
+    assert left.name == "Hutch door 1" && left.parent == d.objects[0].id
+    assert left.pos.x < -0.49 && right.pos.x > 0.49 && left.center.x == -right.center.x && left.center.x > 0.0
+    assert left.made.contains("inset") && left.cast != 0
+    let bar = d.objects[9]
+    assert bar.parent == left.id && bar.color == (color_named("red") ?? 0) && bar.made.contains("path")
+    let _ = s.run_json(r#"{"op":"edit","object":"Hutch door 1","turn":[0,-90,0]}"#,"worker",0,false)?
+    let world: Vec<math.Transform> = []
+    s.doc.worlds(0.0,mut world)
+    assert std.f32.abs(world[9].translation.z - (left.pos.z + bar.pos.x)) < 0.00001
+    assert s.undo() && s.doc == d
+    assert s.undo() && s.doc.objects.len() == 0
+    assert s.redo() && s.doc == d
+}
+
+test "cabinet drawers have trays and remain identical through save and command replay" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Wall","shape":"group"},
+        {"op":"cabinet","parent":"Wall","drawers":3,"pos":[2,0,3],"turn":[0,90,0],"color":"green","style":"slab","pulls":false},
+        {"op":"cabinet","doors":1,"pos":[3,0,3]}]"#,"worker",0,false)?
+    let d = s.doc
+    assert d.objects[1].parent == d.objects[0].id && d.objects[1].turn.y == 90.0
+    assert d.objects[2].name == "Cabinet plinth"
+    assert d.objects[8].name == "Cabinet drawer 1" && !d.objects[8].made.contains("inset")
+    assert d.objects[8].color == (color_named("green") ?? 0)
+    assert d.objects[9].parent == d.objects[8].id && d.objects[9].name == "Cabinet drawer 1 bottom"
+    assert d.objects[13].pos.y > d.objects[8].pos.y && d.objects[23].name == "Cabinet 2"
+    let saved = ""
+    put_doc(mut saved,d)
+    assert read_doc(saved)? == d
+    let replay = Session.new()
+    for c in s.done[0].cmds {
+        let line = ""
+        put_cmd(mut line,c)
+        let _ = replay.run_json(line,"worker",0,false)?
+    }
+    assert replay.doc == d
+}
+
+test "cabinet validation rejects malformed settings before adding anything" {
+    let s = Session.new()
+    for bad in [r#""style":"slabs""#,r#""doors":2,"drawers":1"#,r#""drawres":3"#,r#""pulls":0"#,
+        r#""doors":0"#,r#""drawers":9"#,r#""doors":1.5"#,r#""name":" ""#,r#""size":[0.3,0.2,0]"#,
+        r#""size":[0.2,0.2,0.2],"drawers":4"#,r#""parent":"Absent""#,r#""color":"?"#] {
+        let src = "[{\"op\":\"add\",\"shape\":\"box\"},{\"op\":\"cabinet\",$bad}]"
+        assert (try s.run_json(src,"worker",0,false)).is_err()
+        assert s.doc.objects.len() == 0 && s.done.len() == 0
+    }
+}

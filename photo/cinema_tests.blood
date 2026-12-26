@@ -1,0 +1,159 @@
+namespace photo
+
+test "feature shutter respects cuts on a camera ancestor" {
+    let s=studio.Session.new()
+    let _=s.run_json(r#"[{"op":"add","name":"Dolly","shape":"group"},
+        {"op":"add","name":"Lens","shape":"camera","parent":"Dolly","pos":[0,2,3]},
+        {"op":"key","object":"Dolly","time":0,"pos":0,"ease":"hold"},
+        {"op":"key","object":"Dolly","time":1,"pos.x":13}]"#,"camera",0,false)?
+    let v=std.json.Value.parse(r#"{"camera":"Lens","shutterAngle":180,"fps":24,"shutterSteps":8}"#)?
+    let a=shutter(s.doc,.Some(1),v,0.999,18)
+    let b=shutter(s.doc,.Some(1),v,1.0,18)
+    assert a.slices==8 && a.end==1.0 && shutter_time(a,7)<1.0
+    assert b.begin==1.0 && shutter_time(b,0)>1.0 && shutter_time(b,7)<1.0105
+    let start=shutter(s.doc,.None,v,0.0,2)
+    assert start.begin==0.0 && start.slices==2
+    let fixed=std.json.Value.parse(r#"{"shutterAngle":0}"#)?
+    assert shutter_time(shutter(s.doc,.None,fixed,1.0,32),0)==1.0
+}
+
+test "feature lens, lighting and print settings interpolate in seconds" {
+    let v=std.json.Value.parse(r#"{"feature":true,"exposure":[[0,0.5],[2,1.5]],"spot":{"power":[[1,0],[3,18]]},"gain":[[0,1],[2,3]]}"#)?
+    assert grade_at(v,1.0).exposure==1.0
+    assert dial(v,"gain",1.0,0.0)==2.0 && dial(v,"gain",2.5,0.0)==3.0
+    assert dial(v,"absent",1.0,42.0)==42.0
+    assert spotlight(v,2.0).energy==9.0
+    let b=Veil { center:studio.v3(0.0,0.0,4.0),half:studio.v3(2.0,2.0,1.0) }
+    assert inside_box(b,math.Vec3.ZERO,math.Vec3.Z,7.0)==2.0
+    assert inside_box(b,math.Vec3.ZERO,math.Vec3.Z,3.5)==0.5
+    assert inside_box(b,math.Vec3.ZERO,math.Vec3.X,9.0)==0.0
+}
+
+test "feature split exposure budgets retain time samples and frame numbering" {
+    assert temporal_budget(Plate { rays:6,variance:0.0 },0.03,4)==1
+    assert temporal_budget(Plate { rays:6,variance:0.0 },0.0,4)==4
+    assert temporal_budget(Plate { rays:6,variance:0.7 },0.05,4)==4
+    assert frame_path("take-{frame}.png",17)=="take-0017.png"
+    assert frame_path("take-{frame}.png",10004)=="take-10004.png"
+}
+
+test "feature water gradients, attenuation and wake samples" {
+    let d=studio.read_doc(r#"{"skit":1,"name":"Pool","next":4,"length":4,"objects":[
+        {"id":1,"name":"Water","kind":"shape","shape":"box","pos":[0,-0.5,0]},
+        {"id":2,"name":"Fan","kind":"group","pos":[0,0.42,0]},
+        {"id":3,"name":"Tail","kind":"group","pos":[-1,0.42,0]}]}"#)?
+    let v=std.json.Value.parse(r#"{"waterObject":"Water","wakeTarget":"Fan","washLeft":"Fan","washRight":"Tail","swell":0,"chop":0}"#)?
+    let ws:Vec<math.Transform> = []
+    d.worlds(2.0,mut ws)
+    let o=ocean(d,ws,v,2.0)
+    let wake=trail(d,v,2.0)
+    assert o.pair && o.id==0 && wake.count==12
+    let a=water_form(o,math.Vec3.X.scale(0.4),2.0,0.01,wake)
+    let b=water_form(o,math.Vec3.X.scale(9.0),2.0,0.01,wake)
+    assert a.foam>0.0 && b.foam==0.0 && b.dx==0.0 && b.dz==0.0
+    let small=WaterPoint {}
+    crest(mut small,0.0,0.0,0.0,10.0,2.0,0.0,1.0,0.25)
+    assert small.dx==0.0
+    crest(mut small,0.0,0.0,0.0,0.0,2.0,0.0,1.0,0.25)
+    assert small.dx==0.5 && small.h==0.0
+}
+
+test "feature refit changes positions and rejects wrong buffer size" {
+    provide { Rays } {
+        let p:[f32;9]=[-1.0,-1.0,0.0, 1.0,-1.0,0.0, 0.0,1.0,0.0]
+        let ix:[u32;3]=[0,1,2]
+        let id=Rays.animated(p,ix)
+        assert id!=0
+        let o:[f32;6]=[0.0;6]
+        assert Rays.hit(id,0.0,0.0,1.0,0.0,0.0,-1.0,mut o)==0
+        assert Rays.refit(id,o)==0
+        p[2]=-2.0; p[5]=-2.0; p[8]=-2.0
+        assert Rays.refit(id,p)==1
+        assert Rays.hit(id,0.0,0.0,1.0,0.0,0.0,-1.0,mut o)==0
+        assert std.f32.abs(o[0]-3.0)<0.00001
+        Rays.close(id)
+    }
+}
+
+test "feature focus and dynamic materials survive arbitrary seeks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Rays, Denoise } {
+        let s=studio.Session.new()
+        let _=s.run_json(r#"[{"op":"add","name":"Lens","shape":"camera","pos":[0,0,4],"look_at":[0,0,0]},
+            {"op":"add","name":"Star","shape":"box"},
+            {"op":"key","object":"Star","time":0,"glow":0.1},
+            {"op":"key","object":"Star","time":1,"glow":1.0,"pos":[0.35,0.1,0]},
+            {"op":"key","object":"Lens","time":0,"pos.z":4},
+            {"op":"key","object":"Lens","time":1,"pos.z":3}]"#,"studio",0,false)?
+        let v=std.json.Value.parse(r#"{"feature":true,"width":85,"height":69,"samples":7,"shutterSteps":3,
+            "camera":"Lens","focusTarget":"Star","irisRadius":0.019,"lensFilter":1,
+            "materials":{"Star":{"patina":"alloy","includeGlow":true}}}"#)?
+        let set=prepare(s.doc,v)?
+        let at=retime_shot(s.doc,v,set.shot,1.0)?
+        let c=film(at,v,"custom",true)?
+        let a=feature(mut set,s.doc,v,at,c,grade(v))?
+        assert a.len()==85*69*4 && set.sampled==85*69*7
+        assert set.world.mats[1].emission>0.95
+        let first=retime_shot(s.doc,v,set.shot,0.0)?
+        let c0=film(first,v,"custom",true)?
+        let b=feature(mut set,s.doc,v,first,c0,grade(v))?
+        assert a!=b && set.world.mats[1].emission<0.15
+        let after=feature(mut set,s.doc,v,at,c,grade(v))?
+        assert after==a
+        Rays.close(set.world.id)
+    }
+}
+
+test "review grid preserves aspect and never enlarges a frame" {
+    let a=sheet_grid(1536,768,10,4,320)?
+    assert a.width==320 && a.height==160 && a.rows==3 && a.columns==4
+    let b=sheet_grid(65,139,5,3,384)?
+    assert b.width==65 && b.height==139 && b.rows==2
+    let c=sheet_grid(1080,1440,36,5,384)?
+    assert c.width==288 && c.height==384 && c.rows==8
+    assert (try sheet_grid(800,800,36,6,800)).ok() is .None
+    assert (try sheet_grid(320,160,37,6,320)).ok() is .None
+}
+
+test "step and edge options reject invalid input before rendering" {
+    let v=std.json.Value.parse(r#"{"stride":0,"columns":2,"edge":300.5}"#)?
+    assert (try film_option(v,"stride",1,2400,1)).ok() is .None
+    assert (try film_option(v,"edge",64,800,384)).ok() is .None
+    assert film_option(v,"columns",1,8,1)?==2
+    let empty=std.json.Value.parse("{}")?
+    assert film_option(empty,"stride",1,2400,1)?==1
+}
+
+test "moving material curves respect local light power and allow backwards seeks" {
+    let s=studio.Session.new()
+    let _=s.run_json(r#"[{"op":"add","name":"Lens","shape":"cylinder","glow":3},
+        {"op":"add","name":"Fixed","shape":"box","glow":1}]"#,"studio",0,false)?
+    let v=std.json.Value.parse(r#"{"feature":true,"materials":{
+        "Lens":{"includeGlow":true,"patina":"fresnel","amount":[[0,0],[1,1]],"emissionGain":[[0,1],[1,0.25]]},
+        "Fixed":{"emission":4,"emissionGain":0.5}
+    }}"#)?
+    let scene=prepare(s.doc,v)?
+    s.doc.worlds(0.0,mut scene.transforms)
+    for time in [1.0f32,0.0,0.5,1.0,0.0] {
+        refresh_appearance(mut scene.world,s.doc,scene.transforms,time,v)
+        assert scene.world.mats[1].emission==2.0
+        assert scene.world.coats[0].amount==time
+        assert scene.world.mats[0].emission==3.0*(1.0-0.75*time)
+    }
+}
+
+test "large film sizes preserve the lens and bound memory independently of preview" {
+    let d=studio.Session.new()
+    let job=std.json.Value.parse(r#"{"feature":true,"width":1280,"height":640,"filmScale":3}"#)?
+    let shot=studio.read_look(d.doc,job)?.shot
+    let large=film(shot,job,"cinema",false)?
+    let preview=film(shot,job,"preview",true)?
+    assert large.width==3840 && large.height==1920
+    assert preview.width==1280 && preview.height==640
+    assert large.view.lens.eye==preview.view.lens.eye
+    assert std.f32.abs(large.view.focal/preview.view.focal-3.0)<0.001
+    let tall=shot
+    tall.h=1280
+    assert (try film(tall,job,"custom",true)).ok() is .None
+    let bad=std.json.Value.parse(r#"{"feature":true,"filmScale":1.5}"#)?
+    assert (try film(shot,bad,"custom",true)).ok() is .None
+}

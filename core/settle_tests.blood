@@ -1,0 +1,71 @@
+namespace studio
+
+test "settle finds a dip under a rotated parent, keeps the rest and replays as keys" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Desk","shape":"box","size":[2,0.2,2],"pos":[0,-0.1,0]},
+        {"op":"add","name":"Chest","shape":"group","turn":[0,0,90],"scale":[2,1,1]},
+        {"op":"add","name":"Head","shape":"group","parent":"Chest"},
+        {"op":"add","name":"Chin","shape":"ball","size":0.2,"parent":"Head"},
+        {"op":"beat","name":"landing","time":1},
+        {"op":"key","object":"Chest","time":0.9,"pos.y":0.4},
+        {"op":"key","object":"Chest","time":1.023,"pos.y":0.16},
+        {"op":"key","object":"Chest","time":1.1,"pos.y":0.4}
+    ]"#, "a", 0, false)?
+    let was = s.doc.clone()
+    let cmd = r#"{"op":"settle","object":"Head","on":"Desk","from":"landing - 0.1","to":"landing + 0.1","preserve_outside":true}"#
+    let _ = s.run_json(cmd, "a", 0, true)?
+    assert s.doc == was
+    let cmds = s.run_json(cmd, "a", 0, false)?
+    assert cmds.len() == 3 && s.notes.len() == 1 && s.notes[0].contains("contact at")
+    let head = s.doc.objects[2]
+    assert head.tracks[0].ch == 0
+    assert std.f32.abs(head.tracks[0].keys[1].t - 1.023) < 0.0002
+    assert std.f32.abs(s.doc.bounds(3, 1.023).min.y) < 0.0001
+    for t in [0.0f32, 0.9, 1.1, 4.0] { assert head.pose(t).pos == was.objects[2].pose(t).pos }
+    let after = s.doc.clone()
+    assert s.undo() && s.doc == was
+    assert s.redo() && s.doc == after
+    assert s.undo()
+    let log: str = "["
+    for i in 0..cmds.len() {
+        if i > 0 { log.push(",") }
+        put_cmd(mut log, cmds[i])
+    }
+    log.push("]")
+    let _ = s.run_json(log, "a", 0, false)?
+    assert s.doc == after
+}
+
+test "settle lowers a hover, and repeated contact is a no-op" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","name":"Cup","shape":"box","pos":[3,0.6,1]}"#, "a", 0, false)?
+    let cmd = r#"{"op":"settle","object":"Cup","on":"ground","from":1,"to":3}"#
+    let _ = s.run_json(cmd, "a", 0, false)?
+    assert s.doc.objects[0].pose(2.0).pos == v3(3.0, 0.5, 1.0)
+    assert s.doc.objects[0].pose(0.0).pos == v3(3.0, 0.6, 1.0)
+    let again = s.run_json(cmd, "a", 0, false)?
+    assert again.len() == 0 && s.done.len() == 2
+}
+
+test "settle refuses bad windows, remote surfaces and spills into adjacent motion" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Step","shape":"box","pos":[10,0,0]},
+        {"op":"add","name":"Foot","shape":"box"},
+        {"op":"key","object":"Foot","time":0,"pos.y":1},
+        {"op":"key","object":"Foot","time":2,"pos.y":0.45},
+        {"op":"key","object":"Foot","time":4,"pos.y":1}
+    ]"#, "a", 0, false)?
+    let was = s.doc.clone()
+    for args in [r#""on":"ground","from":2,"to":1"#, r#""on":"ground","from":0,"to":2"#,
+        r#""on":"Step","from":1,"to":3"#, r#""on":"Foot","from":1,"to":3"#,
+        r#""on":"ground","from":1,"to":3"#, r#""on":"ground","from":1,"to":3,"preserve_outside":4"#] {
+        let cmd = "[{\"op\":\"edit\",\"id\":1,\"color\":\"red\"},{\"op\":\"settle\",\"object\":\"Foot\",$args}]"
+        assert (try s.run_json(cmd, "a", 0, false)) is .Err(_)
+        assert s.doc == was
+    }
+    let cmds = s.run_json(r#"{"op":"settle","object":2,"on":"ground","from":1,"to":2,"preserve_outside":false}"#, "a", 0, false)?
+    assert cmds.len() == 1
+    assert std.f32.abs(s.doc.bounds(2, 2.0).min.y) < 0.0001
+}

@@ -1,0 +1,187 @@
+/// Several agents, and a person, in one scene. Everyone hears what the others did, nobody overwrites
+/// a change they haven't seen, and undo takes back only your own work.
+namespace studio
+
+/// One thing that happened: a step or an undo.
+pub struct News {
+    /// Revision after the change. Board activity may leave gaps between revisions.
+    pub rev: u64 = 0
+    /// Restore or a folded edit may change objects absent from the final touched set.
+    pub reset: bool = false
+    pub settings: bool = false
+    pub who: str
+    pub text: str
+    /// The objects it touched.
+    pub ids: Vec<u32>
+    /// Which part of the film it changed on each, or everything about it.
+    pub spans: Vec<(f32, f32)> = []
+}
+
+/// Someone who has worked here, and how much of the news they have heard.
+pub struct Hand {
+    pub name: str
+    pub seen: u64
+    /// How far down the board they have read.
+    pub read: u64 = 0
+    /// Waiting for news, or finished and gone.
+    pub idle: bool = false
+    pub gone: bool = false
+}
+
+/// How a name reads in a sentence. The page signs the person's own changes "you".
+priv fn called(who: str) -> str { if who == "you" { "The person" } else { who } .clone() }
+
+pub fn Session.tell(mut s: Session, who: str, text: str, ids: Vec<u32>) {
+    s.news.push(News { rev: s.rev, reset: true, who: who.clone(), text: text.clone(), ids: ids.clone() })
+}
+
+/// Finds someone's place in the crew, adding them if they are new here.
+pub fn Session.hand(mut s: Session, who: str) -> u64 {
+    for i in 0..s.crew.len() { if s.crew[i].name == who { return i } }
+    // A newcomer reads the scene itself, so only notes left for the team are news.
+    s.crew.push(Hand { name: who.clone(), seen: 0 })
+    s.crew.len() - 1
+}
+
+/// What the others have done since this one last heard, as text, and marks it heard.
+pub fn Session.catch_up(mut s: Session, who: str) -> str {
+    let known = false
+    for h in s.crew { if h.name == who { known = true } }
+    let me = s.hand(who)
+    let from = s.crew[me].seen
+    let mail = s.mail(who)
+    s.crew[me].seen = s.news.len()
+    s.crew[me].read = s.board.posts.len()
+    s.crew[me].idle = false
+    s.crew[me].gone = false
+    let out: str = ""
+    let names: Vec<str> = []
+    for i in from..s.news.len() {
+        if s.news[i].who == who { continue }
+        if known && !names.contains(s.news[i].who) { names.push(s.news[i].who.clone()) }
+    }
+    for n in names {
+        let count: u32 = 0
+        let last: Vec<str> = []
+        for i in from..s.news.len() {
+            if s.news[i].who != n { continue }
+            count += 1
+            if last.len() < 5 { last.push(s.news[i].text.clone()) }
+        }
+        out.push("- ${called(n)}: ${std.text.join(last, "; ")}")
+        if count.to_u64() > last.len() { out.push(" and ${count.to_u64() - last.len()} more") }
+        out.push("\n")
+    }
+    let all: str = ""
+    if mail != "" { all.push("Messages for you:\n$mail\n") }
+    if out != "" { all.push("Since you last looked:\n$out\n") }
+    all
+}
+
+/// Stops a batch that would write over something another agent changed and this one hasn't heard about.
+/// Two people can work on the same arm at different times in the film.
+pub fn Session.guard(s: Session, who: str, ids: Vec<u32>, cmds: [Cmd]) fails { Trouble } {
+    let from: u64 = 0
+    let known = false
+    for h in s.crew { if h.name == who { from = h.seen; known = true } }
+    if !known { return }
+    for i in from..s.news.len() {
+        if s.news[i].who == who { continue }
+        for q in 0..s.news[i].ids.len() {
+            let x = s.news[i].ids[q]
+            if !ids.contains(x) { continue }
+            let theirs = if q < s.news[i].spans.len() { s.news[i].spans[q] } else { ALWAYS }
+            if separate_times(span_of(cmds, x), theirs) { continue }
+            let .Some(k) = s.doc.index(x) else { continue }
+            fail trouble("${called(s.news[i].who)} changed \"${s.doc.objects[k].name}\" since you last looked (${s.news[i].text}), so nothing was done, to keep their work. Look at it, then apply with again: true if you still want it as it was")
+        }
+    }
+}
+
+/// Adjacent stretches can be worked on together. A single key at the start belongs
+/// to the stretch starting there, and two keys at the very same time still clash.
+priv fn separate_times(a: (f32, f32), b: (f32, f32)) -> bool {
+    if std.f32.abs(a.0 - b.0) <= 0.0005 { return false }
+    a.0 >= b.1 - 0.0005 || b.0 >= a.1 - 0.0005
+}
+
+priv const ALWAYS: (f32, f32) = (-1.0, 1.0e9)
+
+/// The stretch of the film a batch changes on one object: keys and pins only count where they are.
+pub fn span_of(cmds: [Cmd], id: u32) -> (f32, f32) {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0
+    for c in cmds {
+        let (a, b): (f32, f32) = match c {
+            .Key { id: x, key, .. } => if x == id { (key.t, key.t) } else { continue },
+            .Unkey { id: x, t, .. } => if x != id { continue } else if t < 0.0 { ALWAYS } else { (t, t) },
+            .Pin { id: x, pin } => if x == id { (pin.from, pin.to) } else { continue },
+            .Unpin { id: x, from, to } => if x == id { (from, to) } else { continue },
+            .Edit { id: x, .. } => if x == id { ALWAYS } else { continue },
+            .Delete { .. } => ALWAYS,
+            .Restore { .. } => ALWAYS,
+            _ => continue,
+        }
+        lo = std.f32.min(lo, a)
+        hi = std.f32.max(hi, b)
+    }
+    if hi < lo { ALWAYS } else { (lo, hi) }
+}
+
+pub fn Session.others(s: Session, who: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in s.crew { if h.name != who { out.push(called(h.name)) } }
+    out
+}
+
+/// Takes back this one's latest step, even if others have worked since. The later steps are played
+/// again without it, so the scene ends up exactly as if it had never been done. If one of them needs
+/// it, nothing changes. Gives the step's label.
+pub fn Session.undo_mine(mut s: Session, who: str) -> str fails { Trouble } {
+    let n = s.done.len()
+    let k: u64 = n
+    for i in 0..n { if s.done[i].who == who { k = i } }
+    if k == n { fail trouble("there is nothing of yours to undo") }
+    let label = s.done[k].label.clone()
+    let ids: Vec<u32> = []
+    for x in s.done[k].other.objects { ids.push(x.id) }
+    // Work on a copy: back to before the step, then forward again without it.
+    let d = s.doc.clone()
+    let j = n
+    while j > k { j -= 1; let _ = swap_back(mut d, s.done[j].other) }
+    let fresh: Vec<Before> = []
+    for q in k + 1..n {
+        let b = Before { facts: d.facts(), objects: [] }
+        try { for c in s.done[q].cmds { apply(mut d, c, mut b)? } } catch { Trouble { .. } => {
+            fail trouble("${called(s.done[q].who)} has built on your \"$label\" since (\"${s.done[q].label}\"), so it can't be undone on its own. Change it by hand instead")
+        } }
+        fresh.push(move b)
+    }
+    let step = try { s.done.remove(k)? } catch { std.NotFound { .. } => fail trouble("there is nothing to undo") }
+    let i: u64 = k
+    for b in fresh { s.done[i].other = b.clone(); i += 1 }
+    s.doc = move d
+    // Redoing puts it on top of whatever is there now.
+    let e = s.doc.clone()
+    let b = Before { facts: e.facts(), objects: [] }
+    let fits = try { for c in step.cmds { apply(mut e, c, mut b)? }; true } catch { Trouble { .. } => false }
+    if k + 1 < n { s.undone.clear() }
+    if fits {
+        step.other = swap_back(mut e, b)
+        s.undone.push(move step)
+    }
+    s.rev += 1
+    s.tell(who, "Undo $label", ids)
+    label
+}
+
+/// Puts back the step this one undid last, if nothing has happened since.
+pub fn Session.redo_mine(mut s: Session, who: str) -> str fails { Trouble } {
+    let n = s.undone.len()
+    if n == 0 || s.undone[n - 1].who != who { fail trouble("there is nothing of yours to redo; a new change by anyone clears it") }
+    let label = s.undone[n - 1].label.clone()
+    let ids: Vec<u32> = []
+    for x in s.undone[n - 1].other.objects { ids.push(x.id) }
+    if s.redo() { let k = s.news.len(); if k > 0 { s.news[k - 1].who = who.clone() } }
+    label
+}

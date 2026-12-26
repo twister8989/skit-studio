@@ -1,0 +1,15 @@
+{"part":{"name":"Potted cactus","kind":"model","about":"Prickly pear with coral buds and a flared terra-cotta planter","tags":["plant","succulent","houseplant","interior","foliage","desert","garden"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.2174,0.354,0.1615],"count":12},"skit":1,"name":"Potted cactus","next":14,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Potted cactus","kind":"group"},
+{"id":2,"name":"Potted cactus body","kind":"group","parent":1,"pos":[-0.005672212,-0.0,-0.0],"scale":[0.99718314,0.99718314,0.99718314]},
+{"id":3,"name":"Potted cactus pot","kind":"shape","shape":"lathe","profile":[[0,0],[0.052,0],[0.059,0.006],[0.074,0.087],[0.081,0.087],[0.081,0.109],[0.068,0.109],[0.066,0.097],[0,0.097]],"sides":24,"parent":2,"size":[0.162,0.109,0.162],"center":[0,0.0545,0],"color":"#b86548","rough":0.57},
+{"id":4,"name":"Potted cactus soil","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.099,0],"size":[0.134,0.009,0.134],"color":"#523226"},
+{"id":5,"name":"Potted cactus glaze","kind":"shape","shape":"lathe","profile":[[0.072,0.063],[0.072,0.07],[0.069,0.07],[0.069,0.063],[0.072,0.063]],"parent":2,"size":[0.144,0.0069999993,0.144],"center":[0,0.0665,0],"color":"#b9c1a5"},
+{"id":6,"name":"Potted cactus stem","kind":"shape","shape":"ball","parent":2,"pos":[0,0.173,0],"turn":[0,0,-7],"size":[0.096,0.166,0.048],"color":"#4e7955","rough":0.62},
+{"id":7,"name":"Potted cactus left pad","kind":"shape","shape":"ball","parent":2,"pos":[-0.059,0.227,-0.005],"turn":[0,-12,38],"size":[0.068,0.118,0.038],"color":"#7a9c50"},
+{"id":8,"name":"Potted cactus crown","kind":"shape","shape":"ball","parent":2,"pos":[0.028,0.281,0],"turn":[0,14,-14],"size":[0.077,0.123,0.048],"color":"#668e55"},
+{"id":9,"name":"Potted cactus pad","kind":"shape","shape":"ball","parent":2,"pos":[0.078,0.212,0.008],"turn":[0,-15,-38],"size":[0.051,0.104,0.029],"color":"#7b9958"},
+{"id":10,"name":"Potted cactus flower","kind":"shape","shape":"ball","parent":2,"pos":[0.044,0.343,0],"size":[0.029,0.024,0.028],"color":"#dc6546"},
+{"id":11,"name":"Potted cactus bloom","kind":"shape","shape":"ball","parent":2,"pos":[-0.087,0.272,0.001],"size":[0.029,0.029,0.026],"color":"#e98d4b"},
+{"id":12,"name":"Potted cactus needles","kind":"shape","shape":"ball","steps":[{"repeat":3,"by":[0.018,0,0]},{"repeat":4,"by":[0,0.019,0]}],"parent":2,"pos":[-0.02,0.145,0.024],"size":[0.004,0.005,0.003],"color":"#c2bd75"},
+{"id":13,"name":"Potted cactus thorns","kind":"shape","shape":"ball","steps":[{"repeat":4,"by":[0,0.015,0]}],"parent":2,"pos":[0.025,0.26,0.024],"size":[0.004,0.005,0.003],"color":"#c7cf77"}
+]}

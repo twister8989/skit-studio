@@ -1,0 +1,667 @@
+/// The eight tools an agent gets. The same code serves MCP, the browser and tests.
+namespace studio
+
+pub struct Answer {
+    pub text: str
+    pub pic: Option<Picture>
+    pub bad: bool = false
+    /// Machine-readable text cannot have crew notices prepended.
+    pub json: bool = false
+}
+
+/// A file the shell round the core must read or write.
+pub enum Errand {
+    None
+    Save { path: str, body: str }
+    Bytes { path: str, data: Vec<u8> }
+    Load { path: str }
+    /// A part for the library, by its file name.
+    Shelve { file: str, body: str }
+}
+
+pub const TOOLS: str = r##"[
+{"name":"scene","description":"Start with summary or depth 0. Reuse revision as since. For JSON rows request fields and optional objects.","inputSchema":{"type":"object","properties":{"who":{"type":"string","description":"Stable team name"},"summary":{"type":"boolean","description":"Visible counts, bounds and [id,name,descendants,size] root groups. Only time and who allowed."},"since":{"type":"integer","minimum":1,"description":"Direct edits and deletions since revision. Omit object, objects and depth."},"detail":{"type":"integer","enum":[0,1,2],"description":"0 names, 1 with transforms (default), 2 adds keys and pins"},"object":{"type":["string","integer"],"description":"Subtree root"},"time":{"type":["number","string"],"description":"Seconds or beat. Defaults to from_time or 0."},"depth":{"type":"integer","minimum":0,"maximum":61,"description":"0 root only, 1 includes children, default all"},"from_time":{"type":["number","string"],"description":"Start of key and pin window at detail 2"},"to_time":{"type":["number","string"],"description":"Inclusive end"},"compact":{"type":"boolean","description":"Fold equal keys at detail 2"},"help":{"type":"string","enum":["build","model","animate","place","team","verify"]},"fields":{"type":"array","items":{"type":"string","enum":["name","parent","shape","modelled","pos","turn","scale","world","size","center","bounds","color","rough","metal","glow","fov","hidden","decor","channels","pins"]},"description":"JSON columns after id. channels counts keys. Omit detail."},"objects":{"type":"array","maxItems":64,"items":{"type":["string","integer"]},"description":"Individual names, ids or prefix*. Rows sorted by id."},"limit":{"type":"integer","minimum":1,"maximum":512,"description":"Rows per page (default 64)"},"after":{"type":"integer","description":"Resume rows with next from this revision."},"branch":{"type":"string"}}}},
+{"name":"apply","description":"One undoable batch. Metres, seconds or beats, degrees, +y up, +z front. Names or ids. For commands see scene help build/model/place/animate. verify gates commit, see scene help verify. Use branch to stage privately.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"commands":{"type":"array","items":{"type":"object"}},"compact":{"type":"boolean","description":"Skip diff, suggestions and problem scan. Call measure afterwards."},"dry_run":{"type":"boolean","description":"Validate only"},"look":{"type":"object","description":"Return a look in the same call"},"again":{"type":"boolean","description":"Retry held commands after conflict review"},"label":{"type":"string","description":"Summary for teammates"},"ids":{"type":"boolean","description":"Report changed id ranges and grouped renames. With compact, skip diagnostics."},"branch":{"type":"string"},"if_revision":{"type":"integer","minimum":1},"verify":{"type":["object","string"],"description":"Checks or watch name"}}}},
+{"name":"look","description":"Render a still or sheet. trail marks paths at 24 fps.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"camera":{"description":"Camera name, {from:[x,y,z],look_at:object or point,fov:40} or fitted view (three_quarter, front, back, left, right, top, low, close)."},"focus":{"type":["string","integer"],"description":"Fit this object"},"time":{"type":["number","string"]},"times":{"description":"Seconds, beats or frame count","anyOf":[{"type":"array","items":{"type":["number","string"]}},{"type":"integer"}]},"from_time":{"type":["number","string"]},"to_time":{"type":["number","string"]},"trail":{"description":"Object or list"},"mode":{"type":"string","enum":["beauty","ids","depth","wire"]},"only":{"type":"boolean","description":"Isolate focus"},"follow":{"type":"boolean","description":"Track focus"},"try":{"type":"array","items":{"type":"object"},"description":"Preview commands privately"},"names":{"type":"boolean","description":"Label names and ids"},"width":{"type":"integer","description":"Per frame. Still 640, sheet 320"},"height":{"type":"integer","description":"Per frame"},"columns":{"type":"integer"},"draft":{"type":"boolean","default":true,"description":"One sample, false uses four"},"output":{"type":"string","description":"Save server .png and return path and size. Includes apply.look."},"branch":{"type":"string"}}}},
+{"name":"measure","description":"Problems, motion, geometry, gaps, batched poses or verification. For constraints and reusable watches request scene help verify.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"what":{"type":"string","enum":["problems","bounds","motion","contact","between","mesh","pose","verify"]},"object":{"type":["string","integer"]},"other":{"type":["string","integer"]},"ignore":{"type":"array","items":{"type":["string","integer"]},"description":"Allow contacts except deep overlaps"},"time":{"type":["number","string"]},"from_time":{"type":["number","string"]},"to_time":{"type":["number","string"]},"steps":{"type":"integer","minimum":1,"description":"Intervals. N+1 samples. Max 240 between, 1000 motion, 1200 problems."},"involving":{"description":"Restrict problems","type":["string","integer","array"]},"try":{"type":"array","items":{"type":"object"},"description":"Preview commands privately"},"compact":{"type":"boolean","description":"Summarize between or motion with sampled extrema."},"objects":{"type":"array","minItems":1,"maxItems":32,"items":{"type":["string","integer","array"],"items":{"type":["string","integer"]},"minItems":1,"maxItems":16},"description":"Pose columns by subtree, shape prefix* or combined list. object scopes search."},"times":{"type":"array","minItems":1,"maxItems":241,"items":{"type":["number","string"]},"description":"Seconds or beats"},"field":{"type":"string","enum":["min_y","bounds","position"],"description":"Pose lowest y, flat [minXYZ,maxXYZ], or pivot xyz (exact selectors)."},"branch":{"type":"string"},"frames":{"type":"integer","minimum":1,"maximum":4096},"start_frame":{"type":"integer","minimum":0},"fps":{"type":"number"},"limit":{"type":"integer","minimum":0,"maximum":32},"watch":{"type":"string"},"checks":{"type":"array","items":{"type":"object"},"description":"kind height/speed/min_y/distance/gap, object, optional other, min/max or target+tolerance."}},"required":["what"]}},
+{"name":"library","description":"Find models or motions by text, show a part or save an object. Use apply with {\"op\":\"add\",\"part\":\"Mug\"} or {\"op\":\"perform\",\"part\":\"March and wave\",\"object\":\"Robot\",\"time\":0}. For motions save from_time and to_time.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["find","show","save"]},"text":{"type":"string"},"kind":{"type":"string","enum":["model","motion"]},"part":{"type":"string"},"object":{"type":["string","integer"]},"name":{"type":"string"},"about":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"by":{"type":"string"},"tall":{"type":"number"},"long":{"type":"number","description":"Its longest side"},"moving":{"type":"boolean"},"from_time":{"type":["number","string"]},"to_time":{"type":["number","string"]}},"required":["action"]}},
+{"name":"board","description":"Plan jobs by text, for, about, from_time, to_time and needs (1-based jobs). next avoids overlap. done with job, text and next:true hands off. See scene help team.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["read","post","plan","job","next","take","done","drop","wait","leave"]},"text":{"type":"string"},"to":{"description":"Names or \"person\" for viewer","type":["string","array"]},"about":{"description":"Object or list","type":["string","integer","array"]},"for":{"type":"string"},"needs":{"type":"array","items":{"type":"integer"}},"job":{"type":"integer"},"jobs":{"type":"array","items":{"type":"object"}},"next":{"type":"boolean","description":"Claim after done"},"seconds":{"type":"number","description":"Wait limit, default 60, max 600"},"from_time":{"type":["number","string"]},"to_time":{"type":["number","string"]},"all":{"type":"boolean","description":"Read older posts and finished jobs"}},"required":["action"]}},
+{"name":"history","description":"Own undo, redo, checkpoints and log. Fork a private branch, stage using apply, inspect then merge or discard.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["undo","redo","list","checkpoint","diff","revert","log","fork","stage","inspect","merge","discard"]},"name":{"type":"string"},"steps":{"type":"integer"},"branch":{"type":"string"},"verify":{"type":["object","string"],"description":"Checks or watch name"},"commands":{"type":"array","items":{"type":"object"}},"look":{"type":"object"},"compact":{"type":"boolean"}},"required":["action"]}},
+{"name":"file","description":"Save or load .skit, start new, or export .glb with named clips. Paths relative to the server.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"action":{"type":"string","enum":["save","load","export","new"]},"path":{"type":"string"},"object":{"type":["string","integer"],"description":"Export only this subtree"}},"required":["action"]}}
+]"##
+
+priv const TOOL_NAMES: [str; 8] = ["scene", "apply", "look", "measure", "library", "board", "history", "file"]
+
+priv fn say(move text: str) -> Answer { Answer { text, pic: .None } }
+
+pub fn Session.tool(mut s: Session, mut m: Meshes, name: str, v: std.json.Value, who: str, mut errand: Errand) -> Answer {
+    // Agents that share a connection each sign their calls.
+    let me: str = if v.get_view("who") is .Some(x) { let w = x.as_str() ?? ""; if w.trim() == "" || w.trim() == "you" { who.clone() } else { w.trim().clone() } } else { who.clone() }
+    let a = try { s.dispatch_agent(mut m, name, v, me, mut errand)? } catch {
+        Trouble { msg } => Answer { text: "$msg.", pic: .None, bad: true },
+    }
+    // A script may parse pose rows directly. Keep team news unread until a
+    // human-readable reply so a numerical check cannot waive the edit guard.
+    if a.json {
+        let n = s.crew.len()
+        let i = s.hand(me)
+        if i == n { s.crew[i].seen = s.news.len() }
+        s.crew[i].idle = false
+        s.crew[i].gone = false
+        return a
+    }
+    let news = s.catch_up(me)
+    if news != "" { a.text = "$news${a.text}" }
+    if name == "board" && !a.bad && (if v.get_view("action") is .Some(x) { (x.as_str() ?? "") == "leave" } else { false }) { let i = s.hand(me); s.crew[i].gone = true }
+    a
+}
+
+/// The scene with "try" commands done to it, for a look nobody else sees.
+priv fn Session.tried(s: Session, v: std.json.Value) -> Option<Session> fails { Trouble } {
+    let .Some(c) = v.get_view("try") else { return .None }
+    let t = Session.new()
+    t.doc = s.doc.clone()
+    t.shelf = s.shelf.clone()
+    t.run_value(c.to_owned(), "you", 0, false)?
+    .Some(move t)
+}
+
+pub fn Session.tool_inner(mut s: Session, mut m: Meshes, name: str, raw: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    if name == "board" { return say(s.tool_board(raw, who)?) }
+    if name == "apply" {
+        if raw.get_view("if_revision") is .Some(expected) {
+            if expected.as_u64() != .Some(s.rev) { fail trouble("stale edit, current revision is ${s.rev}. Nothing changed") }
+        }
+        let receipt = say("")
+        let a = s.tool_apply(raw, who, mut receipt)?
+        if raw.get_view("verify") is .Some(_) {
+            if !a.text.ends_with("\n") { a.text.push("\n") }
+            a.text.push(receipt.text)
+            a.pic = move receipt.pic
+            return a
+        }
+        // The picture comes with the answer, which saves asking for it.
+        if raw.get_view("look") is .Some(l) {
+            let e = Errand.None
+            let seen = try { s.tool_inner(mut m, "look", if l.is_object() { l.to_owned() } else { std.json.Value.parse("{}") ?? std.json.Value.Null }, who, mut e)? } catch { Trouble { msg } => Answer { text: "But the look didn't work: $msg.", pic: .None } }
+            if seen.text != "" { a.text.push("${seen.text}\n") }
+            if seen.pic is .Some(p) { a.pic = .Some(p.clone()) }
+        }
+        return a
+    }
+    // Times can be written as beats.
+    let v = clocked(s.doc, raw)?
+    if name == "scene" {
+        if v.get_view("fields") is .Some(_) || v.get_view("objects") is .Some(_) || v.get_view("after") is .Some(_) || v.get_view("limit") is .Some(_) {
+            return Answer { text: scene_rows(s,v)?, pic: .None, json: true }
+        }
+        if v.get_view("summary") is .Some(x) {
+            let .Some(on) = x.as_bool() else { fail trouble("summary should be true or false") }
+            if on { return Answer { text: scene_summary(s,v)?, pic: .None, json: true } }
+        }
+        if v.get_view("help") is .Some(x) { return say(guide(text(x, "help")?)?) }
+        let root: u32 = if v.get_view("object") is .Some(x) { find(s.doc, x)? } else { 0 }
+        let detail = view_num(v, "detail", 1.0)?
+        if detail != 0.0 && detail != 1.0 && detail != 2.0 { fail trouble("\"detail\" should be 0, 1 or 2") }
+        let depth = view_num(v, "depth", 61.0)?
+        if depth < 0.0 || depth > 61.0 || depth != std.f32.round(depth) { fail trouble("\"depth\" should be a whole number from 0 to 61. Use 0 for the object alone") }
+        let ranged = v.get_view("from_time") is .Some(_) || v.get_view("to_time") is .Some(_)
+        let compact = false
+        if v.get_view("compact") is .Some(x) {
+            let .Some(b) = x.as_bool() else { fail trouble("\"compact\" should be true or false") }
+            compact = b
+        }
+        if (ranged || compact) && detail != 2.0 { fail trouble("use \"detail\":2 with \"from_time\", \"to_time\" or \"compact\" to see keys and pins") }
+        let from = view_num(v, "from_time", 0.0)?
+        let to = view_num(v, "to_time", s.doc.length)?
+        if from < 0.0 || to < 0.0 { fail trouble("\"from_time\" and \"to_time\" must be 0 or later") }
+        if to < from { fail trouble("\"to_time\" must be at or after \"from_time\". It defaults to the end of the scene") }
+        let scope = SceneScope { detail: detail.to_u32(), depth: depth.to_u32(), ranged, from, to, compact }
+        let t = view_num(v, "time", from)?
+        if v.get_view("since") is .Some(x) {
+            let since = x.as_u64() ?? 0
+            if since == 0 || since > s.rev { fail trouble("use a revision from 1 to ${s.rev} in this session, or omit since for a fresh view") }
+            if root != 0 || v.get_view("depth") is .Some(_) { fail trouble("omit object and depth with since. Changes include deleted and reparented objects") }
+            return say(describe_changes(s, since, t, scope))
+        }
+        return say("Revision ${s.rev}. ${describe_scope(s.doc, t, root, scope)}")
+    }
+    if name == "look" || name == "measure" {
+        if s.tried(v)? is .Some(t) { return t.inspect(mut m, name, v)? }
+        return s.inspect(mut m, name, v)?
+    }
+    if name == "library" { return s.tool_library(mut m, v, who, mut errand)? }
+    if name == "history" { return s.tool_history(v, who)? }
+    if name == "file" {
+        let act = if v.get_view("action") is .Some(x) { text(x, "action")? } else { "" }
+        if act == "new" {
+            whole(s, who, "starting a new scene")?
+            s.run(between(s.doc, Doc.new()), "New scene", who, 0, false)?
+            s.reset_agent_context()
+            return say("Started a new, empty scene. Undo brings the old one back.")
+        }
+        let .Some(x) = v.get_view("path") else { fail trouble("say where with \"path\", like \"robot.skit\"") }
+        let path = text(x, "path")?
+        if act == "save" {
+            let body: str = ""
+            put_doc(mut body, s.doc)
+            errand = Errand.Save { path: path.clone(), body: move body }
+            return say("Saved ${s.doc.objects.len()} objects to $path")
+        }
+        if act == "load" {
+            whole(s, who, "loading a file")?
+            errand = Errand.Load { path: path.clone() }
+            return say("")
+        }
+        if act == "export" {
+            if !path.ends_with(".glb") { fail trouble("exports are .glb files, so end \"path\" with .glb") }
+            let root: u32 = if v.get_view("object") is .Some(o) { find(s.doc, o)? } else { 0 }
+            m.ready(s.doc)
+            let data = glb(s.doc, m, root)
+            let n = std.num.max(1, s.doc.clips.len())
+            let size = data.len()
+            errand = Errand.Bytes { path: path.clone(), data: move data }
+            return say("Exported $path, $size bytes, with $n ${if n == 1 { "animation" } else { "animations" }}")
+        }
+        fail trouble("\"action\" should be save, load, export or new")
+    }
+    fail trouble("there is no tool \"$name\".${did_you_mean(name, TOOL_NAMES)}")
+}
+
+/// Borrow the shared scene directly, or inspect a private preview.
+priv fn Session.inspect(s: Session, mut m: Meshes, name: str, v: std.json.Value) -> Answer fails { Trouble } {
+    if name == "measure" { return s.tool_measure(v)? }
+    let l = read_look(s.doc, v)?
+    m.ready(s.doc)
+    if l.alone is .Some(_) {
+        let d = s.doc.clone()
+        l.isolate(mut d)
+        return l.answer(picture(d, m, l, v))
+    }
+    l.answer(picture(s.doc, m, l, v))
+}
+
+pub fn Look.answer(l: Look, move pic: Picture) -> Answer {
+    let note: str = if l.times.len() > 1 { "${l.times.len()} frames, in reading order." } else { "" }
+    if l.small { note.push("${if note == "" { "" } else { " " }}That was larger than a picture can be, so ${if l.times.len() > 1 { "each frame" } else { "it" }} is ${l.shot.w}x${l.shot.h}.") }
+    return Answer { text: move note, pic: .Some(move pic) }
+}
+
+/// Refuses anything that would sweep away everyone's work at once.
+priv fn whole(s: Session, who: str, what: str) fails { Trouble } {
+    let near: Vec<str> = []
+    for x in s.done { if x.who != who && x.who != "you" && !near.contains(x.who) { near.push(x.who.clone()) } }
+    if near.len() > 0 { fail trouble("$what would replace the work of ${list_of(near)}, who share this scene. Undo takes back only your own steps") }
+}
+
+/// Takes in a file's text. It goes through the command layer, so loading can be undone.
+pub fn Session.load(mut s: Session, body: str, who: str) -> Answer {
+    try {
+        let d = read_doc(body)?
+        s.run(between(s.doc, d), "Load \"${d.name}\"", who, 0, false)?
+        s.reset_agent_context()
+        say("Loaded \"${d.name}\": ${d.objects.len()} objects.")
+    } catch { Trouble { msg } => Answer { text: "$msg.", pic: .None, bad: true } }
+}
+
+priv fn Session.tool_apply(mut s: Session, v: std.json.Value, who: str, mut receipt: Answer) -> Answer fails { Trouble } {
+    let ids = if v.get_view("ids") is .Some(q) { q.as_bool() ?? fail trouble("ids should be true or false") } else { false }
+    let commands = std.json.Value.Null
+    let sure = false
+    if v.get_view("again") is .Some(x) {
+        if x.as_bool() ?? false {
+            for h in s.held { if h.0 == who { commands = std.json.Value.parse(h.1) ?? std.json.Value.Null } }
+            if commands.is_null() { fail trouble("nothing of yours was held back; send the \"commands\"") }
+            sure = true
+        }
+    }
+    if !sure {
+        let .Some(c) = v.get_view("commands") else { fail trouble("give the changes as \"commands\": [{\"op\": ...}]") }
+        commands = c.to_owned()
+    }
+    let dry = false
+    if v.get_view("dry_run") is .Some(x) { dry = x.as_bool() ?? fail trouble("dry_run should be true or false") }
+    let compact = if v.get_view("compact") is .Some(x) { x.as_bool() ?? false } else { false }
+    let next = s.doc.next
+    let rev = s.rev
+    // Board chatter advances rev without invalidating the previous diagnostics.
+    if !dry && !compact && s.checked != rev {
+        if s.checked == 0 || s.news.len() > 0 && s.news[s.news.len() - 1].rev > s.checked {
+            s.issues = problems_over(s.doc, [0.0], [], 0, [])
+        }
+        s.checked = rev
+    }
+    s.title = if v.get_view("label") is .Some(x) { x.as_str() ?? "" } else { "" }
+    s.sure = sure
+    let ran: Option<Trouble> = .None
+    let cmds = try { s.run_gated(commands, who, 0, dry, v, mut receipt)? } catch { Trouble { msg } => { ran = .Some(Trouble { msg }); [] } }
+    s.title = ""
+    s.sure = false
+    if ran is .Some(t) { fail t }
+    if dry { return say("That would work: ${cmds.len()} changes. Nothing was changed.") }
+    let out: str = "Done, revision ${s.rev}.\n"
+    if ids {
+        if s.rev == rev { out.push("No differences.\n") }
+        else { id_receipt(mut out,s.done[s.done.len()-1].other,s.doc) }
+    } else if !compact {
+        if s.rev == rev { out.push("No differences.\n") } else {
+            out.push(compare_step(s.done[s.done.len() - 1].other, s.doc))
+        }
+    }
+    for n in s.notes { out.push("$n\n") }
+    if ids { receipt_names(mut out,s.renamed) }
+    else { for r in s.renamed { out.push("The name \"${r.0}\" was taken, so yours is \"${r.1}\".\n") } }
+    if compact { return say(move out) }
+    let hint = s.suggest(next)
+    if hint != "" { out.push("$hint\n") }
+    // Point out anything this batch broke, so it can be fixed straight away.
+    if s.checked == s.rev { return say(move out) }
+    let current = problems_over(s.doc, [0.0], [], 0, [])
+    let fresh: u32 = 0
+    for p in current {
+        let had = false
+        for q in s.issues { if q == p { had = true; break } }
+        if !had && fresh < 6 {
+            if fresh == 0 { out.push("Worth checking:\n") }
+            out.push("! $p\n")
+            fresh += 1
+        }
+    }
+    s.issues = move current
+    s.checked = s.rev
+    say(move out)
+}
+
+priv fn Session.tool_library(mut s: Session, mut m: Meshes, v: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    let act = if v.get_view("action") is .Some(x) { text(x, "action")? } else { "find" }
+    let kind: str = if v.get_view("kind") is .Some(x) { text(x, "kind")? } else { "" }
+    if act == "find" {
+        let words: str = if v.get_view("text") is .Some(x) { text(x, "text")? } else { "" }
+        if s.shelf.parts.len() == 0 { return say("The library is empty.") }
+        let hits = s.shelf.search(words, kind)
+        if hits.len() == 0 { return say("Nothing in the library fits \"$words\". Try one plain word, or find with no text for the whole list.") }
+        let out: str = ""
+        if words == "" {
+            for k in ["model", "motion"] {
+                let names: Vec<str> = []
+                for i in hits { if s.shelf.parts[i].kind == k { names.push(s.shelf.parts[i].name.clone()) } }
+                if names.len() > 0 { out.push("${names.len()} ${k}s: ${std.text.join(names, ", ")}\n") }
+            }
+            return say(move out)
+        }
+        for i in 0..std.num.min(hits.len(), 12) { out.push("- ${s.shelf.parts[hits[i]].line()}\n") }
+        if hits.len() > 12 { out.push("and ${hits.len() - 12} more\n") }
+        return say(move out)
+    }
+    if act == "show" {
+        let .Some(x) = v.get_view("part") else { fail trouble("say which \"part\"") }
+        let k = s.shelf.part(text(x, "part")?)?
+        let f = s.shelf.parts[k]
+        let d = read_doc(f.body)?
+        let out: str = "${f.line()}\nTags: ${std.text.join(f.tags, ", ")}. License: ${f.license}.\n"
+        if f.kind == "motion" {
+            let names: Vec<str> = []
+            for o in d.objects { if o.tracks.len() > 0 { names.push(o.name.clone()) } }
+            out.push("Moves ${list_of(names)}. To see it on your character: look with try:[{\"op\":\"perform\",\"part\":\"${f.name}\",\"object\":...}] and times:12.")
+            return say(move out)
+        }
+        out.push(describe(d, 0.0, 0, 0))
+        m.ready(d)
+        let wide = std.f32.clamp(view_num(v, "width", 480.0)?, 64.0, 1000.0).to_u32()
+        let tall = wide * 3 / 4
+        let box = d.extent(0.0)
+        return Answer { text: move out, pic: .Some(Picture { w: wide, h: tall, px: draw(d, m, Shot { w: wide, h: tall, t: 0.0, lens: fit(box, "three_quarter", wide, tall), mode: .Beauty, names: false, fine: 2 }) }) }
+    }
+    if act != "save" { fail trouble("\"action\" should be find, show or save") }
+    let .Some(x) = v.get_view("object") else { fail trouble("say which \"object\" to save, with everything inside it") }
+    let id = find(s.doc, x)?
+    let .Some(at) = s.doc.index(id) else { fail missing(id) }
+    let f = Part { name: s.doc.objects[at].name.clone(), kind: if kind == "" { "model" } else { kind.clone() }, about: "", tags: [], by: called(who), license: "CC0", size: math.Vec3.ZERO, count: 0, length: 0.0, body: "" }
+    if v.get_view("name") is .Some(y) { f.name = text(y, "name")?.trim().clone() }
+    if v.get_view("about") is .Some(y) { f.about = text(y, "about")? }
+    if v.get_view("by") is .Some(y) { f.by = text(y, "by")? }
+    if v.get_view("tags") is .Some(y) { for i in 0..y.len() { if y.at_view(i) is .Some(z) { f.tags.push(text(z, "tags")?) } } }
+    let p = if f.kind == "motion" {
+        f.size = stand_height(s.doc, id)
+        let from = view_num(v, "from_time", 0.0)?
+        let to = view_num(v, "to_time", s.doc.length)?
+        motion_from(s.doc, id, from, to)?
+    } else {
+        let moving = if v.get_view("moving") is .Some(y) { y.as_bool() ?? false } else { false }
+        part_from(s.doc, id, view_num(v, "tall", 0.0)?, view_num(v, "long", 0.0)?, moving)?
+    }
+    p.name = f.name.clone()
+    if f.kind == "model" {
+        p.objects[0].name = f.name.clone()
+        f.size = stand_height(p, 1)
+    }
+    f.count = p.objects.len().to_u32() - (if f.kind == "model" { 1 } else { 0 })
+    f.length = p.length
+    let body = part_file(p, f)
+    let faults = part_faults(body)
+    if faults.len() > 0 { fail trouble("not saved yet: ${std.text.join(faults, "; ")}") }
+    let had = false
+    for q in s.shelf.parts { if same(q.name, f.name) { had = true } }
+    s.shelf.stock(body)?
+    errand = Errand.Shelve { file: file_word(f.name), body: move body }
+    say("${if had { "Replaced" } else { "Saved" }} ${f.line()}")
+}
+
+/// A safe file name.
+priv fn file_word(name: str) -> str {
+    let out: str = ""
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..low.len() {
+        // Letters outside a to z become dashes.
+        if !std.text.is_char_boundary(low, i) || !std.text.is_char_boundary(low, i + 1) { if out.len() > 0 && !out.ends_with("-") { out.push("-") }; continue }
+        let c = low[i..i + 1]
+        if "abcdefghijklmnopqrstuvwxyz0123456789".contains(c) { out.push(c) } else if out.len() > 0 && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out == "" { "part" } else { out }
+}
+
+/// Points out that something just started from nothing is already in the library.
+priv fn Session.suggest(mut s: Session, next: u32) -> str {
+    if s.doc.next <= next || s.shelf.parts.len() == 0 { return "" }
+    let names: Vec<str> = []
+    for o in s.doc.objects {
+        if o.id < next || names.len() > 3 { continue }
+        for p in s.shelf.parts {
+            if p.kind != "model" || s.shelf.told.contains(p.name) || !same(o.name, p.name) || o.kind == .Camera || o.kind == .Lamp { continue }
+            // Not when it came from there.
+            let from_there = o.kind == .Group && s.doc.below(o.id).len().to_u32() == p.count
+            if !from_there { names.push(p.name.clone()) }
+        }
+    }
+    if names.len() == 0 { return "" }
+    for n in names { s.shelf.told.push(n.clone()) }
+    "The library already has ${list_of(names)}: {\"op\":\"add\",\"part\":\"${names[0]}\", ...} drops one in."
+}
+
+priv fn Session.tool_measure(s: Session, v: std.json.Value) -> Answer fails { Trouble } {
+    let what = if v.get_view("what") is .Some(x) { text(x, "what")? } else { "problems" }
+    if what == "verify" {
+        let report = verify_run(s.doc,v)?
+        return Answer { text: report.text, pic: .None, json: true }
+    }
+    if what == "pose" { return Answer { text: pose_rows(s.doc, v)?, pic: .None, json: true } }
+    let from = view_num(v, "from_time", 0.0)?
+    let to = view_num(v, "to_time", s.doc.length)?
+    if what == "problems" {
+        let skip: Vec<u32> = []
+        if v.get_view("ignore") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { skip.push(find(s.doc, x)?) } } }
+        let within: u32 = if v.get_view("object") is .Some(x) { find(s.doc, x)? } else { 0 }
+        let times: Vec<f32> = []
+        if v.get_view("time") is .Some(x) { times.push(num(x, "time")?) } else {
+            let moving = false
+            for o in s.doc.objects { if o.tracks.len() > 0 || o.pins.len() > 0 { moving = true } }
+            // Ten looks a second catches almost any collision.
+            let usual = std.f32.clamp(std.f32.round((to - from) * 10.0), 8.0, 300.0)
+            let n: u32 = if moving { std.f32.clamp(view_num(v, "steps", usual)?, 1.0, 1200.0).to_u32() } else { 0 }
+            for i in 0..n + 1 { times.push(from + (to - from) * i.to_f32() / std.f32.max(n.to_f32(), 1.0)) }
+        }
+        let out: str = ""
+        let near: Vec<u32> = []
+        if v.get_view("involving") is .Some(x) { if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(y) { near.push(find(s.doc, y)?) } } } else { near.push(find(s.doc, x)?) } }
+        for p in problems_over(s.doc, times, skip, within, near) { out.push("! $p\n") }
+        if out == "" { return say(if within != 0 { "No part of it runs into another at the ${times.len()} moments checked." } else { "No problems found: nothing floats, sinks or overlaps at the ${times.len()} moments checked." }) }
+        return say(move out)
+    }
+    let .Some(x) = v.get_view("object") else { fail trouble("say which \"object\" to measure") }
+    let id = find(s.doc, x)?
+    let t = view_num(v, "time", 0.0)?
+    if what == "motion" {
+        if to < from { fail trouble("\"to_time\" must be at or after \"from_time\". It defaults to the end of the scene") }
+        let compact = if v.get_view("compact") is .Some(c) { c.as_bool() ?? fail trouble("compact should be true or false") } else { false }
+        return say(motion_path(s.doc,id,from,to,std.f32.clamp(view_num(v,"steps",12.0)?,1.0,1000.0).to_u32(),compact))
+    }
+    if what == "contact" { return say(contact(s.doc, id, from, to)) }
+    if what == "mesh" {
+        let .Some(i) = s.doc.index(id) else { fail missing(id) }
+        if s.doc.objects[i].kind != .Shape { fail trouble("\"${s.doc.objects[i].name}\" has no surface of its own; name one of the shapes inside it") }
+        let q = finished(s.doc.objects[i])?
+        let f = q.flaws()
+        let out: str = "${q.p.len()} points, ${q.f.len()} faces, ${q.mesh().ix.len() / 3} triangles. "
+        if f.open + f.shared == 0 { out.push("The surface is closed, with nothing broken.") } else {
+            out.push("Broken:")
+            if f.open > 0 { out.push(" ${f.open} open edges (a hole);") }
+            if f.shared > 0 { out.push(" ${f.shared} edges shared by too many faces;") }
+            out.push(" one is at ")
+            put_vec(mut out, f.at)
+        }
+        return say(move out)
+    }
+    let out: str = ""
+    if what == "bounds" {
+        let b = s.doc.bounds(id, t)
+        if b.is_empty() { fail trouble("that object has no visible shape to measure") }
+        out.push("From ")
+        short_vec(mut out, b.min)
+        out.push(" to ")
+        short_vec(mut out, b.max)
+        out.push(", which is ")
+        short_vec(mut out, b.max.sub(b.min))
+        out.push(" wide, high and deep.")
+        return say(move out)
+    }
+    if what == "between" {
+        let .Some(y) = v.get_view("other") else { fail trouble("say the \"other\" object") }
+        let id2 = find(s.doc, y)?
+        // Over a stretch of time if one was given, else at one moment.
+        let ranged = v.get_view("from_time") is .Some(_) || v.get_view("to_time") is .Some(_)
+        let steps = view_num(v, "steps", 12.0)?
+        let n: u32 = if ranged { std.f32.clamp(steps, 1.0, 240.0).to_u32() } else { 0 }
+        let compact = if v.get_view("compact") is .Some(c) { c.as_bool() ?? false } else { false }
+        let left = shapes_in(s.doc, id)
+        let right = shapes_in(s.doc, id2)
+        let least: f32 = 1.0e9
+        let when: f32 = 0.0
+        let w: Vec<math.Transform> = []
+        let work = Work.new()
+        for k in 0..n + 1 {
+            let q = if ranged { from + (to - from) * k.to_f32() / n.to_f32() } else { t }
+            s.doc.worlds_into(q, mut w, mut work)
+            // Only a full trace needs a separate minimum for every sample.
+            let g = if compact { least } else { 1.0e9 }
+            for i in left {
+                for j in right { if i != j { g = capped_gap(s.doc, i, j, w, g) } }
+            }
+            if g < least { least = g; when = q }
+            if ranged && !compact {
+                put_num(mut out, short(q))
+                out.push("s ")
+                put_num(mut out, short(g))
+                out.push("\n")
+            }
+        }
+        if least > 1.0e8 { fail trouble("one of them has no visible shape to measure") }
+        if ranged && (compact || steps != n.to_f32()) { out.push("${n + 1} moments checked. ") }
+        out.push(if ranged { "Closest at " } else { "At " })
+        put_num(mut out, short(when))
+        out.push(if least < 0.0 { "s: they overlap by " } else { "s: the gap is " })
+        put_num(mut out, short(std.f32.abs(least)))
+        out.push("m.")
+        return say(move out)
+    }
+    fail trouble("\"what\" should be problems, bounds, motion, contact, between, mesh, pose or verify")
+}
+
+/// The set of visible shapes in each subtree stays fixed throughout a measurement.
+priv fn shapes_in(d: Doc, id: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.objects.len() {
+        if d.objects[i].kind == .Shape && inside(d, i, id) && !hidden(d, i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Session.tool_history(mut s: Session, v: std.json.Value, who: str) -> Answer fails { Trouble } {
+    let act = if v.get_view("action") is .Some(x) { text(x, "action")? } else { "list" }
+    let name = if v.get_view("name") is .Some(x) { text(x, "name")? } else { "checkpoint" }
+    if act == "undo" || act == "redo" {
+        let n = std.f32.clamp(view_num(v, "steps", 1.0)?, 1.0, 1000.0).to_u32()
+        let was = s.doc.clone()
+        let did: u32 = 0
+        for k in 0..n {
+            let good = try { let _ = if act == "undo" { s.undo_mine(who)? } else { s.redo_mine(who)? }; true } catch { Trouble { msg } => { if k == 0 { fail trouble(msg) }; false } }
+            if !good { break }
+            did += 1
+        }
+        return say("${if act == "undo" { "Undid" } else { "Redid" }} $did.\n${compare(was, s.doc)}")
+    }
+    if act == "list" {
+        let out: str = "${s.done.len()} steps so far, ${s.undone.len()} undone.\n"
+        let i: u64 = if s.done.len() > 15 { s.done.len() - 15 } else { 0 }
+        while i < s.done.len() {
+            out.push("${i + 1}. ${s.done[i].label} (${s.done[i].who})\n")
+            i += 1
+        }
+        for k in s.marks { out.push("Checkpoint \"${k.name}\"\n") }
+        return say(move out)
+    }
+    if act == "log" {
+        let all: u64 = 0
+        for st in s.done { all += st.cmds.len() }
+        if all == 0 { return say("The log is empty.") }
+        let most = std.f32.clamp(view_num(v, "steps", 100.0)?, 1.0, 1.0e9).to_u64()
+        let skip: u64 = if all > most { all - most } else { 0 }
+        let out: str = if skip > 0 { "The last $most of $all commands. steps gives more.\n" } else { "" }
+        let i: u64 = 0
+        for st in s.done { for c in st.cmds { if i >= skip { put_cmd(mut out, c); out.push("\n") }; i += 1 } }
+        return say(move out)
+    }
+    if act == "checkpoint" {
+        s.mark(name)
+        return say("Checkpoint \"$name\" set.")
+    }
+    if act != "diff" && act != "revert" { fail trouble("choose a history action. Use branch for fork, stage, inspect, merge or discard") }
+    for i in 0..s.marks.len() {
+        if s.marks[i].name != name { continue }
+        if act == "diff" { return say(compare(s.marks[i].doc, s.doc)) }
+        whole(s, who, "going back to a checkpoint")?
+        let cmds = between(s.doc, s.marks[i].doc)
+        if cmds.len() == 0 { return say("The scene already matches \"$name\".") }
+        s.run(move cmds, "Return to \"$name\"", who, 0, false)?
+        return say("Back to \"$name\". Undo returns to where you were.")
+    }
+    let names: Vec<str> = []
+    for k in s.marks { names.push(k.name.clone()) }
+    fail trouble("there is no checkpoint \"$name\".${did_you_mean(name, names)}")
+}
+
+/// Common header for complete states and incremental live updates.
+pub fn Session.panel_json(r: Session) -> str {
+    let s: str = "{\"skit\":1,\"rev\":${r.rev},\"next\":${r.doc.next},\"name\":"
+    put_text(mut s, r.doc.name)
+    s.push(",\"length\":")
+    put_num(mut s, r.doc.length)
+    s.push(",\"ground\":${r.doc.ground},\"light\":")
+    put_light(mut s, r.doc.light)
+    s.push(",\"mood\":\"${mood_of(r.doc.light)}\"")
+    s.push(",\"clips\":")
+    put_clips(mut s, r.doc)
+    s.push(",\"beats\":")
+    put_beats(mut s, r.doc)
+    r.put_board(mut s)
+    s.push(",\"steps\":[")
+    let n = r.done.len()
+    let i: u64 = if n > 40 { n - 40 } else { 0 }
+    let first = i
+    while i < n {
+        if i > first { s.push(",") }
+        s.push("[")
+        put_text(mut s, r.done[i].label)
+        s.push(",")
+        put_text(mut s, r.done[i].who)
+        s.push("]")
+        i += 1
+    }
+    s.push("],\"count\":$n,\"redo\":${r.undone.len()}")
+    s
+}
+
+/// Scene facts, recent history and every object, for a viewer's panels.
+pub fn Session.state_json(r: Session) -> str { r.full_state(0) }
+
+pub fn Session.full_state(r: Session, epoch: u64) -> str {
+    let s = r.panel_json()
+    if epoch != 0 { s.push(",\"epoch\":\"$epoch\"") }
+    s.push(",\"objects\":[")
+    for j in 0..r.doc.objects.len() {
+        if j > 0 { s.push(",") }
+        s.push("{")
+        put_object(mut s, r.doc.objects[j])
+        s.push("}")
+    }
+    s.push("]}")
+    s
+}
+
+/// Only send the part of the manual an agent asks for.
+priv fn guide(topic: str) -> str fails { Trouble } {
+    match topic {
+        "build" => r##"Units: metres, seconds, degrees. +x right, +y up, +z toward the front. Things face +z.
+Assemblies expand into editable objects. Examples:
+{"op":"cabinet","name":"Base","size":[0.8,0.9,0.6],"style":"shaker","drawers":3,"top":true} or doors:2, pulls and plinth default on. Pivot at floor center.
+{"op":"floor","size":[3,4],"material":"oak","seed":42} creates staggered planks centered at pos. Supply boardWidth, boardLength, gap and thickness in meters.
+{"op":"array","part":"Mug","count":3,"by":[0.2,0,0]} or replace part with items:[{"name":"Pin","shape":"box","size":0.1}]. Replace count/by/pos with at:[[0,0,0],[1,0,0]] for irregular spacing.
+{"op":"blocks","material":"walnut","rows":[["Top",0,1,0,1.5,0.05,0.8,null,0.004]]} uses [name,x,y,z,width,height,depth,color?,bevel?] per box. Material presets also work on add and edit. Override color, rough and metal as usual.
+{"op":"parts","units":"mm","palette":[["#965431",0.54]],"rows":[["Fin","box",0,500,0,42,1000,64,0,3,null,{"count":19,"by":[67,0,0]}]]} mixes stock shapes. Rows [name,shape,x,y,z,w,h,d,finish?,bevel?,turn?,repeat?]. Use m (default) or mm. Finish is a preset, #color or zero-based [color,rough?,metal?,glow?] palette index. Repeat appends numbers from start (default 0). Limit 512 objects.
+turn is [x,y,z]: y is applied first, then x, then z. +x leans forward (and swings a hanging arm or leg back), +y turns to its left, +z tips its top toward -x.
+Refer to objects by name or id. A command can use objects made earlier in the same batch. In pos, turn and scale, null leaves an axis alone.
+Look in the library before modelling anything common. add {op, part:"Mug", name, scale, paint:{"Mug cup":"red"}, ...place} drops in a finished one. Parts are life size in metres, stand on their pivot and face the front, and every piece stays editable.
+add    {op, shape, name, size, color, parent, ...place}. Shapes: box ball cylinder cone pyramid wedge roof ring pill dome gem star heart tube, or group (an invisible joint to hang parts on) or camera, or lamp (a light bulb: color, glow is its brightness, and 1 is as bright as the sun from 1m away; use up to 8; only the sun casts shadows), or your own (see scene help model). size is [width,height,depth]. Cylinders, cones, pills and tubes stand along y; rings lie flat against the front (x, y).
+edit   {op, object, ...any field to change}
+move   {op, object, by:[x,y,z]} or a place
+copy   {op, object, name, by}. Copies everything inside it too.
+delete {op, object}
+scene  {op, name, length, ground, light}. light is day, sunset, night, overcast, studio or dark, or {mood, turn, height, power, sun, sky, haze, fill, floor}: turn and height (degrees) place the sun, sky, haze and floor are colors, fill (a number) is how strong the soft light from all round is."##,
+        "model" => r##"Give a shape steps:[...] in add, or add more later with model {op, object, steps}. edit with steps replaces them all. Steps run in order, in metres from the shape's middle, and stay editable, so resizing keeps a bevel its width.
+Start from a stock shape, or draw one: profile:[[radius,height],...] spun round y (a lathe: vases, wheels, bottles; repeat the first point last for a ring), outline:[[x,y],...] with depth (flat cut-outs), path:[[x,y,z],...] with thick and thick_end (tubes, tails, handles, horns), or points and faces, or blobs of clay (below). curve:true smooths a profile or outline; sides sets how round. Points are measured from the pivot.
+{extrude:FACES, by, scale} pulls faces out, or in if by is below 0. {inset:FACES, by} frames a face with a smaller one. {push:FACES, by:[x,y,z], scale, turn} moves faces. {bevel:0.02, faces, flat} rounds sharp edges; almost everything looks better with a small one, last. {smooth:2} turns a blocky shape into a soft one: ideal for bodies and creatures. {loop:"y", at or count} adds lines to extrude from.
+{cut, join or keep:SHAPE, size, pos, turn} takes away, adds or keeps only the overlap with another shape; times with spin:[x,y,z] or step:[x,y,z] repeats it, for gear teeth and rows of holes.
+{taper:"y", by:0.5} (by is how wide the far end is, 1 leaves it alone) {twist:"y", by:90} {bend:"y", by:45} {mirror:"x"} {repeat:5, by:[x,y,z], turn_by}.
+CLAY for soft characters and organic shapes: blobs that melt together, {blobs:[{at:[x,y,z], r}, {from, to, r, r_end} for limbs, {at, size:[w,h,d], turn} for eggs, plus box:true for rounded boxes], blend:0.08, detail:40}. In a blob, mirror:true adds its twin at -x, cut:true carves, blend overrides. Draw it in its resting pose with the feet at y 0.
+SKIN {op:"edit", object:"Body", skin:"Hips"} makes a shape bend with a group and every group inside it (or a list of groups). Build the skeleton of groups first, inside the clay, then key, walk or pin the joints as usual: one soft body that bends at every knee. Pose joints with key, not edit: editing a joint's resting place fits the skin to it afresh. Put eyes and hats inside the Head group.
+FACES: top bottom left right front back sides all, new (what the last step made), {near:[x,y,z]} or {facing:[x,y,z], within:20}.
+Prefer one modelled shape to many loose ones where parts never move apart."##,
+        "animate" => r##"key    {op, object, time, pos|by|turn|turn_by|scale|fov|glow, ease}, or one axis such as "turn.y":30. With no values it records where the object is at that time. ease shapes the motion from this key to the next: smooth (usual: flows on through a row of smooth keys, slowing only where the motion turns back), rest (eases to a stop at each key), linear, in (falling: speeds up like gravity), out, overshoot, bounce (lands and hops), spring, hold.
+spline {op, object, channel, from, to, start_rate, end_rate}. Fit smooth keys through their exact values with continuous velocity and acceleration. Optional channel is pos, turn, scale or one axis. Default covers position, rotation and FOV. Holds separate shots, rests stop. Free ends keep moving. Specify rates in units per second to set endpoint slopes, e.g. 0 to stop. Can overshoot between keys. Also accepts tangent on a key. Reapply spline after edits.
+burst {op, name, emitter, pos, count, from, to, velocity, spread, radial, drag, life, seed}. Bakes 1–512 editable particles under gravity. Birth pos is local to the optional emitter at each launch. World-space options include radius on XZ, plane (launch height and return), acceleration, size, shape, color, rough, metal and glow. Velocities use m/s and drag uses 1/s.
+unkey  {op, object, channel, time or from, to}. Leave out the times to clear the channel: pos, turn, scale or one axis like turn.y
+pin    {op, object, from, to, at, on, turn, limb}. Holds a foot or hand still in the world while the body moves; the limb above it bends to reach. at is a world point (leave it out to hold where it is at from); on:"ground" or an object sets its height. Two pins less than 2s apart are joined by a step: the foot swings over in an arc, lift metres high (0 slides), peeling its heel by roll degrees. Limbs are thigh > shin > foot, each a group, or a single stiff leg > foot. unpin {op, object, from, to} lets go for that stretch
+reach  {op:"edit", object:"Foot L", reach:"Foot L goal"}. For kicks, falls, heel rolls and hands on moving things: the limb always bends to put its end on another object, which you key freely like anything else. Make the goal a group outside the limb, where the end starts; put it inside another group to pivot about a toe or to carry it along. Pins win while they last. reach_time:[from, to, blend] says when it reaches; without it, always. bend (front, back or a direction) on the foot or hand says which way the knee or elbow points; knees go front and elbows back unless told.
+walk   {op, object, feet:[left,right], from, to, steps, lift, end}. Key the whole character travelling first, then walk plants its feet along the way without sliding and dips its hips. Give four feet as front left, front right, back left, back right. end:"stride" stops mid-step, to run on into a trip or a jump.
+settle {op, object, on, from, to, preserve_outside}. Sample one landing on a flat top or "ground", then key the lowest point. Include time on either side. The default brackets contact with the original positions. Set preserve_outside:false for a single key that can affect other times. Verify with measure between or look.
+repeat {op, object, from, to, times, by}. Plays that stretch of keys times in all, for the object and everything inside it. by moves each repeat along.
+shift  {op, object, from, to, later, stretch}. Slides keys in time (later below 0 is earlier) or stretches them (2 is twice as slow), for everything inside it too.
+perform {op, part:"Trip and fall", object, time, speed, blend}. Puts a motion from the library on a character, from where it stands and the way it faces. Joints match by name: Hips Chest Neck Head, Arm Forearm Hand and Thigh Shin Foot with L or R. blend is how many seconds it takes to ease in.
+mirror {op, object, other, later}. Copies one limb's motion to the limb on the other side, flipped left to right.
+beat   {op, name, time}. Names a moment, such as "face lands" at 3.75. Any time can then be written as a beat: time:"face lands", from:"face lands + 0.2". Moving a beat later on moves every key and pin timed to it, whoever made them, by stretching the time between the beats on either side. Name the main moments before anyone animates.
+clip   {op, name, from, to}. Names a stretch of the timeline, such as "walk" from 0 to 1. Games play clips by name."##,
+        "place" => r##"Place with pos:[x,y,z] (the pivot), or words: on, above, below, left_of, right_of, in_front_of, behind, next_to (an object, or "ground" for on), plus gap. They combine: {on:"Table", left_of:"Lamp"}. on alone finds a clear spot; with pos it keeps your x and z and sets the height. In a key, on is worked out from the pose at that time, so {op:"key", object:"Robot", time:4, on:"Desk"} drops a fallen robot, or just its head, exactly onto the desk.
+origin: center (usual), bottom, top, left, right, front or back puts the pivot there. Use origin top on an arm or leg so it swings from the shoulder or hip.
+look_at: an object or a point in the world. In a key with from and to in place of time, it keeps looking the whole way: eyes on the camera, a camera on a runner. about: a point or object to swing round, with turn_by, which then turns about the parent's x, y and z axes, not the object's own.
+Other fields: turn, scale (passed to children; size is not), rough 0-1, metal 0-1, glow 0-3, fov, hidden, decor (true for surface detail such as wood grain or lettering, which problem checks then leave alone).
+
+The pos and turn of something with a parent are relative to that parent. Keys past the end make the scene longer."##,
+        "verify" => r##"measure {"what":"verify","watch":"span","fps":24,"frames":288,"checks":[{"kind":"distance","object":"Rotor L","other":"Rotor R","target":1.7168,"tolerance":0.001}]}
+Use height (pivot Y), speed (metres/s), min_y (lowest visible shape), distance (pivot to other) or gap (signed shape separation to other). Set min and/or max instead of target and tolerance. Sampling starts at start_frame (0 by default). Limit is 4096 frames, limit defaults to four failed samples per check. Only sampled times are checked.
+Optional watch saves this check set for the session. Recheck with measure {"what":"verify","watch":"span"}. apply accepts verify:"span" or verify:{frames,checks,...}. Include look for an inline candidate render, dry_run:true to preview without committing. Use if_revision on a shared apply to reject stale edits.
+history fork with a branch name, then use branch on apply, scene, measure or look. Use history inspect, merge or discard with the same name and who. Verify again when merging."##,
+        "team" => r##"The team's message board: talk to the other agents and the person watching, share out the work, and wait for news without checking again and again.
+
+read   everyone here, what they are on, the open jobs and the messages so far
+post   {text, to, about}. Leave out to for everyone. about names the objects it concerns: nobody changes those before reading it
+plan   {jobs:[{text, for, needs, about, from_time, to_time}, ...]}. The whole list at once, which is the fastest way to run a team: one agent plans, the rest call next until nothing is left. Many small jobs beat a few big ones. Write each so that someone who has read nothing else can do it: what, where, which objects and beats, how it should look, how to check it, and what to leave alone. needs counts from 1 in this list
+next   gives you the next job that is ready, with notes from the jobs before it. It skips jobs that overlap active work on the same object or its descendants. Adjacent stretches can run together. Only the owner can finish or drop active work. If nothing is ready, next waits. Do it, then done with next: true
+job    {text, for, needs, about, from_time, to_time}. Work to be done: for one agent, or for whoever is free if you leave out for. about and the times say which objects and which stretch of the film are theirs while they are on it, so two people never animate the same thing at once. needs lists the numbers of jobs that must be done first; their owner hears when it can start
+take   {job}, done {job, text, next}, drop {job}
+wait   {seconds, about}. Answers the moment there is a message or a job for you, or someone changes the objects in about. You show as free to help while you wait
+leave  {text} when you are finished for good
+
+Messages also come with your next call to any tool. To go fast as a team: put up small jobs that can be done side by side, name the beats, build rough stand-ins first so nobody waits for a finished model, take the next open job as soon as one is done, and ask for help rather than doing a long job alone."##,
+        _ => fail trouble("choose a help topic from build, model, place, animate, verify or team"),
+    }
+}

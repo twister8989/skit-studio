@@ -1,0 +1,161 @@
+namespace photo
+
+priv fn job_response(mut scene: Studio, d: studio.Doc, v: std.json.Value, line: [u8]) -> str
+    needs { std.sys.Fs, Rays, Denoise, MeshOpt, std.tasks.Tasks, std.sys.Clock } fails { studio.Trouble } {
+    let msg = std.json.Value.parse_bytes(line) ?? fail studio.Trouble { msg: "invalid JSON" }
+    request(mut scene,d,v,msg)?
+}
+
+priv fn request(mut scene: Studio, d: studio.Doc, v: std.json.Value, msg: std.json.Value) -> str
+    needs { std.sys.Fs, Rays, Denoise, MeshOpt, std.tasks.Tasks, std.sys.Clock } fails { studio.Trouble } {
+    if msg is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "quality" && k != "time" && k != "frames" && k != "stride" && k != "edge" && k != "columns" && k != "output" && k != "camera" && k != "cameras" && k != "fullSize" && k != "exposure" && k != "bloom" && k != "grain" {
+                fail studio.Trouble { msg: "unexpected field $k in render request" }
+            }
+        }
+    }
+    let quality = if msg.get_view("quality") is .Some(_) { word(msg,"quality") } else { "preview" }
+    if quality=="auto" { quality=auto_quality(msg) }
+    if quality == "" || (quality == "custom" && !flag(v,"feature")) { fail studio.Trouble { msg: "choose draft, preview or cinema" } }
+    // A request overrides the original shot for this export only.
+    if msg.get_view("frames") is .Some(frames) {
+        return sequence(mut scene,d,v,msg,frames,quality)?
+    }
+    for k in ["columns","stride","edge"] {
+        if msg.get_view(k) is .Some(_) { fail studio.Trouble { msg:"$k needs a frames range" } }
+    }
+    let base=scene.shot
+    if msg.get_view("time") is .Some(x) {
+        let t=(x.as_f64() ?? fail studio.Trouble { msg:"time must be seconds" }).to_f32()
+        base=retime_shot(d,v,scene.shot,t)?
+    }
+    let g = grade_at(v,base.t)
+    for key in ["exposure","bloom","grain"] {
+        if msg.get_view(key) is .Some(val) {
+            if quality == "draft" { fail studio.Trouble { msg: "use preview or cinema for $key" } }
+            let x = val.as_f64() ?? fail studio.Trouble { msg: "expected a number for $key" }
+            let f = x.to_f32()
+            if x < 0.0 || !std.f32.is_finite(f) { fail studio.Trouble { msg: "expected a finite nonnegative $key" } }
+            if key == "exposure" { g.exposure = f }
+            else if key == "bloom" { g.bloom = f }
+            else { g.grain = f }
+        }
+    }
+    let full = flag(msg,"fullSize") || flag(v,"fullSize")
+    let output = word(msg,"output")
+    if msg.get_view("cameras") is .Some(cameras) {
+        if msg.get_view("camera") is .Some(_) || !cameras.is_array() || cameras.len() == 0 || cameras.len() > 16 {
+            fail studio.Trouble { msg: "choose camera or a list of 1–16 camera names" }
+        }
+        if !output.contains("{n}") || !output.ends_with(".png") {
+            fail studio.Trouble { msg: "use a numbered output pattern such as view-{n}.png" }
+        }
+        // Validate all the views before writing any files. A single render
+        // already parallelizes the pixels, so share one scene and one film.
+        let start = std.sys.Clock.now()
+        let counts=snapshot(scene.accel)
+        let views: Vec<studio.Shot> = []
+        let paths: Vec<str> = []
+        for i in 0..cameras.len() {
+            let name = cameras.at_view(i) ?? fail studio.Trouble { msg: "missing camera" }
+            if name.as_str() is .None { fail studio.Trouble { msg: "expected a camera name" } }
+            let job = std.json.object()
+            job.push("camera",name.to_owned())
+            views.push(reframe(d,base,job.finish())?)
+            paths.push(output.replace("{n}","${i+1}"))
+        }
+        let c = film(views[0],v,quality,full)?
+        for i in 0..views.len() {
+            let _ = draw(mut scene,d,v,views[i],quality,full,paths[i],g)?
+        }
+        let ms = (std.sys.Clock.now()-start)/1000000
+        return "{\"quality\":${std.json.encode(quality)},\"outputs\":${std.json.encode(paths)},\"width\":${c.width},\"height\":${c.height},\"ms\":$ms${device_receipt(v,quality)}${ray_receipt(scene.accel,quality,counts)}}"
+    }
+    let shot = reframe(d,base,msg)?
+    draw(mut scene,d,v,shot,quality,full,output,g)?
+}
+
+priv fn process(mut scene: Studio, d: studio.Doc, v: std.json.Value, args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, Rays, Denoise, MeshOpt, std.tasks.Tasks, std.sys.Clock } {
+    try {
+        let shot = scene.shot
+        if args[2] == "--session" || args[2] == "--mcp" {
+            scene.persistent = true
+            let r = std.io.StdinLineReader.new(std.io.Options.default())
+            if args[2] == "--session" { std.sys.Stdio.write_out("{\"ready\":true}\n")? }
+            while r.next_line_bytes()? is .Some(line) {
+                if line.len() == 0 { continue }
+                if args[2] == "--mcp" {
+                    let response = rpc(mut scene,d,v,line)
+                    if response != "" { std.sys.Stdio.write_out("$response\n")? }
+                    continue
+                }
+                let answer = try { job_response(mut scene,d,v,line)? } catch {
+                    studio.Trouble { msg } => "{\"error\":${std.json.encode(msg)}}"
+                }
+                std.sys.Stdio.write_out("$answer\n")?
+            }
+        } else if args[2] == "--compare" {
+            for q in ["draft","preview","cinema"] {
+                let reply = draw(mut scene,d,v,shot,q,flag(v,"fullSize"),"${args[3]}-$q.png",grade_at(v,shot.t))?
+                std.sys.Stdio.write_out("$reply\n")?
+            }
+        } else {
+            let quality = if args.len() == 4 { args[3].clone() } else if v.get_view("quality") is .Some(_) { word(v,"quality") } else { "cinema" }
+            if quality=="auto" { quality="cinema" }
+            let reply = draw(mut scene,d,v,shot,quality,flag(v,"fullSize"),args[2],grade_at(v,shot.t))?
+            std.sys.Stdio.write_out("$reply\n")?
+        }
+    } catch {
+        studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not read request or write response"); return 1 },
+        std.io.TooLong { .. } => { std.sys.Stdio.eprintln("request too long"); return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Rays, Denoise, MeshOpt } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--devices" { return print_devices() }
+        if args.len() < 3 || args.len() > 4 || ((args[2] == "--compare" || args[2] == "--pack") && args.len() != 4) || ((args[2] == "--session" || args[2] == "--mcp") && args.len() != 3) {
+            std.sys.Stdio.eprintln("usage: skit-photo scene.skit shot.json { output.png [draft|preview|cinema|custom|auto] | --compare prefix | --session | --mcp | --pack compact.json }")
+            return 1
+        }
+        let d = try { studio.read_doc(std.sys.Fs.read_text(args[0])?)? } catch {
+            studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not open Skit document"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Skit document is not UTF-8"); return 1 }
+        }
+        let raw = try { std.json.Value.parse(std.sys.Fs.read_text(args[1])?)? } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid settings JSON"); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not open settings"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("settings are not UTF-8"); return 1 }
+        }
+        if args[2] == "--pack" {
+            if !args[3].ends_with(".json") || args[3] == args[1] {
+                std.sys.Stdio.eprintln("choose a separate .json output file")
+                return 1
+            }
+            try {
+                let data = compact_shot(d,raw)?.encode()
+                std.sys.write_text(args[3],data)?
+                std.sys.Stdio.write_out("{\"bytes\":${data.len()}}\n")?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write packed settings"); return 1 },
+                studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            return 0
+        }
+        let v = try { expand_shot(d,raw)? } catch { studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+        try { configure_device(v)? } catch { studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+        let scene = try { prepare(d,v)? } catch { studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+        let status = process(mut scene,d,v,args)
+        stop_rays(mut scene.accel)
+        release_guide(mut scene.world)
+        if scene.world.id != 0 { Rays.close(scene.world.id) }
+        status
+    }
+}

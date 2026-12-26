@@ -1,0 +1,77 @@
+namespace studio
+
+test "scoped scene depth starts at the requested object or each root" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Bot"},
+        {"op":"add","shape":"group","name":"Hips","parent":"Bot"},
+        {"op":"add","shape":"group","name":"Leg","parent":"Hips"},
+        {"op":"add","shape":"box","name":"Foot","parent":"Leg"},
+        {"op":"add","shape":"group","name":"Background"}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "scene", "{}")
+    assert !a.bad && a.text.contains("      #4 Foot (box) pos") && a.text.contains("#5 Background")
+    a = ask(mut s, "scene", r#"{"depth":0,"detail":0}"#)
+    assert !a.bad && a.text.contains("#1 Bot") && a.text.contains("#5 Background") && !a.text.contains("Hips")
+    a = ask(mut s, "scene", r#"{"object":2,"depth":1}"#)
+    assert !a.bad && a.text.contains("#2 Hips") && a.text.contains("  #3 Leg")
+    assert !a.text.contains("Foot") && !a.text.contains("Background") && !a.text.contains("#1 Bot")
+}
+
+test "scoped scene includes keys at both ends, beats and an independent pose time" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Hips"},
+        {"op":"add","shape":"group","name":"Leg","parent":"Hips"},
+        {"op":"beat","name":"start","time":1},
+        {"op":"beat","name":"land","time":3.6},
+        {"op":"key","object":"Hips","time":1,"pos":[1,2,3],"turn.x":20},
+        {"op":"key","object":"Hips","time":3.6,"pos":[4,2,3],"ease":"linear"},
+        {"op":"key","object":"Hips","time":3.8,"pos":[5,2,3]},
+        {"op":"key","object":"Hips","time":4,"pos":[6,2,3]}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "scene", r#"{"detail":2}"#)
+    assert !a.bad && a.text.contains("1s=1") && a.text.contains("4s=6") && a.text.contains("Leg")
+    a = ask(mut s, "scene", r#"{"object":"Hips","detail":2,"depth":0,"from_time":3.6,"to_time":3.8}"#)
+    assert !a.bad && a.text.contains("Hips (group) pos [4,2,3]") && !a.text.contains("Leg")
+    assert a.text.contains("pos.x: 3.6s=4(linear) 3.8s=5") && !a.text.contains("4s=6") && !a.text.contains("1s=1")
+    assert !a.text.contains("turn.x:") && a.text.contains("Beats: land") && !a.text.contains("start")
+    a = ask(mut s, "scene", r#"{"object":"Hips","detail":2,"depth":0,"from_time":"land","to_time":"land + 0.2","time":"start","compact":true}"#)
+    assert !a.bad && a.text.contains("pos [1,2,3]") && a.text.contains("pos.x: 3.6s=4(linear) 3.8s=5")
+    assert a.text.contains("pos.y: 2 (2 equal keys)") && !a.text.contains("3.8s=2")
+    a = ask(mut s, "scene", r#"{"detail":2,"from_time":3.7,"to_time":3.7}"#)
+    assert !a.bad && a.text.contains("no keys or pins in range") && !a.text.contains("Beats:")
+    a = ask(mut s, "scene", r#"{"detail":2,"from_time":4}"#)
+    assert !a.bad && a.text.contains("4s=6") && !a.text.contains("3.8s=5")
+}
+
+test "scoped scene includes pins that span or touch a window" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Leg","pos":[0,1,0]},
+        {"op":"add","shape":"box","name":"Foot","parent":"Leg","pos":[0,-1,0]},
+        {"op":"pin","object":"Foot","from":0,"to":1},
+        {"op":"pin","object":"Foot","from":2,"to":4},
+        {"op":"pin","object":"Foot","from":5,"to":6}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "scene", r#"{"object":"Foot","detail":2,"from_time":3,"to_time":3.5}"#)
+    assert !a.bad && a.text.contains("pins: 2-4s at") && !a.text.contains("0-1s") && !a.text.contains("5-6s")
+    a = ask(mut s, "scene", r#"{"object":"Foot","detail":2,"to_time":2}"#)
+    assert !a.bad && a.text.contains("0-1s") && a.text.contains("2-4s") && !a.text.contains("5-6s")
+}
+
+test "scoped scene explains invalid ranges, levels and options" {
+    let s = Session.new()
+    for args in [r#"{"depth":-1}"#, r#"{"depth":0.5}"#, r#"{"depth":62}"#] {
+        let a = ask(mut s, "scene", args)
+        assert a.bad && a.text.contains("depth")
+    }
+    let a = ask(mut s, "scene", r#"{"detail":2,"from_time":4,"to_time":3}"#)
+    assert a.bad && a.text.contains("to_time") && a.text.contains("from_time")
+    a = ask(mut s, "scene", r#"{"from_time":3}"#)
+    assert a.bad && a.text.contains("detail")
+    a = ask(mut s, "scene", r#"{"detail":2,"compact":"yes"}"#)
+    assert a.bad && a.text.contains("compact")
+    a = ask(mut s, "scene", r#"{"detail":2,"to_time":"typo"}"#)
+    assert a.bad && a.text.contains("typo")
+}

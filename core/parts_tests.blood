@@ -1,0 +1,49 @@
+namespace studio
+
+test "mixed parts match individual adds exactly with mm units, bevels and shared finishes" {
+    let s = Session.new()
+    let t = Session.new()
+    let compact = r##"[{"op":"add","name":"Cabinet","shape":"group"},{"op":"parts","parent":"Cabinet","units":"mm","palette":[["#965431",0.54],["#ffe4a1",0.41,0.8,0.1]],"rows":[["Slat","box",1163,1395,-1544,43,2790,64,0,3,null,{"count":3,"by":[66.8,0,0],"start":7}],["Dial","cylinder",75,0,30,45,14,45,1,null,[90,0,0]],["Globe","ball",50,630,0,30,30,30,"ceramic"]]}]"##
+    let long = r##"[{"op":"add","name":"Cabinet","shape":"group"},
+        {"op":"add","parent":1,"name":"Slat 7","shape":"box","pos":[1.163,1.395,-1.544],"size":[0.043,2.79,0.064],"color":"#965431","rough":0.54,"steps":[{"bevel":0.003}]},
+        {"op":"add","parent":1,"name":"Slat 8","shape":"box","pos":[1.2298,1.395,-1.544],"size":[0.043,2.79,0.064],"color":"#965431","rough":0.54,"steps":[{"bevel":0.003}]},
+        {"op":"add","parent":1,"name":"Slat 9","shape":"box","pos":[1.2966,1.395,-1.544],"size":[0.043,2.79,0.064],"color":"#965431","rough":0.54,"steps":[{"bevel":0.003}]},
+        {"op":"add","parent":1,"name":"Dial","shape":"cylinder","pos":[0.075,0,0.03],"size":[0.045,0.014,0.045],"turn":[90,0,0],"color":"#ffe4a1","rough":0.41,"metal":0.8,"glow":0.1},
+        {"op":"add","parent":1,"name":"Globe","shape":"ball","pos":[0.05,0.63,0],"size":[0.03,0.03,0.03],"material":"ceramic"}]"##
+    let c = s.run_json(compact,"A",0,false)?
+    let _ = t.run_json(long,"A",0,false)?
+    assert c.len()==6 && s.done.len()==1 && s.doc==t.doc
+    assert s.undo() && s.doc.objects.len()==0
+    assert s.redo() && s.doc==t.doc
+    let _ = s.run_json(r#"{"op":"edit","object":"Slat 8","color":"red"}"#,"A",0,false)?
+    assert s.doc.objects[1].color==s.doc.objects[3].color && s.doc.objects[2].color!=s.doc.objects[1].color
+}
+
+test "parts support dry runs and a verified commit without bypassing ordinary validation" {
+    let s = Session.new()
+    let a = r##"{"op":"parts","rows":[["Glass","cylinder",0,0.5,0,0.3,1,0.3,"#ff0"],["Cup","box",1,0,1,1,1,1]]}"##
+    assert s.run_json(a,"A",0,true)?.len()==2 && s.doc.objects.len()==0
+    let b = "{\"commands\":[$a],\"compact\":true,\"verify\":{\"frames\":1,\"checks\":[{\"kind\":\"min_y\",\"object\":\"Glass\",\"min\":0}]}}"
+    assert !ask(mut s,"apply",b).bad
+    assert s.doc.objects[0].color==0xffff00 && s.doc.objects[1].color==0xb9c0cc
+    assert s.done.len()==1
+    let stable = s.doc.clone()
+    for item in [
+        r#"{"op":"parts","parent":4294967297,"rows":[["Bad","box",0,0,0,1,1,1]]}"#,
+        r##"{"op":"parts","parent":"#4294967297","rows":[["Bad","box",0,0,0,1,1,1]]}"##,
+        r#"{"op":"parts","rows":[]}"#,
+        r#"{"op":"parts","units":"in","rows":[["Bad","box",0,0,0,1,1,1]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,0]]}"#,
+        r#"{"op":"parts","rows":[["Bad","lamp",0,0,0,1,1,1]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,-1,1,1]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,null,-1]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,null,null,12]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,null,null,null,{"count":513,"by":[0,0,1]}]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,null,null,null,{"count":2,"by":[0,0,1],"extra":1}]]}"#,
+        r#"{"op":"parts","rows":[["Bad","box",0,0,0,1,1,1,null,null,null,{"count":0,"by":[0,0,1]}]]}"#,
+        r#"{"op":"parts","palette":[["red",1.4]],"rows":[["Bad","box",0,0,0,1,1,1,0]]}"#
+    ] {
+        assert (try s.run_json("[{\"op\":\"delete\",\"object\":\"Cup\"},$item]","A",0,false)).is_err()
+        assert s.doc==stable && s.done.len()==1
+    }
+}

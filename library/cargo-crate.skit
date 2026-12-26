@@ -1,0 +1,15 @@
+{"part":{"name":"Cargo crate","kind":"model","about":"Reinforced orange supply box with ribbed panels, side plates and catches","tags":["game","industrial","cargo","sci-fi","box","storage","prop"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.845,0.5801,0.6169],"count":12},"skit":1,"name":"Cargo crate","next":14,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Cargo crate","kind":"group"},
+{"id":2,"name":"Cargo crate body","kind":"group","parent":1,"pos":[1.4813508e-8,0.008947062,-0.0141661875],"scale":[0.9941177,0.9941177,0.9941177]},
+{"id":3,"name":"Cargo crate shell","kind":"shape","shape":"box","steps":[{"bevel":0.032}],"parent":2,"pos":[0,0.277,0],"size":[0.785,0.493,0.549],"color":"#c15f2c","rough":0.45,"metal":0.15},
+{"id":4,"name":"Cargo crate base","kind":"shape","shape":"box","steps":[{"bevel":0.016}],"parent":2,"pos":[0,0.051,0],"size":[0.825,0.102,0.573],"color":"#36454e","rough":0.43,"metal":0.54},
+{"id":5,"name":"Cargo crate top","kind":"shape","shape":"box","steps":[{"bevel":0.015}],"parent":2,"pos":[0,0.511,0],"size":[0.831,0.106,0.578],"color":"#354751","rough":0.41,"metal":0.56},
+{"id":6,"name":"Cargo crate inlay","kind":"shape","shape":"box","steps":[{"bevel":0.008}],"parent":2,"pos":[0,0.564,0],"size":[0.617,0.021,0.431],"color":"#dd7839","rough":0.51},
+{"id":7,"name":"Cargo crate braces","kind":"shape","shape":"box","steps":[{"bevel":0.015},{"repeat":2,"by":[0.67,0,0]},{"repeat":2,"by":[0,0,0.462]}],"parent":2,"pos":[-0.335,0.277,-0.231],"size":[0.11,0.572,0.13],"color":"#465a64","rough":0.34,"metal":0.6},
+{"id":8,"name":"Cargo crate tag","kind":"shape","shape":"box","steps":[{"bevel":0.008}],"parent":2,"pos":[0,0.313,0.276],"size":[0.416,0.221,0.019],"color":"#28404d","rough":0.39,"metal":0.32},
+{"id":9,"name":"Cargo crate ridges","kind":"shape","shape":"box","steps":[{"bevel":0.006},{"repeat":8,"by":[0.049,0,0]}],"parent":2,"pos":[-0.172,0.312,0.287],"size":[0.025,0.158,0.022],"color":"#607178","rough":0.35,"metal":0.53},
+{"id":10,"name":"Cargo crate latches","kind":"shape","shape":"box","steps":[{"bevel":0.007},{"repeat":2,"by":[0.422,0,0]}],"parent":2,"pos":[-0.211,0.46,0.299],"size":[0.087,0.12,0.025],"color":"#162b3a"},
+{"id":11,"name":"Cargo crate claws","kind":"shape","shape":"box","steps":[{"bevel":0.004},{"repeat":2,"by":[0.422,0,0]}],"parent":2,"pos":[-0.211,0.463,0.316],"size":[0.062,0.06,0.017],"color":"#ebb143","rough":0.31,"metal":0.46},
+{"id":12,"name":"Cargo crate end plate","kind":"shape","shape":"box","steps":[{"bevel":0.009},{"repeat":2,"by":[-0.788,0,0]}],"parent":2,"pos":[0.394,0.304,0],"size":[0.022,0.172,0.251],"color":"#314952"},
+{"id":13,"name":"Cargo crate grip","kind":"shape","shape":"box","steps":[{"bevel":0.009},{"repeat":2,"by":[-0.826,0,0]}],"parent":2,"pos":[0.413,0.309,0],"size":[0.024,0.048,0.212],"color":"#a0acaa","rough":0.34,"metal":0.62}
+]}

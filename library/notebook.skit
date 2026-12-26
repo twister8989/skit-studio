@@ -1,0 +1,7 @@
+{"part":{"name":"Notebook","kind":"model","about":"Closed dark red notebook","tags":["book","diary","journal","school"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.1744,0.0153,0.21],"count":4},"skit":1,"name":"Notebook","next":6,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Notebook","kind":"group"},
+{"id":2,"name":"Notebook body","kind":"group","parent":1,"pos":[-0.0,0.0004069767,-0.0],"scale":[0.116279066,0.116279066,0.116279066]},
+{"id":3,"name":"Notebook cover","kind":"shape","shape":"box","steps":[{"cut":"box","size":[1.5,0.085,2.2],"pos":[0.03,0,0]},{"bevel":0.012}],"parent":2,"pos":[0,0.0625,0],"size":[1.5,0.125,1.8],"color":"#4a2028"},
+{"id":4,"name":"Notebook pages","kind":"shape","shape":"box","parent":2,"pos":[0.005,0.0625,0],"size":[1.45,0.085,1.75],"color":"#d6c9aa","rough":0.95},
+{"id":5,"name":"Notebook band","kind":"shape","shape":"box","parent":2,"pos":[0.55,0.0625,0],"size":[0.05,0.132,1.806],"color":"#1f1a1c","rough":0.7}
+]}

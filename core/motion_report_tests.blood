@@ -1,0 +1,69 @@
+namespace studio
+
+test "motion report isolates parent cuts, checks contact, and leaves the scene untouched" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Hero"},
+        {"op":"add","shape":"box","parent":"Hero","pos":[0,0.5,0],"name":"Foot"},
+        {"op":"add","shape":"box","parent":"Hero","name":"Spare","pos":[55,1,0],"hidden":true},
+        {"op":"add","shape":"group","name":"Truck"},
+        {"op":"add","shape":"camera","parent":"Truck","name":"Lens","pos":[0,0.5,5],"fov":60},
+        {"op":"key","object":"Truck","time":0,"pos.x":0,"ease":"hold"},
+        {"op":"key","object":"Truck","time":0.5,"pos.x":2},
+        {"op":"beat","name":"cue","time":0.5}
+    ]"#,"you",0,false)?
+    let before = s.doc.clone()
+    let args = std.json.Value.parse(r#"{"object":"Hero","camera":"Lens","fps":10,"to":1,"on":"ground","contact":["cue",1],"probes":["Foot"]}"#)?
+    let r = motion_report(s.doc,args,.None)?
+    assert std.json.Value.parse(r)?.is_object()
+    assert r.contains(r#""frames":10,"fps":10,"cuts":1,"near_clips":0,"edge_risks":0"#)
+    assert r.contains(r#""camera_accel_m_s2":[0,"#) && r.contains(r#""screen_jerk_px_f3":[0,"#)
+    assert r.contains(r#""rays":10,"blocked":0,"missed":0"#)
+    assert r.contains(r#""min_gap_m":[0,0],"max_contact_gap_m":[0,0.5],"off_support":0"#)
+    assert s.doc == before
+}
+
+test "motion report locates occlusion, clipping and an elevated landing" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Hero","pos":[0,1.75,0]},
+        {"op":"add","shape":"box","name":"Lens cover","pos":[0,1.75,2]},
+        {"op":"add","shape":"box","name":"Pad","pos":[0,0.5,0]},
+        {"op":"add","shape":"camera","name":"Lens","pos":[0,1.75,5]}
+    ]"#,"you",0,false)?
+    let args = std.json.Value.parse(r#"{"object":"Hero","camera":"Lens","to":1,"fps":4,"on":"Pad","probes":["Hero"]}"#)?
+    let r = motion_report(s.doc,args,.None)?
+    assert r.contains(r#""rays":4,"blocked":4,"missed":0,"first_block":[0,1,2]"#)
+    assert r.contains(r#""max_contact_gap_m":[0.25,0]"#)
+    let _ = s.run_json(r#"{"op":"edit","object":"Lens","pos":[0,1.75,0.45]}"#,"you",0,false)?
+    let z = motion_report(s.doc,args,.None)?
+    assert z.contains(r#""near_clips":4"#) && z.contains(r#""margin_px":null"#)
+    let _ = s.run_json(r#"{"op":"edit","object":"Lens","pos":[15,1.75,5]}"#,"you",0,false)?
+    assert motion_report(s.doc,args,.None)?.contains(r#""edge_risks":4"#)
+}
+
+test "motion report measures acceleration and a translated chapter seam" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Actor"},
+        {"op":"add","shape":"camera","name":"Lens","pos":[0,0,5]},
+        {"op":"key","object":"Actor","time":0,"pos.x":0,"tangent":0},
+        {"op":"key","object":"Actor","time":1,"pos.x":1,"tangent":2}
+    ]"#,"you",0,false)?
+    let n = Session.new()
+    let _ = n.run_json(r#"[
+        {"op":"add","shape":"box","name":"Actor"},
+        {"op":"add","shape":"camera","name":"Lens","pos":[10,0,5]},
+        {"op":"key","object":"Actor","time":0,"pos.x":11,"ease":"linear"},
+        {"op":"key","object":"Actor","time":1,"pos.x":13}
+    ]"#,"you",0,false)?
+    let args = std.json.Value.parse(r#"{"object":"Actor","camera":"Lens","to":1,"fps":4,"offset":[10,0,0]}"#)?
+    let r = motion_report(s.doc,args,.Some(n.doc.clone()))?
+    assert r.contains(r#""accel_m_s2":[2,0.25]"#)
+    assert r.contains(r#""join":{"position_m":0,"velocity_m_s":0,"rotation_deg":0,"camera_m":0,"camera_m_s":0,"camera_deg":0,"fov_deg":0,"screen_px":0}"#)
+    assert (try motion_report(s.doc,args,.None)) is .Err(_)
+    for bad in [r#""fps":0"#,r#""to":6"#,r#""on":"Actor""#,r#""probes":["Lens"]"#,r#""contact":[2,1]"#,r#""unknown":true"#] {
+        let v = std.json.Value.parse("{\"object\":\"Actor\",\"camera\":\"Lens\",$bad}")?
+        assert (try motion_report(s.doc,v,.None)) is .Err(_)
+    }
+}

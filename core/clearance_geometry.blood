@@ -1,0 +1,136 @@
+/// Closest approach of a sphere centre following a straight chord to a
+/// triangle mesh. Keep squared distances until reporting a gap in metres.
+namespace studio
+
+@derive(Copy)
+priv struct Approach {
+    sq: f32 = std.f32.INFINITY
+    u: f32 = 0.0
+}
+
+priv fn nearer(mut best: Approach, sq: f32, u: f32) {
+    if sq < best.sq || (sq == best.sq && u < best.u) { best = Approach { sq, u } }
+}
+
+// The closest point projects inside the face or lies on an edge. The
+// segment-segment routine handles vertices and collapsed edges as well.
+priv fn triangle_pass(mut best: Approach, p: math.Vec3, q: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    let normal = b.sub(a).cross(c.sub(a))
+    let den = normal.length_sq()
+    if den > 0.0 {
+        let start = p.sub(a).dot(normal)
+        let end = q.sub(a).dot(normal)
+        let u = if start == end { 0.0f32 } else { std.f32.clamp(start/(start-end),0.0,1.0) }
+        let r = p.lerp(q,u)
+        if b.sub(a).cross(r.sub(a)).dot(normal) >= 0.0 &&
+           c.sub(b).cross(r.sub(b)).dot(normal) >= 0.0 &&
+           a.sub(c).cross(r.sub(c)).dot(normal) >= 0.0 {
+            let height = if u <= 0.0 { start } else if u >= 1.0 { end } else { 0.0f32 }
+            nearer(mut best,height*height/den,u)
+            if start != end { return }
+        }
+    }
+    let ring = [a,b,c,a]
+    for j in 0..3 {
+        let edge = math.closest_seg_seg(p,q,ring[j],ring[j+1])
+        nearer(mut best,edge.point_a.distance_sq(edge.point_b),edge.s)
+    }
+}
+
+priv fn box_distance_sq(low: math.Vec3, high: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    low.sub(b).max(a.sub(high)).max(math.Vec3.ZERO).length_sq()
+}
+
+@derive(Copy)
+priv struct MovingFace { a: math.Vec3, b: math.Vec3, c: math.Vec3 }
+
+// Vertices relative to the probe at each endpoint. Subdivide only changing
+// triangles close enough to matter. At a leaf use the midpoint shape and
+// sweep its motion, separating translation from changes of the edge vectors.
+priv fn moving_face(mut best: Approach, a: MovingFace, b: MovingFace, lo: f32, hi: f32, depth: u32, limit: f32) {
+    let min = a.a.min(a.b).min(a.c).min(b.a).min(b.b).min(b.c)
+    let max = a.a.max(a.b).max(a.c).max(b.a).max(b.b).max(b.c)
+    let lower = min.max(max.neg()).max(math.Vec3.ZERO).length_sq()
+    if lower > limit || lower > best.sq { return }
+    let delta = b.a.sub(a.a)
+    let change = std.f32.max(b.b.sub(a.b).sub(delta).length_sq(),b.c.sub(a.c).sub(delta).length_sq())
+    let m = MovingFace { a: a.a.lerp(b.a,0.5), b: a.b.lerp(b.b,0.5), c: a.c.lerp(b.c,0.5) }
+    if depth > 0 && change > 0.000001 {
+        let mid = (lo+hi)*0.5
+        moving_face(mut best,a,m,lo,mid,depth-1,limit)
+        moving_face(mut best,m,b,mid,hi,depth-1,limit)
+    } else {
+        let candidate = Approach {}
+        let half = delta.scale(0.5)
+        triangle_pass(mut candidate,half,half.neg(),m.a,m.b,m.c)
+        nearer(mut best,candidate.sq,std.f32.lerp(lo,hi,candidate.u))
+    }
+}
+
+priv fn surface_pass(mesh: Mesh, old: math.Transform, w: math.Transform, p: math.Vec3, q: math.Vec3, limit: f32) -> Approach {
+    let best = Approach {}
+    let lo = p.min(q)
+    let hi = p.max(q)
+    let k: u64 = 0
+    while k+2 < mesh.ix.len() {
+        let x = mesh.p[mesh.ix[k].to_u64()]
+        let y = mesh.p[mesh.ix[k+1].to_u64()]
+        let z = mesh.p[mesh.ix[k+2].to_u64()]
+        let a = w.transform_point3(x)
+        let b = w.transform_point3(y)
+        let c = w.transform_point3(z)
+        k += 3
+        if old != w {
+            let start = MovingFace { a: old.transform_point3(x).sub(p), b: old.transform_point3(y).sub(p), c: old.transform_point3(z).sub(p) }
+            let end = MovingFace { a: a.sub(q), b: b.sub(q), c: c.sub(q) }
+            moving_face(mut best,start,end,0.0,1.0,8,limit)
+            continue
+        }
+        let lower = box_distance_sq(lo,hi,a.min(b).min(c),a.max(b).max(c))
+        if lower > limit || lower > best.sq { continue }
+        triangle_pass(mut best,p,q,a,b,c)
+    }
+    best
+}
+
+@derive(Copy)
+priv struct Obstacle {
+    index: u64
+    mesh: u64
+    center: math.Vec3
+    half: math.Vec3
+    actor: bool
+}
+
+// Build local bounds from actual render vertices once, including modelling
+// steps. Shared stock meshes inherit individual dimensions and pivot offsets.
+priv fn obstacle(i: u64, mesh: u64, actor: bool, o: Object, b: math.Aabb) -> Obstacle {
+    let size = o.span().scale(0.5)
+    Obstacle { index: i, mesh, actor,
+        center: b.max.add(b.min).mul(size).add(o.center),
+        half: b.max.sub(b.min).mul(size.abs()) }
+}
+
+priv fn obstacle_bounds(b: Obstacle, now: math.Transform) -> math.Aabb {
+    let center = now.transform_point3(b.center)
+    let half = now.x_axis.abs().scale(b.half.x).add(now.y_axis.abs().scale(b.half.y)).add(now.z_axis.abs().scale(b.half.z))
+    math.Aabb { min: center.sub(half), max: center.add(half) }
+}
+
+priv fn obstacle_matrix(o: Object, now: math.Transform) -> math.Transform {
+    let span = o.span()
+    math.Transform.from_cols(now.x_axis.scale(span.x),now.y_axis.scale(span.y),now.z_axis.scale(span.z),now.transform_point3(o.center))
+}
+
+priv fn rigid_pass(m: Meshes, b: Obstacle, o: Object, before: math.Transform, now: math.Transform,
+                   p: math.Vec3, q: math.Vec3, limit: f32) -> Approach {
+    let box = obstacle_bounds(b,now)
+    if before != now { box = join(box,obstacle_bounds(b,before)) }
+    if box_distance_sq(p.min(q),p.max(q),box.min,box.max) > limit+0.000001 { return Approach {} }
+    let matrix = obstacle_matrix(o,now)
+    if before.x_axis == now.x_axis && before.y_axis == now.y_axis && before.z_axis == now.z_axis {
+        let start = p.add(now.translation.sub(before.translation))
+        return surface_pass(m.all[b.mesh],matrix,matrix,start,q,limit)
+    }
+    surface_pass(m.all[b.mesh],obstacle_matrix(o,before),matrix,p,q,limit)
+}

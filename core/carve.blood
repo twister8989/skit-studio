@@ -1,0 +1,858 @@
+/// Cutting one solid with another, and the list of steps that turns a plain shape into a finished one.
+namespace studio
+
+@derive(Copy)
+priv struct Far { x: f64, y: f64, z: f64 }
+priv fn far_of(a: math.Vec3) -> Far { Far { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() } }
+@inline
+priv fn Far.dot(a: Far, b: Far) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+priv fn Far.sub(a: Far, b: Far) -> Far { Far { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn Far.cross(a: Far, b: Far) -> Far { Far { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+priv fn Far.unit(a: Far) -> Far {
+    let l = std.f64.sqrt(a.dot(a))
+    if l < 1.0e-30 { return Far { x: 0.0, y: 0.0, z: 0.0 } }
+    Far { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+/// A flat piece with the plane it lies in, and the face it was cut from.
+priv struct Piece { p: Vec<Far>, n: Far, w: f64, from: u32 }
+
+priv fn Piece.flip(q: Piece) -> Piece {
+    let p: Vec<Far> = []
+    let i = q.p.len()
+    while i > 0 { i -= 1; p.push(q.p[i]) }
+    Piece { p: move p, n: Far { x: -q.n.x, y: -q.n.y, z: -q.n.z }, w: -q.w, from: q.from }
+}
+
+/// Space split in two again and again by the faces of a solid. Children are places in the list;
+/// 0 means there is none, which is solid behind a plane and empty in front of it.
+priv struct Node { n: Far, w: f64, front: u32, back: u32 }
+
+priv const FLAT: f64 = 1.0e-6
+
+/// Sorts a piece against a plane: in front, behind, or lying in it, cutting it if it crosses.
+priv fn part(q: Piece, n: Far, w: f64, mut front: Vec<Piece>, mut back: Vec<Piece>, mut same: Vec<Piece>, mut other: Vec<Piece>) {
+    let d: Vec<f64> = []
+    let over = false
+    let under = false
+    for p in q.p {
+        let x = n.dot(p) - w
+        if x > FLAT { over = true }
+        if x < -FLAT { under = true }
+        d.push(x)
+    }
+    if !over && !under {
+        if n.dot(q.n) > 0.0 { same.push(q.clone()) } else { other.push(q.clone()) }
+        return
+    }
+    if !under { front.push(q.clone()); return }
+    if !over { back.push(q.clone()); return }
+    let f: Vec<Far> = []
+    let b: Vec<Far> = []
+    let m = q.p.len()
+    for i in 0..m {
+        let j = (i + 1) % m
+        let di = d[i]
+        let dj = d[j]
+        if di >= -FLAT { f.push(q.p[i]) }
+        if di <= FLAT { b.push(q.p[i]) }
+        if (di > FLAT && dj < -FLAT) || (di < -FLAT && dj > FLAT) {
+            // Always from the same end, so both neighbours get exactly the same point.
+            let a = q.p[i]
+            let c = q.p[j]
+            let da = di
+            let dc = dj
+            if c.x < a.x || (c.x == a.x && (c.y < a.y || (c.y == a.y && c.z < a.z))) { a = q.p[j]; c = q.p[i]; da = dj; dc = di }
+            let t = da / (da - dc)
+            let v = Far { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t, z: a.z + (c.z - a.z) * t }
+            f.push(v)
+            b.push(v)
+        }
+    }
+    if f.len() >= 3 { front.push(Piece { p: move f, n: q.n, w: q.w, from: q.from }) }
+    if b.len() >= 3 { back.push(Piece { p: move b, n: q.n, w: q.w, from: q.from }) }
+}
+
+priv fn tree_of(all: Vec<Piece>) -> Vec<Node> {
+    // Place 0 stands for "nothing".
+    let t: Vec<Node> = [Node { n: Far { x: 0.0, y: 0.0, z: 0.0 }, w: 0.0, front: 0, back: 0 }]
+    let work: Vec<Vec<Piece>> = []
+    let slot: Vec<u32> = []
+    work.push(all.clone())
+    slot.push(0)
+    let at: u64 = 0
+    while at < work.len() {
+        let mine = std.mem.take(mut work[at])
+        let where = slot[at]
+        at += 1
+        if mine.len() == 0 { continue }
+        // A piece from the middle of the list keeps the tree shallow enough.
+        let pick = mine.len() / 2
+        let n = mine[pick].n
+        let w = mine[pick].w
+        let me = t.len().to_u32()
+        t.push(Node { n, w, front: 0, back: 0 })
+        if where != 0 { if where & 1 == 0 { t[(where >> 1).to_u64()].front = me } else { t[(where >> 1).to_u64()].back = me } }
+        let f: Vec<Piece> = []
+        let b: Vec<Piece> = []
+        let c1: Vec<Piece> = []
+        let c2: Vec<Piece> = []
+        // The chosen piece is used up here even if rounding puts a corner of it off its own plane.
+        for k in 0..mine.len() { if k != pick { part(mine[k], n, w, mut f, mut b, mut c1, mut c2) } }
+        work.push(move f)
+        slot.push(me * 2)
+        work.push(move b)
+        slot.push(me * 2 + 1)
+    }
+    t
+}
+
+/// Keeps the parts of `all` that lie outside the solid (`inside` false) or inside it. Pieces that lie
+/// exactly in one of its faces are kept if they point the way `same` says.
+priv fn sift(t: Vec<Node>, all: Vec<Piece>, inside: bool, keep_same: bool, keep_other: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for q in all {
+        let start = out.len()
+        let work: Vec<Piece> = [q.clone()]
+        // Where each piece is, and 0 not yet touching, 1 lying in a face that points its way, 2 the other way.
+        let node: Vec<u32> = [1]
+        let flat: Vec<u8> = [0]
+        let lost = false
+        let at: u64 = 0
+        while at < work.len() {
+            let me = node[at]
+            let mark = flat[at]
+            let f: Vec<Piece> = []
+            let b: Vec<Piece> = []
+            let c1: Vec<Piece> = []
+            let c2: Vec<Piece> = []
+            let nd = t[me.to_u64()]
+            part(work[at], nd.n, nd.w, mut f, mut b, mut c1, mut c2)
+            at += 1
+            // A piece lying in the plane goes down both sides: just in front of it is one thing, just behind another.
+            for k in 0..3 {
+                let list = if k == 0 { std.mem.take(mut f) } else if k == 1 { std.mem.take(mut b) } else { let j = std.mem.take(mut c1); for x in c2 { j.push(x.clone()) }; j }
+                let coplanar = k == 2
+                for x in list {
+                    let m = mark
+                    let go: u32 = if k == 0 { nd.front } else { nd.back }
+                    if coplanar { m = if nd.n.dot(x.n) > 0.0 { 1 } else { 2 } }
+                    if go != 0 { work.push(x.clone()); node.push(go); flat.push(m); continue }
+                    // A leaf: in front of the last plane is outside, behind it is inside.
+                    let within = k != 0
+                    let good = if m == 0 { within == inside } else if !within { !inside } else if m == 1 { keep_same } else { keep_other }
+                    if good { out.push(x.clone()) } else { lost = true }
+                }
+            }
+        }
+        // Nothing was cut away, so the face goes in whole instead of in slices.
+        if !lost && out.len() > start {
+            while out.len() > start { let _ = try out.pop() }
+            out.push(q.clone())
+        }
+    }
+    out
+}
+
+priv fn pieces(s: Solid, first: u32) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..s.f.len() {
+        // Faces that aren't quite flat are cut in triangles, or the planes would lie.
+        let n = unit(s.big_normal(i))
+        let bent = false
+        for v in s.f[i].v { if std.f32.abs(s.p[v.to_u64()].sub(s.p[s.f[i].v[0].to_u64()]).dot(n)) > 0.000002 { bent = true } }
+        let hollow = false
+        let c = s.f[i].v.len()
+        for k in 0..c {
+            let a = s.p[s.f[i].v[k].to_u64()]
+            let b = s.p[s.f[i].v[(k + 1) % c].to_u64()]
+            let d = s.p[s.f[i].v[(k + 2) % c].to_u64()]
+            if unit(b.sub(a)).cross(unit(d.sub(b))).dot(n) < -0.0001 { hollow = true }
+        }
+        let parts: Vec<u32> = []
+        if bent || hollow { s.cut_up(s.f[i].v, n, mut parts) }
+        if parts.len() == 0 {
+            let p: Vec<Far> = []
+            for v in s.f[i].v { p.push(far_of(s.p[v.to_u64()])) }
+            put_piece(mut out, move p, first + i.to_u32())
+            continue
+        }
+        let k: u64 = 0
+        while k + 2 < parts.len() {
+            put_piece(mut out, [far_of(s.p[parts[k].to_u64()]), far_of(s.p[parts[k + 1].to_u64()]), far_of(s.p[parts[k + 2].to_u64()])], first + i.to_u32())
+            k += 3
+        }
+    }
+    out
+}
+priv fn put_piece(mut out: Vec<Piece>, move p: Vec<Far>, from: u32) {
+    let n = Far { x: 0.0, y: 0.0, z: 0.0 }
+    for k in 1..p.len() - 1 {
+        let c = p[k].sub(p[0]).cross(p[k + 1].sub(p[0]))
+        n = Far { x: n.x + c.x, y: n.y + c.y, z: n.z + c.z }
+    }
+    if n.dot(n) < 1.0e-24 { return }
+    n = n.unit()
+    let w = n.dot(p[0])
+    out.push(Piece { p: move p, n, w, from })
+}
+
+/// `how`: 0 takes `b` away from `a`, 1 joins them, 2 keeps only where both are.
+priv fn combine(a: Solid, b: Solid, how: u32) -> Solid {
+    let pa = pieces(a, 1)
+    let pb = pieces(b, 1 + a.f.len().to_u32())
+    let ta = tree_of(pa)
+    let tb = tree_of(pb)
+    let left = sift(tb, pa, how == 2, how != 0, how == 0)
+    let right = sift(ta, pb, how != 1, false, false)
+    let s = Solid { p: [], f: [] }
+    let group: Vec<u32> = []
+    for q in left { drop_in(mut s, q, false); group.push(q.from) }
+    for q in right { if how == 0 { drop_in(mut s, q.flip(), true) } else { drop_in(mut s, q, true) }; group.push(q.from) }
+    let b2 = a.box()
+    let near = b2.max.sub(b2.min).length() * 0.000004 + 0.000002
+    s.weld_group(near, mut group)
+    s.heal(near, mut group)
+    s.fuse(group)
+    let last: Vec<u32> = []
+    for i in 0..s.f.len() { last.push(i.to_u32() + 1) }
+    if s.flaws().thin + s.flaws().open + s.flaws().shared > 0 { s.heal(near, mut last) }
+    s
+}
+priv fn drop_in(mut s: Solid, q: Piece, fresh: bool) {
+    let v: Vec<u32> = []
+    for p in q.p { v.push(s.add(v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()))) }
+    s.f.push(Face { v: move v, fresh })
+}
+
+/// `weld`, for a list that has to stay in step with the faces.
+pub fn Solid.weld_group(mut s: Solid, near: f32, mut group: Vec<u32>) {
+    let alive: Vec<u32> = []
+    s.weld_keep(near, mut alive)
+    let tags = group.clone()
+    group.clear()
+    for i in alive { group.push(tags[i.to_u64()]) }
+}
+
+/// Faces thinner than the welding distance are only noise; the seams close over them.
+pub fn Solid.drop_slivers(mut s: Solid, near: f32, mut group: Vec<u32>) {
+    let f: Vec<Face> = []
+    let g: Vec<u32> = []
+    for i in 0..s.f.len() {
+        let long: f32 = 0.0
+        let c = s.f[i].v.len()
+        for k in 0..c { for j in 0..k { long = std.f32.max(long, s.p[s.f[i].v[k].to_u64()].distance(s.p[s.f[i].v[j].to_u64()])) } }
+        if s.big_normal(i).length() < near * 1.5 * long { continue }
+        f.push(Face { v: s.f[i].v.clone(), fresh: s.f[i].fresh })
+        g.push(group[i])
+    }
+    s.f = move f
+    group = move g
+}
+
+/// Points that lie on somebody else's edge are added to that edge, so neighbours meet corner to corner.
+/// Only edges with nobody on the other side are looked at.
+pub fn Solid.close_seams(mut s: Solid, near: f32) {
+    for _ in 0..6 {
+        let own = s.edges()
+        let loose = s.loose_points(own)
+        if loose.len() == 0 { return }
+        let changed = false
+        for i in 0..s.f.len() {
+            let k: u64 = 0
+            while k < s.f[i].v.len() {
+                let c = s.f[i].v.len()
+                let a = s.f[i].v[k]
+                let e = s.f[i].v[(k + 1) % c]
+                if own.contains(edge_key(e, a)) { k += 1; continue }
+                let pa = s.p[a.to_u64()]
+                let pe = s.p[e.to_u64()]
+                let dir = pe.sub(pa)
+                let long = dir.length_sq()
+                let best: f32 = 2.0
+                let hit: u32 = 0
+                for q in loose {
+                    if q == a || q == e { continue }
+                    let t = s.p[q.to_u64()].sub(pa).dot(dir) / long
+                    if t <= 0.0 || t >= 1.0 || t >= best { continue }
+                    if s.p[q.to_u64()].distance(pa.add(dir.scale(t))) < near && !s.f[i].v.contains(q) { best = t; hit = q }
+                }
+                if best < 2.0 { insert_at(mut s.f[i].v, k + 1, hit); changed = true }
+                k += 1
+            }
+        }
+        if !changed { break }
+    }
+}
+
+/// The points at the ends of edges that have a face on one side only.
+priv fn Solid.loose_points(s: Solid, own: Map<u64, u32>) -> Vec<u32> {
+    let seen = Set.new<u32>()
+    for x in s.f { for k in 0..x.v.len() {
+        let a = x.v[k]
+        let b = x.v[(k + 1) % x.v.len()]
+        if !own.contains(edge_key(b, a)) { let _ = seen.insert(a); let _ = seen.insert(b) }
+    } }
+    let out: Vec<u32> = []
+    for q in seen.items_view() { out.push(q) }
+    out
+}
+
+/// Rounding can leave hairline gaps where many faces meet at shallow angles. This pulls the loose
+/// points round a gap together, wider each time, and lays a face over whatever is still open.
+pub fn Solid.heal(mut s: Solid, near: f32, mut group: Vec<u32>) {
+    let wide = near
+    for _ in 0..4 {
+        s.drop_slivers(near, mut group)
+        s.close_seams(wide)
+        let own = s.edges()
+        let loose = s.loose_points(own)
+        if loose.len() == 0 { break }
+        wide *= 4.0
+        let to: Vec<u32> = []
+        for k in 0..s.p.len() { to.push(k.to_u32()) }
+        for a in 0..loose.len() { for b in 0..a {
+            if to[loose[a].to_u64()] != loose[a] { break }
+            if to[loose[b].to_u64()] == loose[b] && s.p[loose[a].to_u64()].distance(s.p[loose[b].to_u64()]) < wide { to[loose[a].to_u64()] = loose[b] }
+        } }
+        for i in 0..s.f.len() { for k in 0..s.f[i].v.len() { s.f[i].v[k] = to[s.f[i].v[k].to_u64()] } }
+        let alive: Vec<u32> = []
+        s.tidy_keep(mut alive)
+        let tags = group.clone()
+        group.clear()
+        for i in alive { group.push(tags[i.to_u64()]) }
+    }
+    s.cancel_pairs(mut group)
+    // Walk each remaining gap backwards and close it.
+    let own = s.edges()
+    let next = Map.new<u32, u32>()
+    let starts: Vec<u32> = []
+    for x in s.f { for k in 0..x.v.len() {
+        let a = x.v[k]
+        let b = x.v[(k + 1) % x.v.len()]
+        if !own.contains(edge_key(b, a)) && !next.contains(b) { next.insert(b, a); starts.push(b) }
+    } }
+    let last: u32 = 0
+    for g in group { last = std.num.max(last, g) }
+    let used = Set.new<u32>()
+    for b in starts {
+        if used.contains(b) { continue }
+        let ring: Vec<u32> = []
+        let at = b
+        let shut = false
+        while ring.len() < 400 {
+            if used.contains(at) { break }
+            let _ = used.insert(at)
+            ring.push(at)
+            let .Some(n) = next.lookup(at) else { break }
+            at = n
+            if at == b { shut = true; break }
+        }
+        if shut && ring.len() >= 3 { last += 1; s.f.push(Face { v: move ring }); group.push(last) }
+    }
+    s.drop_slivers(near, mut group)
+    s.close_seams(wide)
+    s.cancel_pairs(mut group)
+}
+
+/// Two faces with the same corners that face each other enclose nothing, so both go.
+priv fn Solid.cancel_pairs(mut s: Solid, mut group: Vec<u32>) {
+    let own = s.edges()
+    let gone: Vec<bool> = []
+    for _ in s.f { gone.push(false) }
+    for i in 0..s.f.len() {
+        if gone[i] { continue }
+        let n = s.f[i].v.len()
+        let o = (own.lookup(edge_key(s.f[i].v[1], s.f[i].v[0])) ?? 0xffff_ffff).to_u64()
+        if o == 0xffff_ffff || o == i || gone[o] || s.f[o].v.len() != n { continue }
+        let same = true
+        for v in s.f[i].v { if !s.f[o].v.contains(v) { same = false } }
+        if same { gone[i] = true; gone[o] = true }
+    }
+    let f: Vec<Face> = []
+    let g: Vec<u32> = []
+    for i in 0..s.f.len() { if !gone[i] { f.push(Face { v: s.f[i].v.clone(), fresh: s.f[i].fresh }); g.push(group[i]) } }
+    s.f = move f
+    group = move g
+}
+
+// ── The recipe ──────────────────────────────────────────────────────────────────────────────
+
+pub const STEPS: [str; 14] = ["extrude", "inset", "bevel", "loop", "smooth", "cut", "join", "keep", "push", "taper", "twist", "bend", "mirror", "repeat"]
+
+/// Everything in a recipe besides its steps, by the shape that needs it.
+priv fn read_points(v: std.json.Value, what: str, wide: u64) -> Vec<math.Vec3> fails { Trouble } {
+    let out: Vec<math.Vec3> = []
+    if !v.is_array() { fail trouble("\"$what\" should be a list of points") }
+    for i in 0..v.len() {
+        let .Some(q) = v.at_view(i) else { continue }
+        if !q.is_array() || q.len() != wide { fail trouble("each point in \"$what\" should be ${if wide == 2 { "two numbers, like [0.5, 1]" } else { "three numbers, like [0, 1, 0]" }}") }
+        let p = math.Vec3.ZERO
+        if q.at_view(0) is .Some(x) { p.x = num(x, what)? }
+        if q.at_view(1) is .Some(x) { p.y = num(x, what)? }
+        if wide == 3 { if q.at_view(2) is .Some(x) { p.z = num(x, what)? } }
+        out.push(p)
+    }
+    out
+}
+
+/// A smooth line through points, `many` steps between each pair.
+priv fn curved(p: Vec<math.Vec3>, many: u32) -> Vec<math.Vec3> {
+    if p.len() < 3 { return p.clone() }
+    let out: Vec<math.Vec3> = []
+    let n = p.len()
+    for i in 0..n - 1 {
+        let a = p[if i == 0 { 0 } else { i - 1 }]
+        let b = p[i]
+        let c = p[i + 1]
+        let d = p[std.num.min(i + 2, n - 1)]
+        for k in 0..many {
+            let t = k.to_f32() / many.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            out.push(b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t2)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t3)).scale(0.5))
+        }
+    }
+    out.push(p[n - 1])
+    out
+}
+
+/// The solid a recipe starts from, in metres about its own middle, and where that middle was.
+priv fn base_solid(shape: u32, r: std.json.Value) -> Solid fails { Trouble } {
+    if shape < SHAPES.len().to_u32() { return solid_of(make_mesh(shape)) }
+    let s = Solid { p: [], f: [] }
+    let curve = if r.get_view("curve") is .Some(x) { x.as_bool() ?? false } else { false }
+    match shape - SHAPES.len().to_u32() {
+        0 => {
+            let .Some(x) = r.get_view("profile") else { fail trouble("a lathe needs \"profile\": [[radius, height], ...], from bottom to top") }
+            let p = read_points(x, "profile", 2)?
+            if p.len() < 2 { fail trouble("a \"profile\" needs at least two points") }
+            for q in p { if q.x < 0.0 { fail trouble("the first number of each \"profile\" point is a distance from the middle, so it can't be below 0") } }
+            if curve { p = curved(p, 6) }
+            for k in 0..p.len() { p[k].x = std.f32.max(0.0, p[k].x) }
+            // A profile that doesn't start and end on the axis gets flat ends; one that ends where it began is a ring.
+            let shut = p[0].distance(p[p.len() - 1]) < 0.00001
+            let area: f32 = 0.0
+            for k in 0..p.len() - 1 { area += (p[k].x + p[k + 1].x) * (p[k + 1].y - p[k].y) }
+            if area < 0.0 { let q: Vec<math.Vec3> = []; let k = p.len(); while k > 0 { k -= 1; q.push(p[k]) }; p = move q }
+            let segs = if r.get_view("sides") is .Some(q) { std.f32.clamp(num(q, "sides")?, 3.0, 128.0).to_u32() } else { 36 }
+            let rings: Vec<u32> = []
+            for q in p {
+                rings.push(s.p.len().to_u32())
+                if q.x < 0.00001 { let _ = s.add(v3(0.0, q.y, 0.0)); continue }
+                for k in 0..segs {
+                    let a = k.to_f32() * std.f32.TAU / segs.to_f32()
+                    let _ = s.add(v3(std.f32.cos(a) * q.x, q.y, std.f32.sin(a) * q.x))
+                }
+            }
+            for i in 0..p.len() - 1 {
+                let pa = p[i].x < 0.00001
+                let pb = p[i + 1].x < 0.00001
+                if pa && pb { continue }
+                for k in 0..segs {
+                    let n = (k + 1) % segs
+                    let a = rings[i] + (if pa { 0 } else { k })
+                    let b = rings[i] + (if pa { 0 } else { n })
+                    let c = rings[i + 1] + (if pb { 0 } else { n })
+                    let d = rings[i + 1] + (if pb { 0 } else { k })
+                    s.f.push(Face { v: [a, d, c, b] })
+                }
+            }
+            if !shut {
+                if p[0].x >= 0.00001 {
+                    let v: Vec<u32> = []
+                    for k in 0..segs { v.push(rings[0] + k) }
+                    s.f.push(Face { v: move v })
+                }
+                let e = p.len() - 1
+                if p[e].x >= 0.00001 {
+                    let v: Vec<u32> = []
+                    for k in 0..segs { v.push(rings[e] + segs - 1 - k) }
+                    s.f.push(Face { v: move v })
+                }
+            }
+        }
+        1 => {
+            let .Some(x) = r.get_view("outline") else { fail trouble("an outline needs \"outline\": [[x, y], ...], going round the edge") }
+            let p = read_points(x, "outline", 2)?
+            if p.len() > 3 && p[0].distance(p[p.len() - 1]) < 0.00001 { let _ = try p.pop() }
+            if p.len() < 3 { fail trouble("an \"outline\" needs at least three points") }
+            if curve {
+                let w: Vec<math.Vec3> = [p[p.len() - 1]]
+                for q in p { w.push(q) }
+                w.push(p[0])
+                w.push(p[1])
+                let all = curved(w, 6)
+                p.clear()
+                for k in 6..all.len() - 7 { p.push(all[k]) }
+            }
+            let area: f32 = 0.0
+            for k in 0..p.len() { let q = p[(k + 1) % p.len()]; area += p[k].x * q.y - q.x * p[k].y }
+            if area < 0.0 { let q: Vec<math.Vec3> = []; let k = p.len(); while k > 0 { k -= 1; q.push(p[k]) }; p = move q }
+            let deep: f32 = if r.get_view("depth") is .Some(q) { num(q, "depth")? } else { 0.1 }
+            if deep <= 0.0 { fail trouble("\"depth\" must be above 0") }
+            let n = p.len().to_u32()
+            for q in p { let _ = s.add(v3(q.x, q.y, deep * 0.5)) }
+            for q in p { let _ = s.add(v3(q.x, q.y, deep * -0.5)) }
+            let a: Vec<u32> = []
+            let b: Vec<u32> = []
+            for k in 0..n {
+                a.push(k)
+                b.push(n + n - 1 - k)
+                let m = (k + 1) % n
+                s.f.push(Face { v: [k, n + k, n + m, m] })
+            }
+            s.f.push(Face { v: move a })
+            s.f.push(Face { v: move b })
+        }
+        2 => {
+            let .Some(x) = r.get_view("path") else { fail trouble("a sweep needs \"path\": [[x, y, z], ...]") }
+            let p = read_points(x, "path", 3)?
+            if p.len() < 2 { fail trouble("a \"path\" needs at least two points") }
+            let thick: f32 = if r.get_view("thick") is .Some(q) { num(q, "thick")? } else { 0.05 }
+            let tip: f32 = if r.get_view("thick_end") is .Some(q) { num(q, "thick_end")? } else { thick }
+            if thick <= 0.0 || tip < 0.0 { fail trouble("\"thick\" must be above 0") }
+            let sides = if r.get_view("sides") is .Some(q) { std.f32.clamp(num(q, "sides")?, 3.0, 64.0).to_u32() } else { 14 }
+            let shut = p.len() > 3 && p[0].distance(p[p.len() - 1]) < 0.00001
+            // A path bends smoothly unless told not to.
+            if !(r.get_view("curve") is .Some(_)) || curve {
+                if shut {
+                    let w: Vec<math.Vec3> = [p[p.len() - 2]]
+                    for q in p { w.push(q) }
+                    w.push(p[1])
+                    let all = curved(w, 6)
+                    p.clear()
+                    for k in 6..all.len() - 6 { p.push(all[k]) }
+                } else { p = curved(p, 6) }
+            }
+            let n = p.len()
+            let count = if shut { n - 1 } else { n }
+            // Carry one side direction along the path so the tube doesn't twist.
+            let side = math.Vec3.ZERO
+            for i in 0..count {
+                let before = if i > 0 { p[i - 1] } else if shut { p[n - 2] } else { p[0] }
+                let after = if i + 1 < n { p[i + 1] } else { p[i] }
+                let d = unit(after.sub(before))
+                if i == 0 { side = unit(d.cross(if std.f32.abs(d.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X })) }
+                side = unit(side.sub(d.scale(side.dot(d))))
+                let up = d.cross(side)
+                let rad = std.f32.lerp(thick, tip, i.to_f32() / (n - 1).to_f32()) * 0.5
+                for k in 0..sides {
+                    let a = k.to_f32() * std.f32.TAU / sides.to_f32()
+                    let _ = s.add(p[i].add(side.scale(std.f32.cos(a) * rad)).add(up.scale(std.f32.sin(a) * rad)))
+                }
+            }
+            let rows = if shut { count } else { count - 1 }
+            for i in 0..rows {
+                let a = i.to_u32() * sides
+                // A closed loop meets itself again, perhaps turned; line up the nearest corners.
+                let b = ((i + 1) % count).to_u32() * sides
+                let skew: u32 = 0
+                if shut && i + 1 == rows {
+                    let best: f32 = 1.0e9
+                    for q in 0..sides { let g = s.p[a.to_u64()].distance(s.p[(b + q).to_u64()]); if g < best { best = g; skew = q } }
+                }
+                for k in 0..sides {
+                    let m = (k + 1) % sides
+                    s.f.push(Face { v: [a + k, a + m, b + (m + skew) % sides, b + (k + skew) % sides] })
+                }
+            }
+            if !shut {
+                let a: Vec<u32> = []
+                let b: Vec<u32> = []
+                for k in 0..sides { a.push(sides - 1 - k); b.push((count - 1).to_u32() * sides + k) }
+                s.f.push(Face { v: move a })
+                s.f.push(Face { v: move b })
+            }
+            s.weld(0.000001)
+        }
+        4 => { s = clay_solid(r)? }
+        _ => {
+            let .Some(x) = r.get_view("points") else { fail trouble("a mesh needs \"points\": [[x,y,z], ...] and \"faces\": [[0,1,2], ...]") }
+            let .Some(y) = r.get_view("faces") else { fail trouble("a mesh needs \"faces\": lists of point numbers, counter-clockwise from outside") }
+            s.p = read_points(x, "points", 3)?
+            for i in 0..y.len() {
+                let .Some(q) = y.at_view(i) else { continue }
+                let v: Vec<u32> = []
+                for k in 0..q.len() {
+                    let n = if q.at_view(k) is .Some(z) { z.as_u64() ?? 0xffff_ffff } else { 0xffff_ffff }
+                    if n >= s.p.len() { fail trouble("face $i uses a point that isn't there; points run from 0 to ${s.p.len() - 1}") }
+                    if v.contains(n.to_u32()) { continue }
+                    v.push(n.to_u32())
+                }
+                if v.len() >= 3 { s.f.push(Face { v: move v }) }
+            }
+            if s.f.len() == 0 { fail trouble("a mesh needs at least one face with three corners") }
+        }
+    }
+    s.tidy()
+    s
+}
+
+priv fn want_axis(v: std.json.Value, what: str) -> math.Vec3 fails { Trouble } {
+    let w = text(v, what)?
+    if w == "x" { return math.Vec3.X }
+    if w == "y" { return math.Vec3.Y }
+    if w == "z" { return math.Vec3.Z }
+    fail trouble("\"$what\" should be x, y or z")
+}
+priv fn opt_num(v: std.json.Value, k: str, usual: f32) -> f32 fails { Trouble } { if v.get_view(k) is .Some(x) { num(x, k)? } else { usual } }
+priv fn opt_vec(v: std.json.Value, k: str, usual: math.Vec3) -> math.Vec3 fails { Trouble } { if v.get_view(k) is .Some(x) { vec(x, k)? } else { usual } }
+
+/// Splits a shape along an axis finely enough to bend.
+pub fn Solid.ready_to_bend(mut s: Solid, axis: math.Vec3, lo: f32, hi: f32, many: u32) {
+    for k in 1..many { s.slice(axis, lo + (hi - lo) * k.to_f32() / many.to_f32(), 0.0) }
+}
+
+pub fn Solid.step(mut s: Solid, v: std.json.Value) fails { Trouble } {
+    if !v.is_object() { fail trouble("a step is an object like {\"extrude\": \"top\", \"by\": 0.2}") }
+    let what: str = ""
+    for w in STEPS { if v.get_view(w) is .Some(_) { what = w.clone(); break } }
+    if what == "" {
+        let keys: str = ""
+        for w in ["profile", "outline", "path", "points", "blobs"] { if v.get_view(w) is .Some(_) { fail trouble("\"$w\" isn't a step: it draws the shape itself, so it goes beside \"steps\" in the add, not inside it") } }
+        if v is .Object { keys, .. } { fail trouble("I don't know this step.${if keys.len() > 0 { did_you_mean(keys[0], STEPS) } else { "" }} Steps are ${list_of(STEPS)}") }
+        fail trouble("I don't know this step$keys")
+    }
+    let .Some(x) = v.get_view(what) else { return }
+    let on: Vec<bool> = []
+    for _ in s.f { on.push(false) }
+    let b = s.box()
+    if what == "extrude" || what == "inset" || what == "push" { s.choose(x, what, mut on)? }
+    if what == "extrude" {
+        let by = opt_num(v, "by", 0.1)?
+        if by == 0.0 { fail trouble("\"by\" says how far to extrude, in metres; below 0 goes inwards") }
+        let apart = if v.get_view("apart") is .Some(y) { y.as_bool() ?? false } else { false }
+        s.pull(on, by, opt_num(v, "scale", 1.0)?, apart)
+    } else if what == "inset" {
+        let by = opt_num(v, "by", 0.05)?
+        if by <= 0.0 { fail trouble("an inset goes inwards, so \"by\" must be above 0") }
+        s.frame(on, by)?
+    } else if what == "bevel" {
+        let by = num(x, "bevel")?
+        if by <= 0.0 { fail trouble("a bevel's width must be above 0") }
+        if v.get_view("faces") is .Some(y) { s.choose(y, "faces", mut on)? } else { for i in 0..on.len() { on[i] = true } }
+        let flat = if v.get_view("flat") is .Some(y) { y.as_bool() ?? false } else { false }
+        for i in 0..s.f.len() { s.f[i].fresh = false }
+        if flat { s.shave(on, by, 0.9, false)? } else {
+            // Two cuts, the second taking the edges off the first, look round once the light is smoothed.
+            try { s.shave(on, by * 0.75, 0.9, false)? } catch { Trouble { msg } => { if msg.starts_with("a bevel") { s.shave(on, by, 0.9, false)? }; fail Trouble { msg } } }
+            s.shave(on, by * 0.23, 0.985, true)?
+        }
+    } else if what == "loop" {
+        let axis = want_axis(x, "loop")?
+        let lo = b.min.dot(axis)
+        let hi = b.max.dot(axis)
+        let list: Vec<f32> = []
+        if v.get_view("at") is .Some(y) {
+            if y.is_array() { for i in 0..y.len() { if y.at_view(i) is .Some(q) { list.push(num(q, "at")?) } } } else { list.push(num(y, "at")?) }
+        } else {
+            let n = std.f32.clamp(opt_num(v, "count", 1.0)?, 1.0, 64.0).to_u32()
+            for k in 1..n + 1 { list.push(lo + (hi - lo) * k.to_f32() / (n + 1).to_f32()) }
+        }
+        for a in list {
+            if a <= lo || a >= hi { fail trouble("a loop at ${short(a)} misses the shape, which runs from ${short(lo)} to ${short(hi)} there") }
+            s.slice(axis, a, 0.0)
+        }
+    } else if what == "smooth" {
+        let n = if x.is_number() { num(x, "smooth")? } else { 1.0 }
+        if n < 1.0 || n > 4.0 { fail trouble("\"smooth\" is how many times to round it off, 1 to 4") }
+        for _ in 0..n.to_u32() {
+            if s.f.len() * 4 > MOST_FACES { fail trouble("smoothing that much would make over $MOST_FACES faces") }
+            s.soften()
+        }
+    } else if what == "cut" || what == "join" || what == "keep" {
+        // The other solid is written just like an object: a shape with a size and a place.
+        let shape = read_shape_any(text(x, what)?)?
+        let o = base_solid(shape, v)?
+        let q = o.box()
+        let size = if v.get_view("size") is .Some(y) { vec(y, "size")? } else if shape < SHAPES.len().to_u32() { math.Vec3.ONE } else { q.max.sub(q.min) }
+        check_size(size)?
+        let mid = q.min.add(q.max).scale(0.5)
+        let ext = q.max.sub(q.min)
+        let crafted = shape >= SHAPES.len().to_u32()
+        let place = Pose { pos: opt_vec(v, "pos", math.Vec3.ZERO)?, turn: opt_vec(v, "turn", math.Vec3.ZERO)?, scale: math.Vec3.ONE, fov: 0.0 }.matrix()
+        for k in 0..o.p.len() {
+            let p = if crafted { o.p[k].sub(mid).mul(size).div(v3(std.f32.max(ext.x, 0.000001), std.f32.max(ext.y, 0.000001), std.f32.max(ext.z, 0.000001))).add(mid) } else { o.p[k].mul(size) }
+            o.p[k] = place.transform_point3(p)
+        }
+        let copies = std.f32.clamp(opt_num(v, "times", 1.0)?, 1.0, 200.0).to_u32()
+        let by = opt_vec(v, "step", math.Vec3.ZERO)?
+        let spin = turn_quat(opt_vec(v, "spin", math.Vec3.ZERO)?)
+        for _ in 0..copies {
+            let r = combine(s, o, if what == "cut" { 0 } else if what == "join" { 1 } else { 2 })
+            if r.f.len() == 0 { fail trouble("that ${what} leaves nothing of the shape") }
+            if r.f.len() > MOST_FACES { fail trouble("that would make over $MOST_FACES faces") }
+            s = move r
+            for k in 0..o.p.len() { o.p[k] = spin.mul_vec3(o.p[k]).add(by) }
+        }
+    } else if what == "push" {
+        // Moves faces without adding any.
+        let c = math.Vec3.ZERO
+        let moved = Map.new<u32, bool>()
+        for i in 0..s.f.len() { if on[i] { for q in s.f[i].v { if !moved.contains(q) { moved.insert(q, true); c = c.add(s.p[q.to_u64()]) } } } }
+        c = c.scale(1.0 / moved.len().to_f32())
+        let by = opt_vec(v, "by", math.Vec3.ZERO)?
+        let grow = if v.get_view("scale") is .Some(y) { if y.is_number() { let n = num(y, "scale")?; v3(n, n, n) } else { vec(y, "scale")? } } else { math.Vec3.ONE }
+        let q = turn_quat(opt_vec(v, "turn", math.Vec3.ZERO)?)
+        for k in moved.keys_view() { let p = s.p[k.to_u64()]; s.p[k.to_u64()] = c.add(by).add(q.mul_vec3(p.sub(c).mul(grow))) }
+    } else if what == "taper" || what == "twist" || what == "bend" {
+        let axis = want_axis(x, what)?
+        let lo = b.min.dot(axis)
+        let hi = b.max.dot(axis)
+        let by = opt_num(v, "by", if what == "taper" { 0.5 } else { 45.0 })?
+        if what == "taper" {
+            // `by` is the width of the far end compared with the near one.
+            for k in 0..s.p.len() {
+                let h = s.p[k].dot(axis)
+                let g = std.f32.max(0.0001, 1.0 + (by - 1.0) * (h - lo) / (hi - lo))
+                s.p[k] = axis.scale(h).add(s.p[k].sub(axis.scale(h)).scale(g))
+            }
+        } else {
+            let fine = std.f32.clamp(std.f32.abs(by) / 9.0, 4.0, 48.0).to_u32()
+            s.ready_to_bend(axis, lo, hi, fine)
+            if what == "twist" {
+                for k in 0..s.p.len() {
+                    let a = by * RAD * (s.p[k].dot(axis) - lo) / (hi - lo)
+                    s.p[k] = math.Quat.from_axis_angle(axis, a).mul_vec3(s.p[k])
+                }
+            } else if std.f32.abs(by) > 0.01 {
+                // Bends towards +x, or towards +y when the axis is x.
+                let side = if axis.x > 0.5 { math.Vec3.Y } else { math.Vec3.X }
+                let r = (hi - lo) / (by * RAD)
+                for k in 0..s.p.len() {
+                    let h = s.p[k].dot(axis) - lo
+                    let o = s.p[k].dot(side)
+                    let a = h / r
+                    let rest = s.p[k].sub(axis.scale(s.p[k].dot(axis))).sub(side.scale(o))
+                    s.p[k] = rest.add(axis.scale(lo + (r - o) * std.f32.sin(a))).add(side.scale(r - (r - o) * std.f32.cos(a)))
+                }
+            }
+        }
+    } else if what == "mirror" {
+        let axis = want_axis(x, "mirror")?
+        let at = opt_num(v, "at", 0.0)?
+        s.slice(axis, at, 1.0)
+        if s.f.len() == 0 { fail trouble("nothing is on the positive side to mirror") }
+        // Faces lying in the mirror itself would end up inside.
+        let f: Vec<Face> = []
+        for i in 0..s.f.len() {
+            let flat = true
+            for q in s.f[i].v { if std.f32.abs(s.p[q.to_u64()].dot(axis) - at) > 0.00001 { flat = false } }
+            if !flat { f.push(Face { v: s.f[i].v.clone(), fresh: s.f[i].fresh }) }
+        }
+        let n = s.p.len()
+        for k in 0..n { let p = s.p[k]; let _ = s.add(p.sub(axis.scale(2.0 * (p.dot(axis) - at)))) }
+        let m = f.len()
+        for i in 0..m {
+            let r: Vec<u32> = []
+            let k = f[i].v.len()
+            while k > 0 { k -= 1; r.push(f[i].v[k] + n.to_u32()) }
+            let fresh = f[i].fresh
+            f.push(Face { v: move r, fresh })
+        }
+        s.f = move f
+        s.weld(b.max.sub(b.min).length() * 0.000004 + 0.000002)
+        s.fuse(flat_groups(s))
+    } else {
+        let n = std.f32.clamp(num(x, "repeat")?, 1.0, 500.0).to_u32()
+        let by = opt_vec(v, "by", math.Vec3.ZERO)?
+        let q = turn_quat(opt_vec(v, "turn_by", math.Vec3.ZERO)?)
+        let c = opt_vec(v, "about", math.Vec3.ZERO)?
+        let np = s.p.len()
+        let nf = s.f.len()
+        if nf * n.to_u64() > MOST_FACES { fail trouble("that would make over $MOST_FACES faces") }
+        for k in 1..n {
+            for i in 0..np { let p = s.p[(k.to_u64() - 1) * np + i]; let _ = s.add(c.add(q.mul_vec3(p.sub(c))).add(by)) }
+            for i in 0..nf {
+                let r: Vec<u32> = []
+                for x in s.f[i].v { r.push(x + (k.to_u64() * np).to_u32()) }
+                let fresh = s.f[i].fresh
+                s.f.push(Face { v: move r, fresh })
+            }
+        }
+    }
+    if s.f.len() == 0 { fail trouble("that step leaves nothing of the shape") }
+    for p in s.p { if !(std.f32.abs(p.x) < 100000.0 && std.f32.abs(p.y) < 100000.0 && std.f32.abs(p.z) < 100000.0) { fail trouble("that step sends points off to infinity") } }
+}
+
+/// Builds the finished solid of an object that has a recipe.
+pub fn finished(o: Object) -> Solid fails { Trouble } {
+    let r = try { std.json.Value.parse(if o.made == "" { "{}" } else { o.made })? } catch { std.json.Bad { .. } => fail trouble("the recipe of \"${o.name}\" can't be read") }
+    let s = base_solid(o.shape, r)?
+    let b = s.box()
+    let mid = b.min.add(b.max).scale(0.5)
+    let ext = b.max.sub(b.min)
+    let crafted = o.shape >= SHAPES.len().to_u32()
+    for k in 0..s.p.len() {
+        let p = if crafted { s.p[k].sub(mid) } else { s.p[k] }
+        s.p[k] = v3(
+            if crafted && ext.x > 0.0000001 { p.x * o.size.x / ext.x } else { p.x * (if crafted { 1.0 } else { o.size.x }) },
+            if crafted && ext.y > 0.0000001 { p.y * o.size.y / ext.y } else { p.y * (if crafted { 1.0 } else { o.size.y }) },
+            if crafted && ext.z > 0.0000001 { p.z * o.size.z / ext.z } else { p.z * (if crafted { 1.0 } else { o.size.z }) },
+        )
+    }
+    if r.get_view("steps") is .Some(l) {
+        for i in 0..l.len() {
+            let .Some(x) = l.at_view(i) else { continue }
+            try { s.step(x)? } catch { Trouble { msg } => fail trouble("step ${i + 1} of \"${o.name}\": $msg") }
+        }
+    }
+    s
+}
+
+/// Sets a drawn shape's size and middle from its points.
+pub fn Object.measure_points(mut o: Object) fails { Trouble } {
+    let r = try { std.json.Value.parse(o.made)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let b = base_solid(o.shape, r)?.box()
+    o.size = b.max.sub(b.min).max(v3(0.0001, 0.0001, 0.0001))
+    o.center = b.min.add(b.max).scale(0.5)
+}
+
+/// Names the finished mesh: the same recipe, shape and size always give the same number.
+pub fn Object.cast_key(o: Object) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..o.made.len() { h = stir(h, o.made.byte(i).to_u64()) }
+    for n in [o.shape, o.size.x.to_bits(), o.size.y.to_bits(), o.size.z.to_bits()] { h = stir(h, n.to_u64()) }
+    if h == 0 { 1 } else { h }
+}
+
+/// Works out everything that follows from the recipe. Must run after the shape, size or recipe changes.
+pub fn Object.bake(mut o: Object) fails { Trouble } {
+    if o.kind != .Shape || (o.made == "" && o.shape < SHAPES.len().to_u32()) {
+        o.cast = 0
+        o.rim.clear()
+        return
+    }
+    let key = o.cast_key()
+    // Copies come ready made.
+    if key == o.cast && o.rim.len() > 0 { return }
+    o.cast = 0
+    o.rim.clear()
+    let s = finished(o)?
+    // Its furthest points in many directions stand in for the whole outline.
+    let used: Vec<u32> = []
+    for i in 0..146 {
+        let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / 146.0
+        let r = std.f32.sqrt(1.0 - y * y)
+        let a = i.to_f32() * 2.3999632
+        let d = v3(std.f32.cos(a) * r, y, std.f32.sin(a) * r)
+        if i < 6 {
+            let f: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+            d = if i < 2 { v3(f, 0.0, 0.0) } else if i < 4 { v3(0.0, f, 0.0) } else { v3(0.0, 0.0, f) }
+        }
+        let best: f32 = -1.0e9
+        let hit: u64 = 0
+        for k in 0..s.p.len() { let q = s.p[k].dot(d); if q > best { best = q; hit = k } }
+        if !used.contains(hit.to_u32()) { used.push(hit.to_u32()); o.rim.push(s.p[hit]) }
+    }
+    o.cast = key
+}
+
+/// What the mesh is multiplied by when drawn. A finished mesh is already its real size.
+@inline
+pub fn Object.span(o: Object) -> math.Vec3 { if o.cast == 0 { o.size } else { math.Vec3.ONE } }
+
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }

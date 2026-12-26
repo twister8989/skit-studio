@@ -1,0 +1,511 @@
+/// The studio as an MCP server. All the thinking is in `studio`; this reads lines, writes files
+/// and packs pictures as PNG.
+namespace skit
+
+pub struct Desk {
+    pub session: studio.Session
+    pub meshes: studio.Meshes
+    /// Who the current message is from, unless it is signed.
+    pub from: str = "agent"
+    pub waits: Vec<Wait> = []
+    pub prints: Vec<Print> = []
+    pub tickets: u64 = 0
+    pub epoch: u64 = 0
+    /// Opt in at process start. An explicit scene view always wins.
+    pub scene_summary: bool = false
+    /// Where the library is kept, and the files read from it so far.
+    pub library: str = "library"
+    pub stocked: Vec<str> = []
+}
+
+/// An agent waiting on the board. Its answer is written when there is news for it.
+pub struct Wait {
+    pub ticket: u64
+    pub line: Vec<u8>
+    /// Whose connection it came in on, and who signed it.
+    pub from: str
+    pub who: str
+    pub about: Vec<u32>
+    pub until: u64
+    /// Last revision checked while waiting. No need to rescan the plan on every tick.
+    pub checked: u64 = 0
+    /// Waiting for a job, and not for anything else.
+    pub job: bool
+    /// Came in on stdin, so the answer goes out on stdout.
+    pub wire: bool
+}
+
+pub fn Desk.new() -> Desk { Desk { session: studio.Session.new(), meshes: studio.Meshes.new() } }
+
+priv const INTRO: str = "Skit is a 3D animation studio. Work in small loops: read the scene, apply a few commands, look at the result, fix what is wrong. Pictures are cheap, so look often. Set a checkpoint before a risky change. For motion, look at a contact sheet and use measure with what: problems."
+
+pub fn png(move p: studio.Picture) -> Vec<u8> {
+    try { image.png_encode(image.Image { w: p.w, h: p.h, pixels: move p.px })? } catch { _ => [] }
+}
+
+/// Reads library files that haven't been read yet. Someone may add more while this runs.
+pub fn Desk.stock(mut d: Desk) needs { std.sys.Fs } {
+    let files = try { std.sys.Fs.list(d.library)? } catch { std.sys.IoError { .. } => return }
+    for f in files {
+        if !f.name.ends_with(".skit") || d.stocked.contains(f.name) { continue }
+        d.stocked.push(f.name.clone())
+        // A file that isn't a part is left out; the check on contributions says why.
+        try { d.session.shelf.stock(std.sys.Fs.read_text("${d.library}/${f.name}")?)? } catch { _ => () }
+    }
+}
+
+/// Open the library for an explicit part, or a possible suggestion after adding a model.
+priv fn needs_part(c: std.json.Value, suggest: bool) -> bool {
+    if c.get_view("part") is .Some(_) { return true }
+    if suggest && c.get_view("op") is .Some(op) {
+        let name = op.as_str() ?? ""
+        return name == "add" || name == "copy" || name == "restore"
+    }
+    false
+}
+
+priv fn uses_parts(name: str, args: std.json.Value) -> bool {
+    if name == "apply" && args.get_view("again") is .Some(_) { return true }
+    let compact = if args.get_view("compact") is .Some(x) { x.as_bool() ?? false } else { false }
+    for field in ["commands", "try"] {
+        if args.get_view(field) is .Some(list) {
+            let suggest = name == "apply" && !compact && field == "commands"
+            if needs_part(list, suggest) { return true }
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(c) { if needs_part(c, suggest) { return true } }
+            }
+        }
+    }
+    false
+}
+
+// The local live transport can edit the shared scene. Only the process that
+// launched Skit can select server paths, including output nested in a preview.
+priv fn needs_stdio(name: str, args: std.json.Value) -> bool {
+    if name == "file" {
+        if args.get_view("action") is .Some(a) { return (a.as_str() ?? "") != "new" }
+        return true
+    }
+    if name == "library" && args.get_view("action") is .Some(a) { return (a.as_str() ?? "") == "save" }
+    if name == "look" && args.get_view("output") is .Some(_) { return true }
+    if name == "apply" && args.get_view("look") is .Some(l) && l.get_view("output") is .Some(_) { return true }
+    false
+}
+
+priv fn file_denied() -> str {
+    pack(studio.Answer { text: "Server file access requires the trusted stdio client. Use the browser to save or export a local copy.", bad: true, pic: .None })
+}
+
+/// Runs one tool and gives its MCP result as JSON.
+pub fn Desk.call(mut d: Desk, name: str, args: std.json.Value, wire: bool) -> str needs { std.sys.Fs } {
+    let errand = studio.Errand.None
+    // Listing a scene or taking a picture needn't open every file in the library.
+    if name == "library" || (d.stocked.len() == 0 && uses_parts(name, args)) { d.stock() }
+    let a = d.session.tool(mut d.meshes, name, args, d.from, mut errand)
+    if !wire && !(errand is .None) { return file_denied() }
+    match errand {
+        .None => {}
+        .Save { path, body } => {
+            try {
+                std.sys.write_text(path, body)?
+                if (try std.sys.Fs.resolve(path)) is .Ok(full) { a.text = a.text.replace(path, full) }
+            } catch { std.sys.IoError { .. } => {
+                a.text = "I couldn't write to $path."
+                a.bad = true
+            } }
+        }
+        .Bytes { path, data } => {
+            try {
+                std.sys.Fs.write(path, data)?
+                if (try std.sys.Fs.resolve(path)) is .Ok(full) { a.text = a.text.replace(path, full) }
+            } catch { std.sys.IoError { .. } => {
+                a.text = "I couldn't write to $path."
+                a.bad = true
+            } }
+        }
+        .Shelve { file, body } => {
+            try {
+                std.sys.Fs.make_dir_all(d.library)?
+                std.sys.write_text("${d.library}/$file.skit", body)?
+                if !d.stocked.contains("$file.skit") { d.stocked.push("$file.skit") }
+            } catch { std.sys.IoError { .. } => {
+                a.text = "I couldn't write to the library folder, ${d.library}."
+                a.bad = true
+            } }
+        }
+        .Load { path } => {
+            let body = try { Option<str>.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            if body is .Some(b) {
+                a = d.session.load(b, signature(args, d.from)) } else {
+                a.text = "I couldn't read $path."
+                a.bad = true
+            }
+        }
+    }
+    pack(move a)
+}
+
+priv fn pack(move a: studio.Answer) -> str {
+    let out: str = "{\"content\":["
+    if a.text != "" || a.pic is .None {
+        out.push("{\"type\":\"text\",\"text\":")
+        out.push(std.json.encode(a.text))
+        out.push("}")
+    }
+    if move a.pic is .Some(p) {
+        if a.text != "" { out.push(",") }
+        out.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+        out.push(std.enc.base64_str(png(move p), .Standard))
+        out.push("\"}")
+    }
+    out.push(if a.bad { "],\"isError\":true}" } else { "]}" })
+    out
+}
+
+/// Only an unscoped scene read gets the default view. Preserve signed
+/// requests and beat times for normal validation by the studio.
+priv fn default_scene(args: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key != "who" && key != "time" { return args.clone() }
+            if args.get_view(key) is .Some(v) { out.push(key.clone(), v.to_owned()) }
+        }
+    } else if !args.is_null() { return args.clone() }
+    out.push("summary", std.json.Value.Bool { value: true })
+    out.finish()
+}
+
+/// Answers one JSON-RPC message; "" when it needs no answer.
+pub fn Desk.answer(mut d: Desk, jobs: std.sync.Channel<Render>, line: [u8], wire: bool, now: u64, fresh: bool) -> (u64, str) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let q = jsonrpc.parse_request_view(line)?
+        let .Some(raw) = q.id else { return (0, "") }
+        let id = raw.to_id()?
+        let method = std.bytes.to_str(q.method_raw) ?? ""
+        let params = if q.has_params { std.json.Value.parse_bytes(q.params_raw)? } else { std.json.Value.Null }
+        if method == "initialize" {
+            let ver: str = "2025-06-18"
+            if params.get_view("protocolVersion") is .Some(v) { ver = v.as_str() ?? ver.clone() }
+            let intro = INTRO.clone()
+            if d.scene_summary { intro.push(" Scene defaults to a JSON summary. Request detail 1 for the full outline.") }
+            jsonrpc.encode_result_raw_into(id, "{\"protocolVersion\":${std.json.encode(ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"skit\",\"version\":\"0.1.0\"},\"instructions\":${std.json.encode(intro)}}", mut out)?
+        } else if method == "ping" {
+            jsonrpc.encode_result_raw_into(id, "{}", mut out)?
+        } else if method == "tools/list" {
+            jsonrpc.encode_result_raw_into(id, "{\"tools\":${studio.TOOLS}}", mut out)?
+        } else if method == "tools/call" {
+            let name: str = ""
+            if params.get_view("name") is .Some(v) { name = v.as_str() ?? "" }
+            let empty = std.json.Value.Null
+            let args = params.get_view("arguments") ?? empty
+            if !wire && needs_stdio(name, args) {
+                jsonrpc.encode_result_raw_into(id, file_denied(), mut out)?
+                return (0, out.to_str() ?? "")
+            }
+            if fresh && name == "board" {
+                let t = d.park(args, line, now, wire)
+                if t != 0 { return (t, "") }
+            }
+            // A verified preview belongs to the tentative edit. Branch views
+            // must also use their own document, never a shared snapshot.
+            let preview = name == "apply" && args.get_view("look") is .Some(_) && args.get_view("verify") is .None
+            if preview && args.get_view("look") is .Some(l) && l.get_view("branch") is .Some(_) { preview = false }
+            if (name == "look" || preview) && args.get_view("branch") is .None {
+                let (ticket, error) = d.enqueue(jobs, id, args, name == "apply", wire)
+                if ticket != 0 { return (ticket, "") }
+                jsonrpc.encode_result_raw_into(id, error, mut out)?
+            } else if name == "scene" && d.scene_summary {
+                jsonrpc.encode_result_raw_into(id, d.call(name, default_scene(args), wire), mut out)?
+            } else { jsonrpc.encode_result_raw_into(id, d.call(name, args, wire), mut out)? }
+        } else {
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, "no method $method"), mut out)
+        }
+    } catch {
+        jsonrpc.Error { message, code, .. } => jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.new(code, message.clone()), mut out),
+        std.json.Bad { .. } => jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.new(jsonrpc.ERR_PARSE_ERROR, "bad JSON"), mut out),
+    }
+    // One message is one line. Line breaks inside text are already escaped.
+    (0, (out.to_str() ?? "").replace("\n", " "))
+}
+
+/// Puts a "wait" aside and gives its ticket, or 0 if the message is anything else.
+pub fn Desk.park(mut d: Desk, a: std.json.Value, line: [u8], now: u64, wire: bool) -> u64 {
+    let .Some(act) = a.get_view("action") else { return 0 }
+    let what = act.as_str() ?? ""
+    if what != "wait" && what != "next" { return 0 }
+    let who = signature(a, d.from)
+    let secs: f64 = if a.get_view("seconds") is .Some(x) { x.as_f64() ?? 60.0 } else { 60.0 }
+    if secs <= 0.0 { return 0 }
+    let about: Vec<u32> = d.session.named(a)
+    // With a job to give, there is nothing to wait for.
+    if what == "next" && (d.session.pick_job(who) is .Some(_) || d.session.no_more(who) && d.session.board.jobs.len() > 0) { return 0 }
+    d.tickets += 1
+    d.session.rest(who)
+    d.waits.push(Wait { ticket: d.tickets, line: line.to_vec(), from: d.from.clone(), who: move who, about: move about, until: now + (std.f64.clamp(secs, 0.0, 600.0) * 1.0e9).to_u64(), job: what == "next", wire })
+    d.tickets
+}
+
+/// The answer to a wait, once there is something to say. If everybody is waiting, the last one in
+/// is told so, or they would all sit there.
+pub fn Desk.due(mut d: Desk, jobs: std.sync.Channel<Render>, ticket: u64, now: u64, over: bool) -> Option<(str, bool)> needs { std.sys.Fs } {
+    // Keep each chunk comfortably below the HTTP reactor's 256 KiB write limit.
+    for i in 0..d.prints.len() {
+        if d.prints[i].ticket != ticket { continue }
+        if d.prints[i].text == "" { return .None }
+        let start = d.prints[i].pos
+        let stop = std.num.min(start + 65536, d.prints[i].text.len())
+        while !std.text.is_char_boundary(d.prints[i].text, stop) { stop -= 1 }
+        let part = d.prints[i].text[start..stop].clone()
+        d.prints[i].pos = stop
+        let last = stop == d.prints[i].text.len()
+        if last { acknowledge(mut d.session, d.prints[i].receipt) }
+        return .Some((part, last))
+    }
+    for i in 0..d.waits.len() {
+        if d.waits[i].ticket != ticket { continue }
+        let stuck = i + 1 == d.waits.len() && d.session.all_idle()
+        let w = d.waits[i]
+        if !over && !stuck && now < w.until {
+            if w.checked == d.session.rev { return .None }
+            let work = w.job && (d.session.pick_job(w.who) is .Some(_) || d.session.no_more(w.who) && d.session.board.jobs.len() > 0)
+            let mail = if w.job { d.session.has_letter(w.who) } else { d.session.has_mail(w.who) }
+            if !work && !mail && !d.session.stirred(w.who, w.about) {
+                d.waits[i].checked = d.session.rev
+                return .None
+            }
+        }
+        let line = d.waits[i].line.clone()
+        d.from = d.waits[i].from.clone()
+        d.unpark(ticket)
+        return .Some((d.answer(jobs, line, true, now, false).1, true))
+    }
+    .Some(("", true))
+}
+
+pub fn Desk.unpark(mut d: Desk, ticket: u64) {
+    for i in 0..d.prints.len() {
+        if d.prints[i].ticket == ticket {
+            try { let _ = d.prints.remove(i)? } catch { std.NotFound { .. } => assert false }
+            return
+        }
+    }
+    for i in 0..d.waits.len() {
+        if d.waits[i].ticket == ticket {
+            try { let _ = d.waits.remove(i)? } catch { std.NotFound { .. } => assert false }
+            return
+        }
+    }
+}
+
+/// The one scene everybody shares: the agent on stdin, and the person's browser.
+pub shareable service Studio {
+    fn answer(line: [u8], who: str, wire: bool) -> (u64, str);
+    fn next_frame() -> Option<Render>;
+    fn save_frame(path: str, data: [u8]) -> Option<str>;
+    fn finish_frame(ticket: u64, text: str);
+    fn waiting() -> Vec<u64>;
+    fn due(ticket: u64) -> Option<(str, bool)>;
+    fn unpark(ticket: u64);
+    fn post(text: str);
+    fn print(line: str, receipt: Option<Receipt>);
+    fn run(src: str, group: u32) -> (bool, str);
+    fn step(back: bool);
+    fn state(epoch: u64, since: u64) -> str;
+    fn rev() -> u64;
+    fn close();
+    fn keep(dir: str, scene_summary: bool);
+    fn closed() -> bool;
+}
+
+priv fn release_jobs(move jobs: std.sync.Channel<Render>) { let _ = std.sync.Channel.into_vec(move jobs) }
+
+pub layer Studio.Live: Studio needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk.new())
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let pen: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8)
+
+    let jobs: std.sync.Channel<Render> = std.sync.Channel.new<Render>(LIMIT)
+    defer release_jobs(move jobs)
+
+    fn answer(line: [u8], who: str, wire: bool) -> (u64, str) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(desk, { mut d => {
+            d.from = who.clone()
+            d.answer(jobs, line, wire, now, true)
+        } })
+    }
+    fn next_frame() -> Option<Render> {
+        try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    }
+    // Publish outside the scene lock. Concurrent readers see only complete PNGs.
+    fn save_frame(path: str, data: [u8]) -> Option<str> {
+        try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { .. } => return .None }
+        .Some(std.sys.Fs.resolve(path) ?? path.clone())
+    }
+    fn finish_frame(ticket: u64, text: str) {
+        std.sync.Shared.with_mutex(desk, { mut d => {
+            for i in 0..d.prints.len() { if d.prints[i].ticket == ticket { d.prints[i].text = text.clone(); break } }
+        } })
+    }
+    // Tickets whose answers go to stdout.
+    fn waiting() -> Vec<u64> {
+        std.sync.Shared.with_mutex(desk, { d => {
+            let out: Vec<u64> = []
+            for w in d.waits { if w.wire { out.push(w.ticket) } }
+            out
+        } })
+    }
+    fn due(ticket: u64) -> Option<(str, bool)> {
+        let now = std.sys.Clock.now()
+        let done = over.load(.SeqCst)
+        std.sync.Shared.with_mutex(desk, { mut d => d.due(jobs, ticket, now, done) })
+    }
+    fn unpark(ticket: u64) { std.sync.Shared.with_mutex(desk, { mut d => d.unpark(ticket) }) }
+    fn post(text: str) { std.sync.Shared.with_mutex(desk, { mut d => d.session.say_all(text) }) }
+    // Never hold the desk while a slow consumer drains stdout.
+    fn print(line: str, receipt: Option<Receipt>) {
+        let sent = std.sync.Shared.with_mutex(pen, { _ => (try std.sys.Stdio.write_out(line)).is_ok() })
+        if sent {
+            if receipt is .Some(r) { std.sync.Shared.with_mutex(desk, { mut d => acknowledge(mut d.session, r) }) }
+        }
+    }
+    fn run(src: str, group: u32) -> (bool, str) {
+        std.sync.Shared.with_mutex(desk, { mut d =>
+            try {
+                let _ = d.session.run_json(src, "you", group, false)?
+                (true, "")
+            } catch { studio.Trouble { msg } => (false, msg.clone()) }
+        })
+    }
+    fn step(back: bool) {
+        std.sync.Shared.with_mutex(desk, { mut d => { let _ = if back { d.session.undo() } else { d.session.redo() } } })
+    }
+    fn state(epoch: u64, since: u64) -> str {
+        std.sync.Shared.with_mutex(desk, { d => d.session.live_state(d.epoch, if epoch == d.epoch { since } else { 0 }) })
+    }
+    fn rev() -> u64 { std.sync.Shared.with_mutex(desk, { d => d.session.rev }) }
+    fn keep(dir: str, scene_summary: bool) {
+        let epoch = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(desk, { mut d => {
+            d.library = dir.clone()
+            d.epoch = epoch
+            d.scene_summary = scene_summary
+        } })
+    }
+    fn close() { std.sync.Shared.with_mutex(desk, { _ => jobs.close() }); over.store(true, .SeqCst) }
+    fn closed() -> bool { over.load(.SeqCst) }
+}
+
+priv fn listen() needs { Studio, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let bell = fork { ring() }
+        let left = fork { render_worker() }
+        let right = fork { render_worker() }
+        let r = std.io.StdinLineReader.new(std.io.Options.default())
+        try {
+            while r.next_line_bytes()? is .Some(line) {
+                // An agent waiting on the board hears back later, and nobody else waits for that.
+                if line.len() == 0 { continue }
+                let (_, reply) = Studio.answer(line, "agent", true)
+                if reply != "" { Studio.print("$reply\n", .None) }
+            }
+        } catch { _ => () }
+        Studio.close()
+        std.tasks.Task.join_ok(move left)
+        std.tasks.Task.join_ok(move right)
+        std.tasks.Task.join_ok(move bell)
+    }
+}
+
+/// Answers each waiting agent as soon as there is something for it.
+priv fn ring() needs { Studio, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let nap: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    loop {
+        let last = Studio.closed()
+        for t in Studio.waiting() { if Studio.due(t) is .Some(reply) { if reply.0 != "" { Studio.print("${reply.0}\n", .None) } } }
+        if last { break }
+        let _ = nap.wait_timeout(20_000_000u64)
+    }
+    nap.close()
+}
+
+priv layer Tick: http.Ticker needs { Studio } {
+    fn on_tick(_ms: u64) -> http.TickAction { if Studio.closed() { .Stop } else { .Continue } }
+}
+
+/// The library's folder: the one asked for, else the one beside the page or the program, else here.
+priv fn library_folder(asked: str, web: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if asked != "" { return asked.clone() }
+    if (try std.os.env("SKIT_LIBRARY")) is .Ok(dir) { if dir != "" { return dir } }
+    let near: Vec<str> = []
+    if web != "" { near.push("$web/../library") }
+    if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(me) { if (try me.rfind("/")) is .Ok(k) { near.push("${me[0..k]}/library") } }
+    for dir in near { if (try std.sys.Fs.exists(dir)) is .Ok(true) { return dir.clone() } }
+    "library"
+}
+
+/// Looks over files meant for the library, for whoever is adding them. 1 if any needs work.
+priv fn check(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bad: u8 = 0
+    for f in files {
+        let faults: Vec<str> = try { studio.part_faults(std.sys.Fs.read_text(f)?) } catch { _ => ["it can't be read"] }
+        let _ = try std.sys.Stdio.write_out(if faults.len() == 0 { "ok   $f\n" } else { "FIX  $f: ${std.text.join(faults, "; ")}\n" })
+        if faults.len() > 0 { bad = 1 }
+    }
+    bad
+}
+
+/// `skit-mcp` talks MCP on stdin and stdout. `skit-mcp --live PORT WEBDIR` also serves the studio
+/// page on this machine, showing the same scene. `--scene-summary` selects a short initial read.
+/// `--library DIR` says where shared parts are kept,
+/// and `skit-mcp --check FILE...` looks over parts before they are contributed.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Studio.Live } {
+        let a = std.os.args()
+        if a.len() >= 1 && a[0] == "--check" {
+            let files: Vec<str> = []
+            for i in 1..a.len() { files.push(a[i].clone()) }
+            return check(files)
+        }
+        let port: u16 = 0
+        let web: str = ""
+        let shelf: str = ""
+        let scene_summary = false
+        let i: u64 = 0
+        while i < a.len() {
+            if a[i] == "--scene-summary" { scene_summary = true; i += 1 }
+            else if a[i] == "--live" && i + 2 < a.len() {
+                let value = std.num.parse_u64(a[i + 1]) ?? 0
+                if value == 0 || value > 65535 || a[i + 2] == "" {
+                    std.sys.Stdio.eprintln("Use --live PORT WEBDIR with a port from 1 to 65535.")
+                    return 2
+                }
+                port = value.to_u16()
+                web = a[i + 2].clone()
+                i += 3
+            }
+            else if a[i] == "--library" && i + 1 < a.len() { shelf = a[i + 1].clone(); i += 2 }
+            else {
+                std.sys.Stdio.eprintln("I don't know \"${a[i]}\". Use --live PORT WEBDIR, --library DIR, --scene-summary or --check FILE...")
+                return 2
+            }
+        }
+        Studio.keep(library_folder(shelf, web), scene_summary)
+        if web != "" {
+            std.sys.Stdio.eprintln("Skit is at http://127.0.0.1:$port")
+            provide { Page(web.clone(), port) } {
+                scope {
+                    let ear = fork { listen() }
+                    try { provide { http.Ticker = Tick, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } { http.serve_exchange(port, http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(50) })? } } catch {
+                        _ => std.sys.Stdio.eprintln("I couldn't open port $port, so there is no live view.")
+                    }
+                    std.tasks.Task.join_ok(move ear)
+                }
+            }
+        } else { listen() }
+        0u8
+    }
+}

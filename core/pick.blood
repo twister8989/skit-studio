@@ -1,0 +1,94 @@
+/// Finding what is under the pointer.
+namespace studio
+
+/// The first object a ray meets, by its real triangles, or 0.
+pub fn pick(d: Doc, m: Meshes, t: f32, ray: math.Ray) -> u32 {
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    let best: f32 = 1.0e9
+    let id: u32 = 0
+    for i in 0..d.objects.len() {
+        if d.objects[i].kind != .Shape || hidden(d, i) { continue }
+        let soft = d.objects[i].skin.len() > 0
+        let center = if soft { math.Vec3.ZERO } else { d.objects[i].center }
+        let span = if soft { math.Vec3.ONE } else { d.objects[i].span() }
+        let .Some(inv) = (if soft { math.Transform.IDENTITY } else { w[i] }).try_inverse() else { continue }
+        // Into the shape's own unit box, keeping the ray's length so distances compare.
+        let p = inv.transform_point3(ray.origin).sub(center).div(span)
+        let q = inv.transform_vector3(ray.dir).div(span)
+        let unit_box = math.Aabb { min: v3(-0.501, -0.501, -0.501), max: v3(0.501, 0.501, 0.501) }
+        if soft { unit_box = math.Aabb { min: v3(-1.0e6, -1.0e6, -1.0e6), max: v3(1.0e6, 1.0e6, 1.0e6) } } else if d.objects[i].cast != 0 {
+            unit_box = math.Aabb.EMPTY
+            for c in d.objects[i].rim { unit_box = math.Aabb { min: unit_box.min.min(c.sub(v3(0.001, 0.001, 0.001))), max: unit_box.max.max(c.add(v3(0.001, 0.001, 0.001))) } }
+        }
+        if math.Ray.new(p, q).intersect_aabb(unit_box) is .None { continue }
+        let mesh = if soft { m.posed(d, i, w) } else { m.all[m.of(d.objects[i])].clone() }
+        let k: u64 = 0
+        while k < mesh.ix.len() {
+            let a = mesh.p[mesh.ix[k].to_u64()]
+            let e1 = mesh.p[mesh.ix[k + 1].to_u64()].sub(a)
+            let e2 = mesh.p[mesh.ix[k + 2].to_u64()].sub(a)
+            k += 3
+            let c = q.cross(e2)
+            let det = e1.dot(c)
+            if std.f32.abs(det) < 0.000000000001 { continue }
+            let s = p.sub(a)
+            let u = s.dot(c) / det
+            if u < 0.0 || u > 1.0 { continue }
+            let g = s.cross(e1)
+            let v = q.dot(g) / det
+            if v < 0.0 || u + v > 1.0 { continue }
+            let far = e2.dot(g) / det
+            if far > 0.0001 && far < best {
+                best = far
+                id = d.objects[i].id
+            }
+        }
+    }
+    id
+}
+
+/// One face of a shape under a ray: its middle and direction in the shape's own space, as the
+/// modelling steps want them, and its corners in the world.
+pub struct FaceHit { pub mid: math.Vec3, pub facing: math.Vec3, pub ring: Vec<math.Vec3> }
+
+pub fn pick_face(d: Doc, id: u32, t: f32, ray: math.Ray) -> Option<FaceHit> {
+    let .Some(i) = d.index(id) else { return .None }
+    if d.objects[i].kind != .Shape { return .None }
+    let s = try { finished(d.objects[i])? } catch { Trouble { .. } => return .None }
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    let inv = w[i].inverse()
+    let o = inv.transform_point3(ray.origin).sub(d.objects[i].center)
+    let v = inv.transform_vector3(ray.dir)
+    let best: f32 = 1.0e9
+    let hit: i64 = -1
+    let tri: Vec<u32> = []
+    for f in 0..s.f.len() {
+        let n = s.big_normal(f)
+        if n.dot(v) >= 0.0 { continue }
+        tri.clear()
+        s.cut_up(s.f[f].v, unit(n), mut tri)
+        let k: u64 = 0
+        while k + 2 < tri.len() {
+            let a = s.p[tri[k].to_u64()]
+            let e1 = s.p[tri[k + 1].to_u64()].sub(a)
+            let e2 = s.p[tri[k + 2].to_u64()].sub(a)
+            k += 3
+            let h = v.cross(e2)
+            let det = e1.dot(h)
+            if std.f32.abs(det) < 1.0e-14 { continue }
+            let q = o.sub(a)
+            let u = q.dot(h) / det
+            let r = q.cross(e1)
+            let y = v.dot(r) / det
+            let z = e2.dot(r) / det
+            if u >= 0.0 && y >= 0.0 && u + y <= 1.0 && z > 0.0 && z < best { best = z; hit = f.to_i64() }
+        }
+    }
+    if hit < 0 { return .None }
+    let f = hit.to_u64()
+    let ring: Vec<math.Vec3> = []
+    for q in s.f[f].v { ring.push(w[i].transform_point3(s.p[q.to_u64()].add(d.objects[i].center))) }
+    .Some(FaceHit { mid: s.middle(f), facing: unit(s.big_normal(f)), ring: move ring })
+}

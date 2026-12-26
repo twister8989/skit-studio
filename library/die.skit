@@ -1,0 +1,12 @@
+{"part":{"name":"Die","kind":"model","about":"Six-sided die","tags":["dice","game","board","luck"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0156,0.016,0.016],"count":9},"skit":1,"name":"Die","next":11,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Die","kind":"group"},
+{"id":2,"name":"DieA body","kind":"group","parent":1,"pos":[-0.0,-0.0,-0.00019512208],"scale":[0.07804879,0.07804879,0.07804879]},
+{"id":3,"name":"DieACube","kind":"shape","shape":"box","parent":2,"pos":[0,0.1,0],"size":[0.2,0.2,0.2],"color":"#f4f1ea","rough":0.4},
+{"id":4,"name":"DieADotF1","kind":"shape","shape":"ball","parent":2,"pos":[-0.05,0.05,0.1],"size":[0.035,0.035,0.01],"color":"#22262e"},
+{"id":5,"name":"DieADotF2","kind":"shape","shape":"ball","parent":2,"pos":[0.05,0.15,0.1],"size":[0.035,0.035,0.01],"color":"#22262e"},
+{"id":6,"name":"DieADotF3","kind":"shape","shape":"ball","parent":2,"pos":[0,0.1,0.1],"size":[0.035,0.035,0.01],"color":"#22262e"},
+{"id":7,"name":"DieADotT1","kind":"shape","shape":"ball","parent":2,"pos":[-0.05,0.2,-0.05],"size":[0.035,0.01,0.035],"color":"#22262e"},
+{"id":8,"name":"DieADotT2","kind":"shape","shape":"ball","parent":2,"pos":[0.05,0.2,0.05],"size":[0.035,0.01,0.035],"color":"#22262e"},
+{"id":9,"name":"DieADotT3","kind":"shape","shape":"ball","parent":2,"pos":[0.05,0.2,-0.05],"size":[0.035,0.01,0.035],"color":"#22262e"},
+{"id":10,"name":"DieADotT4","kind":"shape","shape":"ball","parent":2,"pos":[-0.05,0.2,0.05],"size":[0.035,0.01,0.035],"color":"#22262e"}
+]}

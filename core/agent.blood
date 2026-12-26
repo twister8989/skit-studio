@@ -1,0 +1,911 @@
+/// What an agent sees and asks: descriptions, pictures and measurements.
+namespace studio
+
+/// A picture request, read from JSON.
+pub struct Look {
+    pub shot: Shot
+    /// A view for each frame, when they follow something.
+    pub each: Vec<Lens>
+    /// Smaller than was asked for.
+    pub small: bool
+    /// More than one time makes a contact sheet.
+    pub times: Vec<f32>
+    pub cols: u32
+    pub alone: Option<u32> = .None
+    /// World-space paths shared by all frames, in drawing order.
+    pub trails: Vec<Trail>
+}
+
+pub struct Trail {
+    pub index: u64
+    pub points: Vec<math.Vec3>
+}
+
+priv fn columns(v: std.json.Value, n: u32) -> u32 fails { Trouble } {
+    let usual: f32 = if n <= 4 { n.to_f32() } else if n <= 8 { 4.0 } else if n % 4 == 0 && n <= 16 { 4.0 } else if n % 5 == 0 { 5.0 } else if n % 6 == 0 { 6.0 } else { 5.0 }
+    std.f32.clamp(view_num(v, "columns", usual)?, 1.0, 12.0).to_u32()
+}
+
+priv const VIEWS: [str; 8] = ["three_quarter", "front", "back", "left", "right", "top", "low", "close"]
+
+/// Finds a camera for a named view that fits a box in the frame.
+pub fn fit(b: math.Aabb, view: str, w: u32, h: u32) -> Lens {
+    let fov: f32 = 32.0
+    let mid = b.min.add(b.max).scale(0.5)
+    let dir = if view == "front" { v3(0.0, 0.12, 1.0) } else if view == "back" { v3(0.0, 0.12, -1.0) } else if view == "left" { v3(-1.0, 0.12, 0.0) } else if view == "right" { v3(1.0, 0.12, 0.0) } else if view == "top" { v3(0.0, 1.0, 0.0001) } else if view == "low" { v3(0.5, 0.05, 1.0) } else { v3(0.55, 0.45, 1.0) }
+    let l = Lens.look(mid.add(unit(dir)), mid, fov)
+    // Back off until all eight corners are inside.
+    let tx = std.f32.tan(fov * RAD * 0.5) * std.f32.max(1.0, w.to_f32() / h.to_f32()) * 0.9
+    let ty = std.f32.tan(fov * RAD * 0.5) * std.f32.max(1.0, h.to_f32() / w.to_f32()) * 0.86
+    let back: f32 = 0.5
+    for i in 0..8 {
+        let c = v3(if i % 2 == 0 { b.min.x } else { b.max.x }, if (i / 2) % 2 == 0 { b.min.y } else { b.max.y }, if i / 4 == 0 { b.min.z } else { b.max.z })
+        let d = c.sub(mid)
+        let z = d.dot(l.fwd)
+        back = std.f32.max(back, std.f32.max(std.f32.abs(d.dot(l.right)) / tx, std.f32.abs(d.dot(l.up)) / ty) - z)
+    }
+    l.eye = mid.sub(l.fwd.scale(back))
+    l
+}
+
+priv fn view_num(v: std.json.Value, k: str, usual: f32) -> f32 fails { Trouble } {
+    if v.get_view(k) is .Some(x) { num(x, k)? } else { usual }
+}
+
+/// {"camera": "Camera" | "front" | {"from": [..], "look_at": ..}, "time": 1, "focus": "Cup", ...}
+pub fn read_look(d: Doc, v: std.json.Value) -> Look fails { Trouble } {
+    let times: Vec<f32> = []
+    if v.get_view("time") is .Some(x) { times.push(num(x, "time")?) }
+    if v.get_view("times") is .Some(l) {
+        if l.is_array() { for i in 0..l.len() { if l.at_view(i) is .Some(x) { times.push(num(x, "times")?) } } } else {
+            let n = std.f32.clamp(num(l, "times")?, 1.0, 36.0).to_u32()
+            let from = view_num(v, "from_time", 0.0)?
+            let to = view_num(v, "to_time", d.length)?
+            for i in 0..n { times.push(if n == 1 { from } else { from + (to - from) * i.to_f32() / (n - 1).to_f32() }) }
+        }
+    }
+    if times.len() == 0 { times.push(0.0) }
+    if times.len() > 36 { fail trouble("a contact sheet holds up to 36 frames") }
+    let cols = columns(v, times.len().to_u32())?
+    // Sizes are for each frame. A sheet stops at 2400 across.
+    let most: f32 = if times.len() > 1 { 2400.0 / cols.to_f32() - 4.0 } else { 1600.0 }
+    let asked = std.f32.max(1.0, view_num(v, "width", if times.len() > 1 { 320.0 } else { 640.0 })?)
+    let tall = std.f32.max(1.0, view_num(v, "height", asked * 0.625)?)
+    // Too large a picture shrinks without changing its proportions.
+    let fit_ = std.f32.min(1.0, std.f32.min(most / asked, 1600.0 / tall))
+    let w = std.f32.max(64.0, asked * fit_).to_u32()
+    let h = std.f32.max(64.0, tall * fit_).to_u32()
+    // A tall sheet could otherwise allocate hundreds of MB before PNG encoding.
+    // Include gutters in the budget and shrink all cells by the same factor.
+    if times.len() > 1 {
+        let rows = (times.len().to_u32() + cols - 1) / cols
+        let pixels = (cols * (w + 4) + 4) * (rows * (h + 4) + 4)
+        if pixels > 16000000 {
+            let scale = std.f32.sqrt(16000000.0 / pixels.to_f32())
+            w = std.f32.max(64.0, (w + 8).to_f32() * scale - 8.0).to_u32()
+            h = std.f32.max(64.0, (h + 8).to_f32() * scale - 8.0).to_u32()
+            fit_ = 0.0
+        }
+    }
+    let trail: Vec<u32> = []
+    if v.get_view("trail") is .Some(x) {
+        if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(y) { trail.push(find(d, y)?) } } } else { trail.push(find(d, x)?) }
+    }
+    let mode = Mode.Beauty
+    if v.get_view("mode") is .Some(x) {
+        let m = text(x, "mode")?
+        mode = if m == "beauty" || m == "normal" { .Beauty } else if m == "ids" { .Ids } else if m == "depth" { .Depth } else if m == "wire" || m == "wireframe" { .Wire } else { fail trouble("\"mode\" should be beauty, ids, depth or wire") }
+    }
+    let t = times[0]
+    // Fit what is being looked at over every frame asked for, so a sheet keeps one framing.
+    let follow = if v.get_view("follow") is .Some(f) { f.as_bool() ?? false } else { false }
+    let focus: Option<u32> = if v.get_view("focus") is .Some(x) { .Some(find(d, x)?) } else { .None }
+    let box = math.Aabb.EMPTY
+    let half = math.Vec3.ZERO
+    let centers: Vec<math.Vec3> = []
+    // A scene camera supplies its own framing. Avoid a second full bounds pass
+    // over every pose in its sheet, but always validate a requested focus.
+    let view: str = "three_quarter"
+    if v.get_view("camera") is .Some(c) { if !c.is_object() { view = c.as_str() ?? "" } }
+    let stock = false
+    for q in VIEWS { if q == view { stock = true } }
+    if stock || focus is .Some(_) {
+        for q in times {
+            let b = if focus is .Some(id) { d.bounds(id, q) } else { d.extent(q) }
+            box = join(box, b)
+            if follow {
+                half = half.max(b.max.sub(b.min).scale(0.5))
+                centers.push(b.min.add(b.max).scale(0.5))
+            }
+        }
+        if box.is_empty() { fail trouble("there is nothing visible to focus on") }
+    }
+    let camera_index:Option<u64> = .None
+    let lens = if v.get_view("camera") is .Some(c) {
+        if c.is_object() {
+            let eye = if c.get_view("from") is .Some(x) { vec(x, "from")? } else { fit(box, view, w, h).eye }
+            let to = box.min.add(box.max).scale(0.5)
+            if c.get_view("look_at") is .Some(x) {
+                to = if x.is_array() { vec(x, "look_at")? } else {
+                    let b = d.bounds(find(d, x)?, t)
+                    b.min.add(b.max).scale(0.5)
+                }
+            }
+            Lens.look(eye, to, view_num(c, "fov", 40.0)?)
+        } else if stock {
+            fit(box, view, w, h)
+        } else {
+            let id = find(d, c)?
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            if d.objects[i].kind != .Camera { fail trouble("\"${d.objects[i].name}\" isn't a camera. Use a camera object, a view (${list_of(VIEWS)}), or {\"from\": [x,y,z], \"look_at\": ...}") }
+            let ws: Vec<math.Transform> = []
+            d.worlds(t, mut ws)
+            camera_index=.Some(i)
+            Lens.of(ws[i], d.objects[i].pose(t).fov)
+        }
+    } else { fit(box, view, w, h) }
+    // Keep each frame on something that moves, from the same distance throughout.
+    let each: Vec<Lens> = []
+    if follow {
+        if focus is .None { fail trouble("\"follow\" goes with \"focus\": the thing to stay on") }
+        let from: Option<math.Vec3> = .None
+        if v.get_view("camera") is .Some(c) { if c.is_object() { from = .Some(lens.eye) } }
+        if !stock { view = "three_quarter" }
+        for mid in centers {
+            if from is .Some(e) { each.push(Lens.look(e, mid, lens.fov)); continue }
+            each.push(fit(math.Aabb { min: mid.sub(half), max: mid.add(half) }, view, w, h))
+        }
+    }
+    let draft = if v.get_view("draft") is .Some(x) { x.as_bool() ?? fail trouble("draft should be true or false") } else { true }
+    let names = mode == .Ids
+    if v.get_view("names") is .Some(x) { names = x.as_bool() ?? false }
+    if each.len() > 0 { lens = each[0]; camera_index=.None }
+    let alone = if v.get_view("only") is .Some(x) { x.as_bool() ?? false } else { false }
+    if alone && focus is .None { fail trouble("\"only\" goes with \"focus\"") }
+    let trails = sample_trails(d, trail, view_num(v, "from_time", 0.0)?, view_num(v, "to_time", 100000.0)?)
+    Look { alone: if alone { focus } else { .None }, each: move each, small: fit_ < 0.999, shot: Shot { w, h, t, lens, camera_index, mode, names, fine: if draft { 1 } else { 2 } }, times: move times, cols, trails: move trails }
+}
+
+/// "only" hides everything outside the focus on a private copy of the scene.
+pub fn Look.isolate(l: Look, mut d: Doc) {
+    let .Some(id) = l.alone else { return }
+    let .Some(at) = d.index(id) else { return }
+    for i in 0..d.objects.len() {
+        if d.objects[i].kind != .Shape || inside(d, i, id) { continue }
+        // Hiding a parent also hides the subject. Keep its transform alone.
+        if inside(d, at, d.objects[i].id) { d.objects[i].kind = .Group }
+        else { d.objects[i].hidden = true }
+    }
+}
+
+/// One still, or a labelled sheet of frames. Native workers use the same frame and layout.
+pub fn picture(d: Doc, m: Meshes, l: Look, v: std.json.Value) -> Picture {
+    if l.times.len() == 1 { return l.frame(d, m, .None, 0) }
+    let pic = l.sheet()
+    let cam = sheet_camera(d, v)
+    let shared = l.shadows(d, m)
+    for i in 0..l.times.len() { l.paste(mut pic, l.sheet_frame(d, m, cam, i, shared), i) }
+    pic
+}
+
+pub fn Look.sheet(l: Look) -> Picture {
+    let rows = (l.times.len().to_u32() + l.cols - 1) / l.cols
+    Picture.new(l.cols * (l.shot.w + 4) + 4, rows * (l.shot.h + 4) + 4, v3(24.0, 26.0, 32.0))
+}
+
+pub fn Look.paste(l: Look, mut pic: Picture, frame: Picture, i: u64) {
+    copy_region(mut pic, frame, 4 + (i.to_u32() % l.cols) * (l.shot.w + 4), 4 + (i.to_u32() / l.cols) * (l.shot.h + 4), true)
+}
+
+/// A camera object may move, so each frame looks through it afresh.
+pub fn sheet_camera(d: Doc, v: std.json.Value) -> Option<u64> {
+    if v.get_view("camera") is .Some(c) {
+        if !c.is_object() {
+            let id = try { find(d, c)? } catch { Trouble { .. } => 0u32 }
+            if d.index(id) is .Some(i) { if d.objects[i].kind == .Camera { return .Some(i) } }
+        }
+    }
+    .None
+}
+
+pub fn Look.frame(l: Look, d: Doc, m: Meshes, cam: Option<u64>, i: u64) -> Picture {
+    l.sheet_frame(d, m, cam, i, SheetShadows {})
+}
+
+pub fn Look.sheet_frame(l: Look, d: Doc, m: Meshes, cam: Option<u64>, i: u64, shared: SheetShadows) -> Picture {
+    let s = l.shot_at(d, cam, i)
+    l.annotate(d, s, draw_frame(d, m, s, shared))
+}
+
+pub fn Look.shot_at(l: Look, d: Doc, cam: Option<u64>, i: u64) -> Shot {
+    let s = l.shot.clone()
+    s.t = l.times[i]
+    if l.each.len() > 0 { s.lens = l.each[i] } else if cam is .Some(c) {
+        let ws: Vec<math.Transform> = []
+        d.worlds(s.t, mut ws)
+        s.camera_index=.Some(c)
+        s.lens = Lens.of(ws[c], d.objects[c].pose(s.t).fov)
+    }
+    move s
+}
+
+pub fn Look.annotate(l: Look, d: Doc, s: Shot, move px: Vec<u8>) -> Picture {
+    let pic = Picture { w: s.w, h: s.h, px: move px }
+    if l.trails.len() > 0 {
+        let w: Vec<math.Transform> = []
+        d.worlds(s.t, mut w)
+        let view = View.new(s.lens, s.w, s.h)
+        for path in l.trails { trail(mut pic, path, view, d.objects[path.index].id, middle(d, path.index, w)) }
+    }
+    if l.times.len() > 1 {
+        let label: str = ""
+        put_num(mut label, std.f32.round(s.t * 100.0) / 100.0)
+        label.push("s")
+        pic.tag(3.0, 3.0, label)
+    }
+    pic
+}
+
+/// Sample each pose once per sheet, even with multiple trails and cameras.
+priv fn sample_trails(d: Doc, ids: [u32], from: f32, to: f32) -> Vec<Trail> {
+    if ids.len() == 0 { return [] }
+    let paths: Vec<Trail> = []
+    for id in ids { if d.index(id) is .Some(i) { paths.push(Trail { index: i, points: [] }) } }
+    let w: Vec<math.Transform> = []
+    let work = Work.new()
+    let n = std.f32.clamp((std.f32.min(to, d.length) - from) * 24.0, 0.0, 1500.0).to_u32()
+    for k in 0..n + 1 {
+        d.worlds_into(from + k.to_f32() / 24.0, mut w, mut work)
+        for j in 0..paths.len() {
+            let p = middle(d, paths[j].index, w)
+            paths[j].points.push(p)
+        }
+    }
+    paths
+}
+
+/// One dot every 24th of a second. The big dot is now.
+priv fn trail(mut p: Picture, path: Trail, view: View, id: u32, now: math.Vec3) {
+    let c = id_color(id).scale(255.0)
+    let last = math.Vec3.ZERO
+    for k in 0..path.points.len() {
+        let q = view.project(path.points[k])
+        if q.z > NEAR {
+            if k > 0 && last.z > NEAR { p.line(last.x, last.y, q.x, q.y, c) }
+            p.rect(q.x - 1.0, q.y - 1.0, 3.0, 3.0, c, 1.0)
+        }
+        last = q
+    }
+    let q = view.project(now)
+    if q.z > NEAR { p.rect(q.x - 3.0, q.y - 3.0, 7.0, 7.0, v3(20.0, 20.0, 24.0), 1.0); p.rect(q.x - 2.0, q.y - 2.0, 5.0, 5.0, c, 1.0) }
+}
+priv fn middle(d: Doc, i: u64, w: [math.Transform]) -> math.Vec3 {
+    if d.objects[i].kind == .Shape { w[i].transform_point3(d.objects[i].center) } else { w[i].translation }
+}
+
+// ── Describing ──────────────────────────────────────────────────────────────────────────────
+
+priv fn short(v: f32) -> f32 {
+    let r = std.f32.round(v * 10000.0) / 10000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+priv fn short_vec(mut s: str, v: math.Vec3) { put_vec(mut s, v3(short(v.x), short(v.y), short(v.z))) }
+
+/// The scene as an indented outline. `detail` 0 is names, 1 adds places and sizes, 2 adds keys.
+pub fn describe(d: Doc, t: f32, detail: u32, root: u32) -> str {
+    describe_scope(d, t, root, SceneScope { detail })
+}
+
+priv struct SceneScope {
+    detail: u32
+    depth: u32 = 61
+    ranged: bool = false
+    from: f32 = 0.0
+    to: f32 = 0.0
+    compact: bool = false
+}
+
+priv fn describe_scope(d: Doc, t: f32, root: u32, scope: SceneScope) -> str {
+    let s: str = "Scene \"${d.name}\", "
+    put_num(mut s, short(d.length))
+    s.push("s long, ${d.objects.len()} objects.")
+    if root == 0 && scope.detail > 0 { s.push(" Metres and seconds. +x right, +y up, +z front.") }
+    s.push("\n")
+    if scope.ranged {
+        s.push("Pose at ")
+        put_num(mut s, short(t))
+        s.push("s. Keys and pins from ")
+        put_num(mut s, short(scope.from))
+        s.push("s to ")
+        put_num(mut s, short(scope.to))
+        s.push("s.\n")
+    }
+    let beats = false
+    for b in d.beats {
+        if scope.ranged && (b.t < scope.from - 0.0005 || b.t > scope.to + 0.0005) { continue }
+        s.push(if beats { ", " } else { "Beats: " })
+        beats = true
+        s.push("${b.name} ")
+        put_num(mut s, short(b.t))
+        s.push("s")
+    }
+    if beats { s.push("\n") }
+    let w: Vec<math.Transform> = []
+    if scope.detail > 0 { d.worlds(t, mut w) }
+    if d.objects.len() == 0 { s.push("It is empty.\n") }
+    let links: Vec<(u64, u64)> = []
+    let n = d.objects.len()
+    if scope.depth > 0 {
+        // First child, next sibling. Walk backward so siblings retain id order.
+        links = Vec.filled(n, (n, n))
+        let i = n
+        while i > 0 {
+            i -= 1
+            let p = d.objects[i].parent
+            if p == 0 { continue }
+            if d.index(p) is .Some(j) {
+                links[i].1 = links[j].0
+                links[j].0 = i
+            }
+        }
+    }
+    if root != 0 {
+        if d.index(root) is .Some(i) { outline(d, w, i, t, scope, 0, links, mut s) }
+    } else { for i in 0..d.objects.len() { if d.objects[i].parent == 0 { outline(d, w, i, t, scope, 0, links, mut s) } } }
+    s
+}
+
+/// Keys are sorted. Jump to the first one in the window even on a dense, baked track.
+priv fn key_start(k: Track, t: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = k.keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if k.keys[mid].t < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn outline_motion(o: Object, scope: SceneScope, mut s: str) {
+    if scope.detail < 2 {
+        if o.tracks.len() > 0 { s.push(" animated") }
+        if o.pins.len() > 0 { s.push(" pinned ${o.pins.len()} times") }
+        return
+    }
+    let before = s.len()
+    for k in o.tracks {
+        let first: u64 = if scope.ranged { key_start(k, scope.from - 0.0005) } else { 0 }
+        let end = k.keys.len()
+        if scope.ranged {
+            end = first
+            while end < k.keys.len() && k.keys[end].t <= scope.to + 0.0005 { end += 1 }
+        }
+        if first == end { continue }
+        s.push(" | ${CHANNELS[k.ch.to_u64()]}:")
+        if scope.compact && end - first > 1 {
+            let flat = true
+            for j in first + 1..end { if k.keys[j].v != k.keys[first].v { flat = false; break } }
+            if flat {
+                s.push(" ")
+                put_num(mut s, short(k.keys[first].v))
+                s.push(" (${end - first} equal keys)")
+                continue
+            }
+        }
+        for j in first..end {
+            let q = k.keys[j]
+            s.push(" ")
+            put_num(mut s, short(q.t))
+            s.push("s=")
+            put_num(mut s, short(q.v))
+            if q.ease != .Smooth { s.push("(${EASES[q.ease.index()]})") }
+        }
+    }
+    let pins = false
+    for q in o.pins {
+        // Keep the actual endpoints of any hold that overlaps the window.
+        if scope.ranged && q.to < scope.from - 0.0005 { continue }
+        if scope.ranged && q.from > scope.to + 0.0005 { break }
+        if !pins { s.push(" | pins:"); pins = true }
+        s.push(" ")
+        put_num(mut s, short(q.from))
+        s.push("-")
+        put_num(mut s, short(q.to))
+        s.push("s at ")
+        short_vec(mut s, q.at)
+    }
+    if scope.ranged && before == s.len() && (o.tracks.len() > 0 || o.pins.len() > 0) { s.push(" | no keys or pins in range") }
+}
+
+priv fn outline(d: Doc, w: Vec<math.Transform>, i: u64, t: f32, scope: SceneScope, depth: u32, links: [(u64, u64)], mut s: str) {
+    let o = d.objects[i]
+    for _ in 0..depth { s.push("  ") }
+    s.push("#${o.id} ${o.name}")
+    s.push(match o.kind { .Shape => " (${shape_name(o.shape)}${if o.made == "" { "" } else { ", modelled" }})", .Group => " (group)", .Camera => " (camera)", .Lamp => " (lamp)" })
+    if o.hidden { s.push(" hidden") }
+    if o.decor { s.push(" decor") }
+    if scope.detail > 0 {
+        let p = o.pose(t)
+        s.push(" pos ")
+        short_vec(mut s, p.pos)
+        if o.parent != 0 && o.kind != .Shape { s.push(" (in the world "); short_vec(mut s, w[i].translation); s.push(")") }
+        if p.turn != math.Vec3.ZERO { s.push(" turn "); short_vec(mut s, p.turn) }
+        if p.scale != math.Vec3.ONE { s.push(" scale "); short_vec(mut s, p.scale) }
+        if o.kind == .Shape {
+            s.push(" size ")
+            short_vec(mut s, o.size)
+            if o.center != math.Vec3.ZERO { s.push(" center "); short_vec(mut s, o.center) }
+            s.push(" color ")
+            put_color(mut s, o.color)
+            let b = box_of(d, i, w)
+            if !b.is_empty() {
+                s.push(" spans ")
+                short_vec(mut s, b.min)
+                s.push(" to ")
+                short_vec(mut s, b.max)
+            }
+        }
+        if o.kind == .Camera { s.push(" fov "); put_num(mut s, o.fov) }
+        if o.reach != 0 { if d.index(o.reach) is .Some(g) { s.push(" reaches for \"${d.objects[g].name}\"") } }
+        if o.skin.len() > 0 { s.push(" bends with ${o.skin.len()} joints") }
+        if o.kind == .Lamp { s.push(" glow "); put_num(mut s, o.glow) }
+    }
+    outline_motion(o, scope, mut s)
+    s.push("\n")
+    if depth >= scope.depth { return }
+    let j = links[i].0
+    while j < links.len() {
+        outline(d, w, j, t, scope, depth + 1, links, mut s)
+        j = links[j].1
+    }
+}
+
+// ── Measuring ───────────────────────────────────────────────────────────────────────────────
+
+/// The topmost ancestor: parts of one thing are allowed to touch each other.
+priv fn owner(d: Doc, i: u64) -> u32 {
+    let at = i
+    // A skin belongs with its joints, wherever it is listed.
+    if d.objects[i].skin.len() > 0 { if d.index(d.objects[i].skin[0]) is .Some(j) { at = j } }
+    for _ in 0..64 {
+        if d.objects[at].parent == 0 { break }
+        let .Some(p) = d.index(d.objects[at].parent) else { break }
+        at = p
+    }
+    d.objects[at].id
+}
+
+pub fn listed(all: [u32], id: u32) -> bool {
+    for x in all { if x == id { return true } }
+    false
+}
+priv fn slack(a: math.Aabb, b: math.Aabb) -> f32 {
+    let p = a.max.sub(a.min)
+    let q = b.max.sub(b.min)
+    std.f32.clamp(std.f32.min(p.length(), q.length()) * 0.012, 0.0004, 0.005)
+}
+
+/// One thing that looks wrong at one moment. `key` says which things it is about.
+pub struct Issue { pub key: (u32, u32), pub lead: str, pub amount: f32, pub tail: str }
+
+pub fn Issue.say(p: Issue) -> str {
+    let m = p.lead.clone()
+    m.push(" ")
+    put_num(mut m, short(p.amount))
+    m.push("m")
+    m.push(p.tail)
+    m
+}
+
+/// Visibility, ownership and joint membership don't change while checking a range of times.
+/// Keep indices in document order so the first forty reports are the same on every run.
+@derive(Copy)
+priv struct Body {
+    i: u64
+    root: u64
+    own: u32
+    visible: bool
+    quiet: bool
+    focus: bool
+    joint: u32
+    parent: u32
+}
+
+priv struct Survey {
+    shapes: Vec<Body>
+    pairs: Vec<u64>
+    roots: Vec<u64>
+    skins: bool
+}
+
+priv fn survey(d: Doc, skip: [u32], within: u32, near: [u32]) -> Survey {
+    let plan = Survey { shapes: [], pairs: [], roots: [], skins: false }
+    let parents = Set.new<u32>()
+    if within != 0 { for o in d.objects { let _ = parents.insert(o.parent) } }
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if within == 0 && o.parent == 0 && o.skin.len() == 0 && o.kind != .Camera && o.kind != .Lamp && !o.hidden && !o.decor && !listed(skip, o.id) {
+            plan.roots.push(i)
+        }
+        if o.kind != .Shape || o.hidden || (within != 0 && !inside(d, i, within)) { continue }
+        let visible = !hidden(d, i)
+        if visible && !detail(d, i) { plan.pairs.push(plan.shapes.len()) }
+        let root = i
+        for _ in 0..d.objects.len() {
+            if d.objects[root].parent == 0 { break }
+            let .Some(up) = d.index(d.objects[root].parent) else { break }
+            root = up
+        }
+        let own = if o.skin.len() > 0 { owner(d, i) } else { d.objects[root].id }
+        if o.skin.len() > 0 { plan.skins = true }
+        let joint = if within == 0 || o.parent == 0 || parents.contains(o.id) { o.id } else { o.parent }
+        let parent: u32 = if within != 0 && d.index(joint) is .Some(j) { d.objects[j].parent } else { 0 }
+        let focus = near.len() == 0
+        for id in near { if inside(d, i, id) { focus = true; break } }
+        plan.shapes.push(Body { i, root, own, visible, quiet: listed(skip, own) || listed(skip, o.id), focus, joint, parent })
+    }
+    plan
+}
+
+/// The same trouble over a stretch of time becomes one line with when it lasts and when it is worst.
+/// `near` keeps only those that involve one of these things.
+pub fn problems_over(d: Doc, times: [f32], skip: [u32], within: u32, near: [u32]) -> Vec<str> {
+    let all: Vec<Issue> = []
+    let spans: Vec<Vec<f32>> = []
+    let worst: Vec<f32> = []
+    let last: Vec<u64> = []
+    let plan = survey(d, skip, within, near)
+    for k in 0..times.len() {
+        for p in check_frame(d, times[k], skip, within, plan) {
+            if near.len() > 0 {
+                let hit = false
+                for x in near { for y in [p.key.0, p.key.1] { if d.index(y) is .Some(q) { if inside(d, q, x) { hit = true } } } }
+                if !hit { continue }
+            }
+            let hit: i64 = -1
+            for q in 0..all.len() { if all[q].key == p.key { hit = q.to_i64() } }
+            if hit < 0 {
+                all.push(Issue { key: p.key, lead: p.lead.clone(), amount: p.amount, tail: p.tail.clone() })
+                spans.push([times[k], times[k]])
+                worst.push(times[k])
+                last.push(k)
+                continue
+            }
+            let q = hit.to_u64()
+            if last[q] + 1 == k { let n = spans[q].len(); spans[q][n - 1] = times[k] } else if last[q] != k { spans[q].push(times[k]); spans[q].push(times[k]) }
+            last[q] = k
+            if p.amount > all[q].amount { all[q].amount = p.amount; all[q].lead = p.lead.clone(); worst[q] = times[k] }
+        }
+    }
+    let out: Vec<str> = []
+    let left: u32 = 0
+    for q in 0..all.len() {
+        if out.len() >= 40 { left += 1; continue }
+        // Parts that are sunk into each other the whole time were built that way.
+        if within != 0 && times.len() > 1 && spans[q].len() == 2 && spans[q][0] == times[0] && spans[q][1] == times[times.len() - 1] { continue }
+        let m = all[q].say()
+        m.push(" at ")
+        put_num(mut m, short(worst[q]))
+        m.push("s")
+        if times.len() > 1 && (spans[q].len() > 2 || spans[q][0] != spans[q][1]) {
+            m.push(" (from ")
+            let n = spans[q].len() / 2
+            for k in 0..std.num.min(n, 5) {
+                if k > 0 { m.push(", ") }
+                put_num(mut m, short(spans[q][k * 2]))
+                if spans[q][k * 2 + 1] != spans[q][k * 2] { m.push(" to "); put_num(mut m, short(spans[q][k * 2 + 1])) }
+            }
+            m.push("s")
+            if n > 5 { m.push(" and ${n - 5} more times") }
+            m.push(")")
+        }
+        out.push(move m)
+    }
+    if left > 0 { out.push("and $left more. Check a shorter stretch, or ignore things that are meant to touch") }
+    out
+}
+
+/// Surface detail, or inside something that is.
+priv fn detail(d: Doc, i: u64) -> bool {
+    let at = i
+    loop {
+        if d.objects[at].decor { return true }
+        let .Some(up) = d.index(d.objects[at].parent) else { return false }
+        at = up
+    }
+}
+
+/// Bound every shape once per pose. Accumulate the same hierarchy bounds used by Doc.bounds,
+/// including external skins carried by joints. Decorative shapes can still support an object.
+priv fn root_boxes(d: Doc, plan: Survey, w: Vec<math.Transform>, boxes: [math.Aabb]) -> Vec<math.Aabb> {
+    let roots = Vec.filled(d.objects.len(), math.Aabb.EMPTY)
+    for k in 0..plan.shapes.len() {
+        let part = plan.shapes[k]
+        let b = if boxes.len() > 0 { boxes[k] } else { box_of(d, part.i, w) }
+        roots[part.root] = join(roots[part.root], b)
+    }
+    if plan.skins {
+        for i in plan.roots { roots[i] = join(roots[i], carried(d, d.objects[i].id, w)) }
+    }
+    roots
+}
+
+pub fn problems(d: Doc, t: f32, skip: [u32], within: u32) -> Vec<Issue> {
+    check_frame(d, t, skip, within, survey(d, skip, within, []))
+}
+
+priv fn check_frame(d: Doc, t: f32, skip: [u32], within: u32, plan: Survey) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    let boxes: Vec<math.Aabb> = []
+    for part in plan.shapes { boxes.push(box_of(d, part.i, w)) }
+    for k in 0..plan.pairs.len() {
+        let a = plan.shapes[plan.pairs[k]]
+        let bi = boxes[plan.pairs[k]]
+        for q in k + 1..plan.pairs.len() {
+            let index = plan.pairs[q]
+            let bj = boxes[index]
+            if !bi.intersects(bj) { continue }
+            let b = plan.shapes[index]
+            if (!a.focus && !b.focus) || (a.quiet && b.quiet) { continue }
+            if within != 0 {
+                if a.joint == b.joint || a.parent == b.joint || b.parent == a.joint { continue }
+            } else if a.own == b.own { continue }
+            let deep = -capped_gap(d, a.i, b.i, w, 0.0)
+            if deep < slack(bi, bj) * (if a.quiet || b.quiet { 5.0 } else { 1.0 }) { continue }
+            let pair = (d.objects[a.i].id, d.objects[b.i].id)
+            out.push(Issue { key: pair, lead: "\"${d.objects[a.i].name}\" and \"${d.objects[b.i].name}\" run into each other by", amount: deep, tail: "" })
+        }
+    }
+    if within != 0 { return out }
+    // Hands and feet that can't get to where they are held.
+    for i in 0..d.objects.len() {
+        if d.objects[i].pins.len() == 0 && d.objects[i].reach == 0 { continue }
+        let far = short_of(d, i, t, w)
+        if far > 0.004 && !listed(skip, d.objects[i].id) { out.push(Issue { key: (d.objects[i].id, 1), lead: "\"${d.objects[i].name}\" falls short of its ${if d.objects[i].reach != 0 { "goal" } else { "pin" }} by", amount: far, tail: "; the limb is not long enough" }) }
+    }
+    // Reuse the same two adjacent poses for all the possible floaters.
+    let roots = root_boxes(d, plan, w, boxes)
+    let before: Vec<math.Aabb> = []
+    let after: Vec<math.Aabb> = []
+    for i in plan.roots {
+        let me = d.objects[i].id
+        let b = roots[i]
+        if b.is_empty() { continue }
+        let tall = b.max.y - b.min.y
+        let hair = std.f32.clamp(tall * 0.012, 0.0004, 0.005)
+        if d.ground && b.min.y < -hair {
+            out.push(Issue { key: (me, 0), lead: "\"${d.objects[i].name}\" goes", amount: -b.min.y, tail: " below the ground" })
+            continue
+        }
+        let gap: f32 = if d.ground { b.min.y } else { 100000.0 }
+        if gap <= hair * 1.5 { continue }
+        let touch = false
+        for j in 0..plan.shapes.len() {
+            if plan.shapes[j].own == me || !plan.shapes[j].visible { continue }
+            let o = boxes[j]
+            let over = b.min.x < o.max.x && o.min.x < b.max.x && b.min.z < o.max.z && o.min.z < b.max.z
+            if over && b.min.y >= o.min.y { gap = std.f32.min(gap, std.f32.max(0.0, b.min.y - o.max.y)) }
+            if over && b.intersects(o) { touch = true }
+        }
+        // Something on its way up or down is jumping or falling, not floating.
+        if gap <= hair * 1.5 || gap >= 99999.0 || touch { continue }
+        if before.len() == 0 {
+            d.worlds(std.f32.max(0.0, t - 0.08), mut w)
+            before = root_boxes(d, plan, w, [])
+            d.worlds(std.f32.min(d.length, t + 0.08), mut w)
+            after = root_boxes(d, plan, w, [])
+        }
+        if std.f32.abs(after[i].min.y - before[i].min.y) <= 0.0005 + tall * 0.02 {
+            out.push(Issue { key: (0, me), lead: "\"${d.objects[i].name}\" hangs", amount: gap, tail: " above whatever is under it" })
+        }
+    }
+    out
+}
+
+/// How an object travels: where it is, how fast, and how evenly it moves.
+pub fn motion(d: Doc, id: u32, from: f32, to: f32, steps: u32) -> str {
+    motion_path(d,id,from,to,steps,false)
+}
+
+priv fn motion_path(d: Doc, id: u32, from: f32, to: f32, steps: u32, compact: bool) -> str {
+    let s: str = ""
+    let .Some(i) = d.index(id) else { return s }
+    let w: Vec<math.Transform> = []
+    let last = math.Vec3.ZERO
+    let far: f32 = 0.0
+    let fast: f32 = 0.0
+    let when = from
+    let low = std.f32.INFINITY
+    let lowest = from
+    let work = Work.new()
+    let dt = if steps == 0 { 0.0 } else { (to - from) / steps.to_f32() }
+    if !compact { s.push("Path of \"${d.objects[i].name}\" (time: middle, speed in m/s, lowest point)\n") }
+    for k in 0..steps + 1 {
+        let t = from + dt * k.to_f32()
+        d.worlds_into(t, mut w, mut work)
+        let b = d.bounds_at(id, w)
+        let p = if b.is_empty() { w[i].translation } else { b.min.add(b.max).scale(0.5) }
+        let distance: f32 = if k == 0 { 0.0 } else { p.distance(last) }
+        let v: f32 = if dt == 0.0 { 0.0 } else { distance / std.f32.abs(dt) }
+        far += distance
+        if v > fast { fast = v; when = t }
+        last = p
+        let y = if b.is_empty() { p.y } else { b.min.y }
+        if compact {
+            if y < low { low = y; lowest = t }
+            continue
+        }
+        put_num(mut s, short(t))
+        s.push("s ")
+        short_vec(mut s, p)
+        s.push(" ")
+        put_num(mut s, short(v))
+        s.push(" ")
+        put_num(mut s, short(y))
+        s.push("\n")
+    }
+    if compact {
+        s.push("${steps+1} moments checked. Lowest y ")
+        put_num(mut s,short(low))
+        s.push("m at ")
+        put_num(mut s,short(lowest))
+        s.push("s. ")
+    }
+    s.push("It travels ")
+    put_num(mut s, short(far))
+    s.push("m and is fastest at ")
+    put_num(mut s, short(when))
+    s.push("s (")
+    put_num(mut s, short(fast))
+    s.push(" m/s).\n")
+    s
+}
+
+/// When an object rests on something, and how far it slides while it does. Good for feet.
+pub fn contact(d: Doc, id: u32, from: f32, to: f32) -> str {
+    let s: str = ""
+    let .Some(at) = d.index(id) else { return s }
+    let mine: Vec<u32> = d.below(id)
+    mine.push(id)
+    let top = owner(d, at)
+    let w: Vec<math.Transform> = []
+    let own: Vec<u32> = []
+    for i in 0..d.objects.len() { own.push(owner(d, i)) }
+    let n = std.f32.clamp((to - from) * 60.0, 1.0, 3600.0).to_u32()
+    let on: i64 = -1
+    let start: f32 = 0.0
+    let first = math.Vec3.ZERO
+    let slid: f32 = 0.0
+    let deep: f32 = 0.0
+    let count: u32 = 0
+    for k in 0..n + 1 {
+        let t = from + (to - from) * k.to_f32() / n.to_f32()
+        d.worlds(t, mut w)
+        let b = math.Aabb.EMPTY
+        for x in mine { if d.index(x) is .Some(i) { b = join(b, box_of(d, i, w)) } }
+        if b.is_empty() { b = carried(d, id, w) }
+        if b.is_empty() { break }
+        let c = b.min.add(b.max).scale(0.5)
+        let near = std.f32.max(0.0006, (b.max.y - b.min.y) * 0.03)
+        // The highest thing under the middle, or the ground.
+        let hit: i64 = if d.ground && b.min.y < near { 0 } else { -1 }
+        let sink: f32 = if hit == 0 { -b.min.y } else { 0.0 }
+        for j in 0..d.objects.len() {
+            if own[j] == top || d.objects[j].kind != .Shape || hidden(d, j) { continue }
+            let o = box_of(d, j, w)
+            if c.x < o.min.x || c.x > o.max.x || c.z < o.min.z || c.z > o.max.z { continue }
+            if std.f32.abs(b.min.y - o.max.y) < near || (b.min.y < o.max.y && b.min.y > o.min.y && c.y > o.max.y) {
+                // Being level with the top of something isn't touching it.
+                let gap: f32 = 1.0e9
+                for x in mine { if d.index(x) is .Some(i) { if d.objects[i].kind == .Shape && !hidden(d, i) { gap = capped_gap(d, i, j, w, gap) } } }
+                if gap < 1.0e8 && gap > near { continue }
+                hit = d.objects[j].id.to_i64()
+                sink = if gap < 1.0e8 { -gap } else { o.max.y - b.min.y }
+            }
+        }
+        if hit != on || k == n {
+            if on >= 0 {
+                count += 1
+                put_num(mut s, short(start))
+                s.push("s to ")
+                put_num(mut s, short(t))
+                s.push("s on ")
+                let what: str = "the ground"
+                if on > 0 { if d.index(on.to_u32()) is .Some(j) { what = d.objects[j].name.clone() } }
+                s.push(what)
+                s.push(", slides ")
+                put_num(mut s, short(slid))
+                s.push("m")
+                if deep > near { s.push(", sinks up to "); put_num(mut s, short(deep)); s.push("m") }
+                s.push("\n")
+            }
+            on = hit
+            start = t
+            first = c
+            slid = 0.0
+            deep = 0.0
+        }
+        slid = std.f32.max(slid, std.f32.hypot(c.x - first.x, c.z - first.z))
+        deep = std.f32.max(deep, sink)
+        if count > 60 { break }
+    }
+    if s == "" { "\"${d.objects[at].name}\" never rests on anything between those times.\n" } else { "\"${d.objects[at].name}\" is down:\n$s" }
+}
+
+/// Lists what is in `b` but not in `a`: every one if there are few, else the outermost ones.
+priv fn tally(mut s: str, sign: str, a: Doc, b: Doc) {
+    let n: u32 = 0
+    for o in b.objects { if a.index(o.id) is .None { n += 1 } }
+    let shown: u32 = 0
+    for o in b.objects {
+        if a.index(o.id) is .Some(_) { continue }
+        if n > 24 && o.parent != 0 && a.index(o.parent) is .None && b.index(o.parent) is .Some(_) { continue }
+        if shown < 40 { s.push("$sign #${o.id} ${o.name}\n") }
+        shown += 1
+    }
+    if shown < n || shown > 40 { s.push("$sign $n objects in all\n") }
+}
+
+/// A command already saved the old values. Compare just those objects, with the same
+/// ordering and summaries as a full history diff. An unchanged parent is absent on both sides.
+priv fn compare_step(before: Before, now: Doc) -> str {
+    let a = Doc.new()
+    a.set_facts(before.facts)
+    // An initial build has no unchanged objects to filter out.
+    if before.facts.next == 1 && before.objects.len() == now.objects.len() {
+        let added = true
+        for x in before.objects { if x.was is .Some(_) { added = false; break } }
+        if added { return compare(a, now) }
+    }
+    let b = Doc.new()
+    b.set_facts(now.facts())
+    for x in before.objects {
+        if x.was is .Some(o) { a.put(o.clone()) }
+        if now.index(x.id) is .Some(i) { b.put(now.objects[i].clone()) }
+    }
+    compare(a, b)
+}
+
+/// What changed from one scene to another, in words.
+pub fn compare(a: Doc, b: Doc) -> str {
+    let s: str = ""
+    tally(mut s, "+", a, b)
+    tally(mut s, "-", b, a)
+    let more: u32 = 0
+    let lines: u32 = 0
+    for o in b.objects {
+        let .Some(i) = a.index(o.id) else { continue }
+        let p = a.objects[i]
+        if p == o { continue }
+        lines += 1
+        if lines > 30 { more += 1; continue }
+        s.push("~ #${o.id} ${o.name}:")
+        if p.name != o.name { s.push(" was called \"${p.name}\"") }
+        if p.parent != o.parent { s.push(" parent #${p.parent} -> #${o.parent}") }
+        if p.pos != o.pos { s.push(" pos "); short_vec(mut s, p.pos); s.push(" -> "); short_vec(mut s, o.pos) }
+        if p.turn != o.turn { s.push(" turn "); short_vec(mut s, p.turn); s.push(" -> "); short_vec(mut s, o.turn) }
+        if p.scale != o.scale { s.push(" scale "); short_vec(mut s, p.scale); s.push(" -> "); short_vec(mut s, o.scale) }
+        if p.size != o.size { s.push(" size "); short_vec(mut s, p.size); s.push(" -> "); short_vec(mut s, o.size) }
+        if p.color != o.color { s.push(" color "); put_color(mut s, p.color); s.push(" -> "); put_color(mut s, o.color) }
+        if p.tracks != o.tracks {
+            let had: u64 = 0
+            let has: u64 = 0
+            for k in p.tracks { had += k.keys.len() }
+            for k in o.tracks { has += k.keys.len() }
+            s.push(" keys $had -> $has")
+        }
+        if p.pins != o.pins { s.push(" pins ${p.pins.len()} -> ${o.pins.len()}") }
+        if p.shape != o.shape || p.made != o.made || p.center != o.center || p.rough != o.rough || p.metal != o.metal || p.glow != o.glow || p.fov != o.fov || p.hidden != o.hidden || p.decor != o.decor || p.reach != o.reach || p.bend != o.bend || p.skin != o.skin { s.push(" look changed") }
+        s.push("\n")
+    }
+    if more > 0 { s.push("~ and $more more objects\n") }
+    if a.name != b.name { s.push("~ scene name \"${a.name}\" -> \"${b.name}\"\n") }
+    if a.length != b.length { s.push("~ scene length "); put_num(mut s, short(a.length)); s.push("s -> "); put_num(mut s, short(b.length)); s.push("s\n") }
+    if a.light != b.light { s.push("~ light changed\n") }
+    if a.ground != b.ground { s.push("~ ground ${a.ground} -> ${b.ground}\n") }
+    if a.beats != b.beats { s.push("~ beats: ${b.beats.len()}\n") }
+    if a.clips != b.clips { s.push("~ clips: ${b.clips.len()}\n") }
+    if s == "" { "No differences.\n" } else { s }
+}

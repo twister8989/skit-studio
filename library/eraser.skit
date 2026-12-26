@@ -1,0 +1,6 @@
+{"part":{"name":"Eraser","kind":"model","about":"White eraser in a blue sleeve","tags":["rubber","school","desk"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0276,0.0156,0.06],"count":3},"skit":1,"name":"Eraser","next":5,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Eraser","kind":"group"},
+{"id":2,"name":"Eraser body","kind":"group","parent":1,"scale":[0.12,0.12,0.12]},
+{"id":3,"name":"Eraser rubber","kind":"shape","shape":"box","steps":[{"bevel":0.022}],"parent":2,"pos":[0,0.063,0],"size":[0.226,0.126,0.5],"color":"#e6e0d4","rough":0.9},
+{"id":4,"name":"Eraser sleeve","kind":"shape","shape":"box","steps":[{"bevel":0.004}],"parent":2,"pos":[0,0.065,0.085],"size":[0.23,0.13,0.3],"color":"#31507e"}
+]}

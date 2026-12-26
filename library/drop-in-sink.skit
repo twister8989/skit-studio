@@ -1,0 +1,11 @@
+{"part":{"name":"Drop-in sink","kind":"model","about":"Single drop-in bowl with a broad deck, circular strainer and overflow plate","tags":["kitchen","basin","metal","plumbing","wash","dish","steel"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.65,0.22,0.482],"count":8},"skit":1,"name":"Drop-in sink","next":10,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Drop-in sink","kind":"group"},
+{"id":2,"name":"Drop-in sink body","kind":"group","parent":1,"pos":[-0.0,-0.008999995,7.4505797e-9],"scale":[0.9999999,0.9999999,0.9999999]},
+{"id":3,"name":"Drop-in sink steel bowl","kind":"shape","shape":"box","steps":[{"inset":"top","by":0.015},{"extrude":"new","by":-0.2},{"bevel":0.003}],"parent":2,"pos":[0,0.116,0],"size":[0.63,0.214,0.454],"color":"#a1afb2","rough":0.29,"metal":0.76},
+{"id":4,"name":"Drop-in sink rolled lip","kind":"shape","shape":"box","steps":[{"bevel":0.002},{"repeat":2,"by":[0,0,0.452]}],"parent":2,"pos":[0,0.225,-0.226],"size":[0.65,0.008,0.03],"color":"#b6c2c1","rough":0.19,"metal":0.85},
+{"id":5,"name":"Drop-in sink sides","kind":"shape","shape":"box","steps":[{"bevel":0.002},{"repeat":2,"by":[0.624,0,0]}],"parent":2,"pos":[-0.312,0.225,0],"size":[0.026,0.008,0.424],"color":"#b6c2c1","rough":0.19,"metal":0.85},
+{"id":6,"name":"Drop-in sink drain rim","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.026,-0.058],"size":[0.102,0.006,0.102],"color":"#d8d7ce","rough":0.17,"metal":0.76},
+{"id":7,"name":"Drop-in sink strainer","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.03,-0.058],"size":[0.091,0.003,0.091],"color":"#334141","rough":0.31,"metal":0.8},
+{"id":8,"name":"Drop-in sink stopper","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.033,-0.058],"size":[0.057,0.005,0.057],"color":"#989c99","rough":0.16,"metal":0.8},
+{"id":9,"name":"Drop-in sink overflow","kind":"shape","shape":"box","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.168,-0.211],"size":[0.075,0.017,0.005],"color":"#353f43","rough":0.22,"metal":0.8}
+]}

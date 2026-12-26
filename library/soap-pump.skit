@@ -1,0 +1,11 @@
+{"part":{"name":"Soap pump","kind":"model","about":"Ribbed stoneware dispenser with a brass plunger","tags":["kitchen","bathroom","sink","bottle","lotion","soap"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0771,0.189,0.0993],"count":8},"skit":1,"name":"Soap pump","next":10,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Soap pump","kind":"group"},
+{"id":2,"name":"Soap pump body","kind":"group","parent":1,"pos":[-0.0,-0.0,-0.011123398],"scale":[1.0006622,1.0006622,1.0006622]},
+{"id":3,"name":"Soap pump bottle","kind":"shape","shape":"lathe","profile":[[0,0],[0.031,0],[0.038,0.006],[0.038,0.109],[0.036,0.119],[0.026,0.127],[0.014,0.13],[0.014,0.141],[0,0.141]],"sides":24,"parent":2,"size":[0.076,0.141,0.076],"center":[0,0.0705,0],"color":"#477369","rough":0.25},
+{"id":4,"name":"Soap pump foot","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001}],"parent":2,"pos":[0,0.013,0],"size":[0.077,0.005,0.077],"color":"#30433e","rough":0.31},
+{"id":5,"name":"Soap pump beads","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001},{"repeat":9,"by":[0,0.009,0]}],"parent":2,"pos":[0,0.025,0],"size":[0.077,0.004,0.077],"color":"#59867a","rough":0.21},
+{"id":6,"name":"Soap pump closure","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004}],"parent":2,"pos":[0,0.14,0],"size":[0.036,0.021,0.036],"color":"#c79862","rough":0.2,"metal":0.77},
+{"id":7,"name":"Soap pump piston","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.163,0],"size":[0.012,0.028,0.012],"color":"#393e41","rough":0.24,"metal":0.24},
+{"id":8,"name":"Soap pump dispenser","kind":"shape","shape":"sweep","path":[[0,0.173,0],[0,0.181,0],[0,0.181,0.04],[0,0.175,0.058]],"thick":0.014,"sides":12,"curve":true,"parent":2,"size":[0.014000002,0.02031976,0.07068206],"center":[0,0.17871505,0.025391044],"color":"#d4a971","rough":0.21,"metal":0.85},
+{"id":9,"name":"Soap pump thumb","kind":"shape","shape":"box","steps":[{"bevel":0.004}],"parent":2,"pos":[0,0.184,-0.003],"size":[0.026,0.009,0.031],"color":"#c89755","rough":0.32,"metal":0.7}
+]}

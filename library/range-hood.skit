@@ -1,0 +1,13 @@
+{"part":{"name":"Range hood","kind":"model","about":"Wall extractor with a chimney, vent slots, control rail and task lights","tags":["kitchen","appliance","ventilation","fan","stove","exhaust"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.9,0.6885,0.509],"count":10},"skit":1,"name":"Range hood","next":12,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Range hood","kind":"group"},
+{"id":2,"name":"Range hood body","kind":"group","parent":1,"pos":[-0.0,0.012,-0.0045000017]},
+{"id":3,"name":"Range hood canopy","kind":"shape","shape":"box","steps":[{"bevel":0.006}],"parent":2,"pos":[0,0.04,0],"size":[0.9,0.08,0.5],"color":"#97a1a7","rough":0.26,"metal":0.89},
+{"id":4,"name":"Range hood slope","kind":"shape","shape":"outline","outline":[[-0.435,0.076],[0.435,0.076],[0.148,0.299],[-0.148,0.299]],"depth":0.355,"steps":[{"bevel":0.006}],"parent":2,"pos":[0,0,-0.054],"size":[0.87,0.22299999,0.355],"center":[0,0.1875,0],"color":"#b9c4c5","rough":0.37,"metal":0.78},
+{"id":5,"name":"Range hood flue","kind":"shape","shape":"box","steps":[{"bevel":0.006}],"parent":2,"pos":[0,0.481,-0.078],"size":[0.295,0.391,0.311],"color":"#b3b8b7","rough":0.34,"metal":0.82},
+{"id":6,"name":"Range hood slits","kind":"shape","shape":"box","steps":[{"bevel":0.001},{"repeat":15,"by":[0.013,0,0]}],"parent":2,"pos":[-0.091,0.609,0.078],"size":[0.008,0.055,0.002],"color":"#333637"},
+{"id":7,"name":"Range hood console","kind":"shape","shape":"box","steps":[{"bevel":0.003}],"parent":2,"pos":[0,0.04,0.251],"size":[0.195,0.037,0.007],"color":"#25282b"},
+{"id":8,"name":"Range hood keys","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001},{"repeat":5,"by":[0.029,0,0]}],"parent":2,"pos":[-0.058,0.04,0.256],"turn":[90,0,0],"size":[0.018,0.006,0.018],"color":"#e2e1d5","rough":0.19,"metal":0.59},
+{"id":9,"name":"Range hood lights","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001},{"repeat":2,"by":[0.632,0,0]}],"parent":2,"pos":[-0.316,0,0.178],"size":[0.069,0.005,0.069],"color":"#ffe4cd","rough":0.21,"glow":1},
+{"id":10,"name":"Range hood mesh","kind":"shape","shape":"box","steps":[{"bevel":0.003}],"parent":2,"pos":[0,-0.002,-0.065],"size":[0.788,0.008,0.281],"color":"#4a5057","rough":0.5,"metal":0.61},
+{"id":11,"name":"Range hood baffles","kind":"shape","shape":"box","steps":[{"bevel":0.002},{"repeat":37,"by":[0.02,0,0]}],"parent":2,"pos":[-0.36,-0.008,-0.065],"size":[0.014,0.008,0.267],"color":"#828a8f","rough":0.29,"metal":0.83}
+]}

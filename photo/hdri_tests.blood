@@ -1,0 +1,44 @@
+namespace photo
+
+test "RGBE flat panorama wraps the seam, clamps the poles and rotates around Y" {
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str("#?RGBE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n-Y 2 +X 4\r\n"))
+    let row: [u8;16] = [128,0,0,129, 0,128,0,130, 0,128,0,130, 128,0,0,129]
+    data.push_bytes(row)
+    for _ in 0..16 { data.push(0) }
+    let p = decode_panorama(data.view_of(),0.0)?
+    assert p.width == 4 && p.height == 2
+    assert sample_panorama(p,math.Vec3.Y) == studio.v3(0.0,2.0,0.0)
+    assert sample_panorama(p,math.Vec3.Y.neg()) == math.Vec3.ZERO
+    assert sample_panorama(p,math.Vec3.Z) == studio.v3(0.5,0.0,0.0)
+    let q = decode_panorama(data.view_of(),90.0)?
+    let center = sample_panorama(p,math.Vec3.Z.neg())
+    assert center == studio.v3(0.0,1.0,0.0)
+    assert sample_panorama(q,math.Vec3.X) == center
+}
+
+test "RGBE planar scanlines mix literals and runs and preserve values above white" {
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n"))
+    let row: [u8;15] = [2,2,0,8, 136,128, 2,32,64,134,128, 136,0, 136,132]
+    for _ in 0..4 { data.push_bytes(row) }
+    let p = decode_panorama(data.view_of(),0.0)?
+    assert p.pixels.len() == 32
+    assert p.pixels[0] == studio.v3(8.0,2.0,0.0)
+    assert p.pixels[9] == studio.v3(8.0,4.0,0.0)
+    assert p.pixels[31] == studio.v3(8.0,8.0,0.0)
+    for i in 0..data.len() { assert (try decode_panorama(data.view_of()[0..i],0.0)) is .Err(_) }
+    let first = data.len() - row.len()
+    for bad in [0u8,9,137] {
+        data[first+4] = bad
+        assert (try decode_panorama(data.view_of(),0.0)) is .Err(_)
+    }
+}
+
+test "HDR reader rejects invalid orientation, size, aspect and format" {
+    for header in ["+Y 4 +X 8","-Y 4 -X 8","-Y 2 +X 2","-Y 4096 +X 8192","-Y 0 +X 0",""] {
+        let s = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n$header\n"
+        assert (try decode_panorama(std.bytes.of_str(s),0.0)) is .Err(_)
+    }
+    assert (try decode_panorama(std.bytes.of_str("#?RGBE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 2\n"),0.0)) is .Err(_)
+}

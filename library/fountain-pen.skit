@@ -1,0 +1,8 @@
+{"part":{"name":"Fountain pen","kind":"model","about":"Black fountain pen","tags":["write","ink","office"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0087,0.0097,0.14],"count":5},"skit":1,"name":"Fountain pen","next":7,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Fountain pen","kind":"group"},
+{"id":2,"name":"Fountain pen body","kind":"group","parent":1,"pos":[-0.0,0.0043448275,5.7549316e-9],"scale":[0.09655173,0.09655173,0.09655173]},
+{"id":3,"name":"Fountain pen roll","kind":"group","parent":2},
+{"id":4,"name":"Fountain pen body","kind":"shape","shape":"lathe","profile":[[0,0],[0.008,0],[0.03,0.1],[0.042749999999999996,0.16],[0.042749999999999996,0.899],[0,0.899]],"parent":3,"pos":[0,0,-0.725],"turn":[90,0,0],"size":[0.0855,0.899,0.0855],"center":[0,0.4495,0],"color":"#2a3140","rough":0.35},
+{"id":5,"name":"Fountain pen cap","kind":"shape","shape":"lathe","profile":[[0,0],[0.045,0],[0.045,0.522],[0.036,0.5509999999999999],[0,0.5509999999999999]],"parent":3,"pos":[0,0,0.174],"turn":[90,0,0],"size":[0.09,0.551,0.09],"center":[0,0.2755,0],"color":"#2a3140","rough":0.35},
+{"id":6,"name":"Fountain pen clip","kind":"shape","shape":"box","parent":3,"pos":[0,0.049,0.485],"size":[0.02,0.012,0.38],"color":"#b9a266","rough":0.3,"metal":0.8}
+]}

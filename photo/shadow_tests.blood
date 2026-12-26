@@ -1,0 +1,42 @@
+namespace photo
+
+test "nearest shadow query returns only blockers strictly before the fixture" {
+    provide { Rays } {
+        // Put the farther triangle first to distinguish an arbitrary blocker
+        // from the nearest interface seen by a refractive shadow.
+        let p: [f32;18] = [-1.0,-1.0,0.0, 1.0,-1.0,0.0, 0.0,1.0,0.0,
+                            -1.0,-1.0,1.0, 1.0,-1.0,1.0, 0.0,1.0,1.0]
+        let ix: [u32;6] = [0,1,2,3,4,5]
+        let id = Rays.open(p,ix)
+        assert id != 0
+        let t: [f32;1] = [0.0;1]
+        assert Rays.shadow(id,0.0,0.0,2.0,0.0,0.0,-1.0,3.0,mut t) == 1
+        assert t[0] == 1.0
+        assert Rays.shadow(id,0.0,0.0,2.0,0.0,0.0,-1.0,1.0,mut t) == 0xffffffff
+        assert Rays.shadow(id,0.0,0.0,2.0,0.0,0.0,-1.0,0.9,mut t) == 0xffffffff
+        assert Rays.shadow(id,0.0,0.0,2.0,0.0,0.0,-1.0,-0.00001,mut t) == 0xffffffff
+        assert Rays.shadow(id,0.0,0.0,0.9,0.0,0.0,-1.0,1.5,mut t) == 0
+        assert std.f32.abs(t[0]-0.9) < 0.00001
+        Rays.close(id)
+    }
+}
+
+test "shadow transmittance respects layer thickness and the lamp endpoint" {
+    provide { std.sys.Host, Rays } {
+        let d = studio.read_doc(r#"{"skit":1,"name":"Layers","next":3,"ground":false,"objects":[
+            {"id":1,"name":"Pane","kind":"shape","shape":"box","size":[1,1,0.05],"pos":[0,0,1]},
+            {"id":2,"name":"Wall","kind":"shape","shape":"box","size":[2,2,0.5],"pos":[0,0,-0.25]}]}"#)?
+        let v = std.json.Value.parse(r##"{"materials":{"Pane":{"ior":1.5,"color":"#88ffff"}}}"##)?
+        let scene = prepare(d,v)?
+        enable_rays(mut scene,d,v)?
+        let o = studio.v3(0.05,0.12,2.0)
+        let dir = math.Vec3.Z.neg()
+        let before = visibility(scene.world,o,dir,0.9)
+        let behind = visibility(scene.world,o,dir,1.5)
+        let blocked = visibility(scene.world,o,dir,3.0)
+        assert before.x == 1.0
+        assert behind.x > 0.1 && behind.x < behind.y && std.f32.abs(behind.y-0.9216) < 0.0001
+        assert blocked.x == 0.0 && blocked.y == 0.0
+        Rays.close(scene.world.id)
+    }
+}

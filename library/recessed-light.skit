@@ -1,0 +1,8 @@
+{"part":{"name":"Recessed light","kind":"model","about":"Ceiling downlight with a satin trim ring, baffle and warm lens","tags":["lighting","ceiling","spotlight","fixture","architectural","downlight"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.145,0.042,0.145],"count":5},"skit":1,"name":"Recessed light","next":7,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Recessed light","kind":"group"},
+{"id":2,"name":"Recessed light body","kind":"group","parent":1},
+{"id":3,"name":"Recessed light bezel","kind":"shape","shape":"lathe","profile":[[0.047,0.001],[0.05,0],[0.07,0],[0.0725,0.001],[0.0725,0.004],[0.071,0.006],[0.05,0.006],[0.047,0.001]],"sides":36,"parent":2,"size":[0.145,0.006,0.145],"center":[0,0.003,0],"color":"#ece9dd","rough":0.41,"metal":0.2},
+{"id":4,"name":"Recessed light baffle","kind":"shape","shape":"lathe","profile":[[0.047,0.001],[0.05,0.001],[0.05,0.025],[0.038,0.025],[0.038,0.019],[0.047,0.001]],"sides":36,"parent":2,"size":[0.1,0.024,0.1],"center":[0,0.013,0],"color":"#454546","rough":0.34,"metal":0.55},
+{"id":5,"name":"Recessed light lens","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001}],"parent":2,"pos":[0,0.018,0],"size":[0.08,0.006,0.08],"color":"#ffe4bc","rough":0.18,"metal":0.12,"glow":1.4},
+{"id":6,"name":"Recessed light housing","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.032,0],"size":[0.1,0.02,0.1],"color":"#54575b","rough":0.37,"metal":0.75}
+]}

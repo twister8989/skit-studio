@@ -1,0 +1,77 @@
+/// Small, exact samples of the moving renderer. Assemble in memory and
+/// encode once. The grid consumes no extra temporary files or scene loads.
+namespace photo
+
+@derive(Copy)
+priv struct SheetGrid {
+    columns: u32
+    rows: u32
+    width: u32
+    height: u32
+}
+
+priv fn film_option(msg:std.json.Value,k:str,lo:u64,hi:u64,default_:u64) -> u64 fails { studio.Trouble } {
+    let .Some(x)=msg.get_view(k) else { return default_ }
+    let n=x.as_u64() ?? 0
+    if n<lo || n>hi { fail studio.Trouble { msg:"$k must be a whole number from $lo to $hi" } }
+    n
+}
+
+priv fn sheet_grid(w:u32,h:u32,n:u64,columns:u32,edge:u32) -> SheetGrid fails { studio.Trouble } {
+    if n<1 || n>36 || columns<1 || columns>8 { fail studio.Trouble { msg:"a sheet holds 1–36 frames in 1–8 columns" } }
+    let rows=(n.to_u32()+columns-1)/columns
+    let side=std.num.max(w,h)
+    let long=std.num.min(side,edge)
+    let width=std.num.max(1u32,(w*long+side/2)/side)
+    let height=std.num.max(1u32,(h*long+side/2)/side)
+    if width*height*columns*rows>16777216 { fail studio.Trouble { msg:"sheet exceeds 16 megapixels, reduce edge or increase stride" } }
+    SheetGrid {columns,rows,width,height}
+}
+
+priv fn to_grid(mut pixels:Vec<u8>,cells:SheetGrid,k:u32,src:Vec<u8>) {
+    let x=(k%cells.columns)*cells.width
+    let y=(k/cells.columns)*cells.height
+    let row=cells.width.to_u64()*4
+    for j in 0..cells.height.to_u64() {
+        let at=((y.to_u64()+j)*cells.columns.to_u64()*cells.width.to_u64()+x.to_u64())*4
+        for i in 0..row { pixels[at+i]=src[j*row+i] }
+    }
+}
+
+priv fn contact_sheet(mut scene:Studio,d:studio.Doc,v:std.json.Value,msg:std.json.Value,
+    quality:str,full:bool,start:u64,stop:u64,stride:u64,fps:f32,output:str) -> str
+    needs { std.sys.Fs,Rays,Denoise,MeshOpt,std.tasks.Tasks,std.sys.Clock } fails { studio.Trouble } {
+    let columns=film_option(msg,"columns",1,8,1)?.to_u32()
+    let edge=film_option(msg,"edge",64,800,384)?.to_u32()
+    let count=(stop-start+stride-1)/stride
+    let c=film(scene.shot,v,quality,full)?
+    let grid=sheet_grid(c.width,c.height,count,columns,edge)?
+    let width=grid.columns*grid.width
+    let height=grid.rows*grid.height
+    let clock=std.sys.Clock.now()
+    let counts=snapshot(scene.accel)
+    let pixels=Vec.filled(width.to_u64()*height.to_u64()*4,0u8)
+    for i in 0..width.to_u64()*height.to_u64() { pixels[4*i+3]=255 }
+    let rays:u64=0
+    let reused:u64=0
+    c.width=grid.width
+    c.height=grid.height
+    for tile in 0..count {
+        let n=start+tile*stride
+        let shot=retime_shot(d,v,scene.shot,n.to_f32()/fps)?
+        c.view=studio.View.new(shot.lens,c.width,c.height)
+        let saved:u64=0
+        let part=if quality=="draft" {
+            reduced_draft(mut scene,d,shot,c,v,mut saved)?
+        } else {
+            feature(mut scene,d,v,shot,c,grade_at(v,shot.t))?
+        }
+        if quality!="draft" { rays+=scene.sampled; reused+=scene.accum.carried }
+        to_grid(mut pixels,grid,tile.to_u32(),part)
+    }
+    let data=image.png_encode(image.Image { w:width,h:height,pixels:move pixels }) ?? fail studio.Trouble { msg:"could not encode sheet" }
+    try { std.sys.Fs.write_atomic(output,data)? } catch { std.sys.IoError { .. } => fail studio.Trouble { msg:"could not write $output" } }
+    let carry=if reused>0 { ",\"reusedPaths\":$reused" } else { "" }
+    let ms=(std.sys.Clock.now()-clock)/1000000
+    "{\"quality\":${std.json.encode(quality)},\"frames\":[${start},${stop}],\"stride\":$stride,\"columns\":$columns,\"count\":$count,\"width\":$width,\"height\":$height,\"output\":${std.json.encode(output)},\"paths\":${rays}${carry},\"ms\":$ms${device_receipt(v,quality)}${ray_receipt(scene.accel,quality,counts)}}"
+}

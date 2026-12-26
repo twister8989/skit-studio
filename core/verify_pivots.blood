@@ -1,0 +1,54 @@
+/// A query for a few pivots usually needs just a fraction of the rig.
+/// Resolve ancestors once, in parent-first order. Each matrix multiplication
+/// and each keyed transform follows Doc.worlds_into exactly.
+namespace studio
+
+priv struct PivotStep {
+    at: u64
+    parent: u64
+    animated: bool
+    local: math.Transform
+}
+
+priv fn pivot_include(d: Doc, at: u64, depth: u32, mut used: Vec<bool>, mut steps: Vec<PivotStep>) -> bool {
+    if used[at] { return true }
+    if depth > 64 { return false }
+    let o = d.objects[at]
+    let parent = at
+    if o.parent != 0 {
+        let .Some(up) = d.index(o.parent) else { return false }
+        if !pivot_include(d,up,depth+1,mut used,mut steps) { return false }
+        parent = up
+    }
+    let animated = o.tracks.len() != 0
+    let local = if animated { math.Transform.IDENTITY } else { o.pose(0.0).matrix() }
+    steps.push(PivotStep { at, parent, animated, local })
+    used[at] = true
+    true
+}
+
+/// Empty means the caller needs a full pose. Pins and goals can move ancestors
+/// from other branches. Skins can introduce additional joint dependencies.
+priv fn pivot_plan(d: Doc, roots: Vec<u64>) -> Vec<PivotStep> {
+    if roots.len() == 0 { return [] }
+    for o in d.objects {
+        if o.reach != 0 || o.pins.len() > 0 || o.skin.len() > 0 { return [] }
+    }
+    let used = Vec.filled(d.objects.len(),false)
+    let steps: Vec<PivotStep> = []
+    for i in roots {
+        if !pivot_include(d,i,0,mut used,mut steps) { return [] }
+    }
+    move steps
+}
+
+/// Only the requested indices and their ancestors are defined by a partial
+/// pose. Reuse the output buffer exclusively with the same plan and document.
+priv fn pivot_sample(d: Doc, steps: Vec<PivotStep>, t: f32, mut w: Vec<math.Transform>, mut work: Work) {
+    if steps.len() == 0 { d.worlds_into(t,mut w,mut work); return }
+    if w.len() != d.objects.len() { w = Vec.filled(d.objects.len(),math.Transform.IDENTITY) }
+    for step in steps {
+        let local = if step.animated { d.objects[step.at].pose(t).matrix() } else { step.local }
+        w[step.at] = if step.at == step.parent { local } else { w[step.parent].mul(local) }
+    }
+}

@@ -1,0 +1,469 @@
+/// What the page may call. Text goes in as bytes; answers wait in `out` until the page reads them.
+namespace skitweb
+
+pub struct Room {
+    s: studio.Session
+    m: studio.Meshes
+    out: std.bytes.Bytes
+    pic: Vec<u8>
+    world: Vec<math.Transform>
+    work: studio.Work
+    /// The revision the meshes and rigs were last made for, and each skin's rig.
+    seen: u64
+    rigs: Vec<u32>
+    /// Which mesh each object uses this frame, and where each mesh's run of objects starts.
+    slot: Vec<u32>
+    next: Vec<u32>
+    /// The objects with a skin, in the order they were drawn.
+    soft: Vec<u32>
+    file: str
+    sky: studio.Sky
+}
+
+priv fn put(mut r: Room, move s: str) {
+    r.out.clear()
+    r.out.push_str(s)
+}
+
+@export("skit_root")
+pub fn skit_root() -> u32 { 1 }
+
+@export("skit_new")
+pub fn skit_new() -> u64 {
+    let none: Vec<math.Transform> = []
+    std.hot.box_new(Room {
+        s: studio.Session.new(), m: studio.Meshes.new(), out: std.bytes.Bytes.new(), pic: [],
+        world: [], work: studio.Work.new(), seen: 0, rigs: [], slot: [], next: [], soft: [], file: "", sky: studio.Sky.of(studio.Doc.new(), 0.0, none),
+    })
+}
+
+/// How long the waiting answer is.
+@export("skit_len")
+pub fn skit_len(h: u64) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let n = r.out.len().to_u32()
+    std.hot.box_put(h, move r)
+    n
+}
+
+@export("skit_read")
+pub fn skit_read(h: u64, mut to: [u8]) {
+    let r = std.hot.box_take<Room>(h)
+    let v = r.out.view_of()
+    for i in 0..std.num.min(v.len(), to.len()) { to[i] = v[i] }
+    std.hot.box_put(h, move r)
+}
+
+/// Runs a batch of commands. 1 if it worked; the answer is the error or the step's label.
+@export("skit_run")
+pub fn skit_run(h: u64, src: [u8], group: u32) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let ok: u32 = try {
+        let cmds = r.s.run_json(std.text.from_utf8_lossy(src), "you", group, false)?
+        put(mut r, studio.label_of(cmds, r.s.doc))
+        1u32
+    } catch { studio.Trouble { msg } => {
+        put(mut r, msg)
+        0u32
+    } }
+    std.hot.box_put(h, move r)
+    ok
+}
+
+/// Runs an agent tool. 0 is trouble, 1 is an answer, 2 means a picture is waiting too,
+/// 3 a file to save, 4 a file to load, 5 bytes to save (waiting where pictures do).
+@export("skit_tool")
+pub fn skit_tool(h: u64, name: [u8], args: [u8]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let v = try { std.json.Value.parse_bytes(args)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let errand = studio.Errand.None
+    let a = r.s.tool(mut r.m, std.text.from_utf8_lossy(name), v, "Claude", mut errand)
+    put(mut r, a.text)
+    let code: u32 = if a.bad { 0 } else { 1 }
+    if a.pic is .Some(p) {
+        r.pic.clear()
+        for i in 0u32..4 { r.pic.push((p.w >> (i * 8)).to_u8()) }
+        for i in 0u32..4 { r.pic.push((p.h >> (i * 8)).to_u8()) }
+        r.pic.append_copy(p.px)
+        code = 2
+    }
+    match errand {
+        .None => {}
+        .Save { body, .. } => { put(mut r, body); code = 3 }
+        .Shelve { body, .. } => { put(mut r, body); code = 3 }
+        .Bytes { data, .. } => { r.pic = data.clone(); code = 5 }
+        .Load { .. } => { code = 4 }
+    }
+    std.hot.box_put(h, move r)
+    code
+}
+
+@export("skit_pic_len")
+pub fn skit_pic_len(h: u64) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let n = r.pic.len().to_u32()
+    std.hot.box_put(h, move r)
+    n
+}
+@export("skit_pic")
+pub fn skit_pic(h: u64, mut to: [u8]) {
+    let r = std.hot.box_take<Room>(h)
+    for i in 0..std.num.min(r.pic.len(), to.len()) { to[i] = r.pic[i] }
+    std.hot.box_put(h, move r)
+}
+
+/// 1 undoes, 2 redoes. Gives 1 if there was something to do.
+@export("skit_step")
+pub fn skit_step(h: u64, way: u32) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let did = if way == 1 { r.s.undo() } else { r.s.redo() }
+    std.hot.box_put(h, move r)
+    if did { 1 } else { 0 }
+}
+
+@export("skit_save")
+pub fn skit_save(h: u64) {
+    let r = std.hot.box_take<Room>(h)
+    let s: str = ""
+    studio.put_doc(mut s, r.s.doc)
+    put(mut r, s)
+    std.hot.box_put(h, move r)
+}
+
+@export("skit_load")
+pub fn skit_load(h: u64, src: [u8]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let a = r.s.load(std.text.from_utf8_lossy(src), "you")
+    put(mut r, a.text)
+    std.hot.box_put(h, move r)
+    if a.bad { 0 } else { 1 }
+}
+
+/// Becomes an exact copy of a scene kept elsewhere, with no history of its own.
+@export("skit_mirror")
+pub fn skit_mirror(h: u64, src: [u8]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let ok: u32 = try {
+        let changes = r.s.doc.mirror(src)?
+        r.s.done.clear()
+        r.s.undone.clear()
+        if changes {
+            // Local revisions cannot describe edits from the server. Keep a single
+            // reset marker and rebase any local readers of the old log.
+            r.s.rev += 1
+            r.s.reset_agent_context()
+            r.s.news.clear()
+            r.s.tell("you", "Scene synchronized", [])
+            for i in 0..r.s.crew.len() { r.s.crew[i].seen = 0 }
+            for i in 0..r.s.board.posts.len() { r.s.board.posts[i].after = 0 }
+        }
+        1u32
+    } catch { studio.Trouble { msg } => {
+        put(mut r, msg.clone())
+        0u32
+    } }
+    std.hot.box_put(h, move r)
+    ok
+}
+
+/// Everything the panels show, as JSON.
+@export("skit_state")
+pub fn skit_state(h: u64) {
+    let r = std.hot.box_take<Room>(h)
+    put(mut r, r.s.state_json())
+    std.hot.box_put(h, move r)
+}
+
+/// Where an object is at a time: its own pose, then its world matrix (3 axes and a middle).
+@export("skit_pose")
+pub fn skit_pose(h: u64, id: u32, t: f32, mut out: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let ok: u32 = 0
+    if r.s.doc.index(id) is .Some(i) {
+        r.s.doc.worlds_into(t, mut r.world, mut r.work)
+        let p = r.s.doc.objects[i].pose(t)
+        let m = r.world[i]
+        let c = r.s.doc.bounds(id, t)
+        let mid = if c.is_empty() { m.translation } else { c.min.add(c.max).scale(0.5) }
+        let ext = if c.is_empty() { studio.v3(0.2, 0.2, 0.2) } else { c.max.sub(c.min) }
+        let all: [math.Vec3; 9] = [p.pos, p.turn, p.scale, m.x_axis, m.y_axis, m.z_axis, m.translation, mid, ext]
+        for k in 0..9 {
+            out[k * 3] = all[k].x
+            out[k * 3 + 1] = all[k].y
+            out[k * 3 + 2] = all[k].z
+        }
+        out[27] = p.fov
+        out[28] = p.glow
+        ok = 1
+    }
+    std.hot.box_put(h, move r)
+    ok
+}
+
+/// Makes the meshes and rigs a changed scene needs. Nothing to do on most frames.
+priv fn fresh(mut r: Room) {
+    if r.seen == r.s.rev { return }
+    r.seen = r.s.rev
+    r.m.ready(r.s.doc)
+    r.rigs.clear()
+    for i in 0..r.s.doc.objects.len() {
+        r.rigs.push(if r.s.doc.objects[i].skin.len() == 0 { 0 } else { r.m.rig_at.lookup(studio.rig_key(r.s.doc, i)) ?? 0 })
+    }
+}
+
+/// Makes any new meshes. Returns how many there are, with the round they belong to in the top half:
+/// when the round changes, every mesh after the stock shapes has been numbered afresh.
+@export("skit_meshes")
+pub fn skit_meshes(h: u64) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    fresh(mut r)
+    let n = r.m.all.len().to_u32() | (r.m.round << 16)
+    std.hot.box_put(h, move r)
+    n
+}
+
+/// How many points (`what` 0) or triangle corners (1) a mesh has.
+@export("skit_mesh_len")
+pub fn skit_mesh_len(h: u64, mesh: u32, what: u32) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let n = if what == 0 { r.m.all[mesh.to_u64()].p.len() } else { r.m.all[mesh.to_u64()].ix.len() }
+    std.hot.box_put(h, move r)
+    n.to_u32()
+}
+
+/// One mesh's points, normals and triangles.
+@export("skit_mesh")
+pub fn skit_mesh(h: u64, mesh: u32, mut p: [f32], mut n: [f32], mut ix: [u32]) {
+    let r = std.hot.box_take<Room>(h)
+    let k = mesh.to_u64()
+    for i in 0..r.m.all[k].p.len() {
+        let a = r.m.all[k].p[i]
+        let b = r.m.all[k].n[i]
+        p[i * 3] = a.x
+        p[i * 3 + 1] = a.y
+        p[i * 3 + 2] = a.z
+        n[i * 3] = b.x
+        n[i * 3 + 1] = b.y
+        n[i * 3 + 2] = b.z
+    }
+    for i in 0..r.m.all[k].ix.len() { ix[i] = r.m.all[k].ix[i] }
+    std.hot.box_put(h, move r)
+}
+
+/// Fills one frame for the graphics card, grouped by mesh. Each object takes 20 numbers:
+/// a 3 x 4 matrix, color, rough, metal, glow, id and a spare. `counts` gets how many of each mesh,
+/// and `box` the scene's extent. A warm call allocates nothing.
+@export("skit_frame")
+pub fn skit_frame(h: u64, t: f32, mut out: [f32], mut counts: [u32], mut box: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    r.s.doc.worlds_into(t, mut r.world, mut r.work)
+    let at: u64 = 0
+    let lo = studio.v3(1.0e9, 1.0e9, 1.0e9)
+    let hi = studio.v3(-1.0e9, -1.0e9, -1.0e9)
+    let n = r.s.doc.objects.len()
+    fresh(mut r)
+    let kinds = std.num.min(r.m.all.len(), counts.len())
+    r.slot.clear()
+    r.soft.clear()
+    let soft: u32 = 0
+    r.next.clear()
+    for k in 0..kinds { counts[k] = 0; r.next.push(0) }
+    for i in 0..n {
+        let k: u32 = 0xffff_ffff
+        if r.s.doc.objects[i].kind == .Shape && r.s.doc.objects[i].skin.len() > 0 && !studio.hidden(r.s.doc, i) {
+            soft += 1
+            r.soft.push(i.to_u32())
+        } else if r.s.doc.objects[i].kind == .Shape && !studio.hidden(r.s.doc, i) {
+            k = r.m.of(r.s.doc.objects[i]).to_u32()
+            if k.to_u64() >= kinds { k = 0xffff_ffff } else { counts[k.to_u64()] += 1 }
+        }
+        r.slot.push(k)
+    }
+    let sum: u32 = 0
+    for k in 0..kinds { r.next[k] = sum; sum += counts[k] }
+    if (sum + soft).to_u64() * 20 <= out.len() {
+        let late: u64 = sum.to_u64()
+        for i in 0..n {
+            let bends = late < (sum + soft).to_u64() && r.soft[late - sum.to_u64()].to_u64() == i
+            if r.slot[i] == 0xffff_ffff && !bends { continue }
+            // Skins come after everything else, one at a time.
+            let q = late * 20
+            if bends { late += 1 } else {
+                let k = r.slot[i].to_u64()
+                q = r.next[k].to_u64() * 20
+                r.next[k] += 1
+            }
+            let m = r.world[i]
+            let s = r.s.doc.objects[i].span()
+            let p = m.transform_point3(r.s.doc.objects[i].center)
+            let x = m.x_axis.scale(s.x)
+            let y = m.y_axis.scale(s.y)
+            let z = m.z_axis.scale(s.z)
+            let cols: [math.Vec3; 4] = [x, y, z, p]
+            for c in 0..4 {
+                out[q + c * 3] = cols[c].x
+                out[q + c * 3 + 1] = cols[c].y
+                out[q + c * 3 + 2] = cols[c].z
+            }
+            if r.s.doc.objects[i].cast == 0 {
+                let half = x.abs().add(y.abs()).add(z.abs()).scale(0.5)
+                lo = lo.min(p.sub(half))
+                hi = hi.max(p.add(half))
+            } else {
+                for c in r.s.doc.objects[i].rim {
+                    let w = p.add(x.scale(c.x)).add(y.scale(c.y)).add(z.scale(c.z))
+                    lo = lo.min(w)
+                    hi = hi.max(w)
+                }
+            }
+            let col = r.s.doc.objects[i].color
+            out[q + 12] = ((col >> 16) & 255).to_f32() / 255.0
+            out[q + 13] = ((col >> 8) & 255).to_f32() / 255.0
+            out[q + 14] = (col & 255).to_f32() / 255.0
+            out[q + 15] = r.s.doc.objects[i].rough
+            out[q + 16] = r.s.doc.objects[i].metal
+            out[q + 17] = r.s.doc.objects[i].glow_at(t)
+            out[q + 18] = r.s.doc.objects[i].id.to_f32()
+            out[q + 19] = 0.0
+            at += 20
+        }
+    }
+    if at == 0 {
+        lo = studio.v3(-1.0, 0.0, -1.0)
+        hi = studio.v3(1.0, 1.0, 1.0)
+    }
+    box[0] = lo.x
+    box[1] = lo.y
+    box[2] = lo.z
+    box[3] = hi.x
+    box[4] = hi.y
+    box[5] = hi.z
+    std.hot.box_put(h, move r)
+    (at / 20).to_u32()
+}
+
+/// The skins of the last frame. For each, `what` gets its mesh, its rig, how many joints it has and
+/// where its joints start in `mats`; each joint is 3 rows of 4 numbers. Returns how many skins.
+@export("skit_skins")
+pub fn skit_skins(h: u64, mut what: [u32], mut mats: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let n: u32 = 0
+    let at: u64 = 0
+    for s in 0..r.soft.len() {
+        let i = r.soft[s].to_u64()
+        let q = r.rigs[i].to_u64()
+        let many = r.m.rigs[q].joints.len()
+        if s * 4 + 4 > what.len() || (at + many) * 12 > mats.len() { break }
+        what[s * 4] = r.m.of(r.s.doc.objects[i]).to_u32()
+        what[s * 4 + 1] = q.to_u32()
+        what[s * 4 + 2] = many.to_u32()
+        what[s * 4 + 3] = at.to_u32()
+        for k in 0..many {
+            let m = r.m.rigs[q].carry(r.s.doc, k, r.world)
+            let row = [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.translation.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.translation.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.translation.z]
+            for c in 0..12 { mats[at * 12 + c] = row[c] }
+            at += 1
+        }
+        n += 1
+    }
+    std.hot.box_put(h, move r)
+    n
+}
+
+/// One rig's joints and their shares, four of each for every point.
+@export("skit_rig")
+pub fn skit_rig(h: u64, rig: u32, mut who: [u8], mut much: [f32]) {
+    let r = std.hot.box_take<Room>(h)
+    let k = rig.to_u64()
+    for i in 0..std.num.min(who.len(), r.m.rigs[k].who.len()) { who[i] = r.m.rigs[k].who[i]; much[i] = r.m.rigs[k].much[i] }
+    std.hot.box_put(h, move r)
+}
+
+/// The light at the moment of the last frame, for the shader: towards the sun, its color, light from
+/// above, light from below, sky, horizon, floor and what a floor reflects (3 numbers each), then 7 for
+/// each lamp: place, color and reach. Returns how many lamps there are.
+@export("skit_light")
+pub fn skit_light(h: u64, t: f32, mut out: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    r.sky.fill(r.s.doc, t, r.world)
+    let all: [math.Vec3; 8] = [r.sky.to, r.sky.sun, r.sky.up, r.sky.down, r.sky.top, r.sky.low, r.sky.floor, r.sky.under]
+    for k in 0..8 {
+        out[k * 3] = all[k].x
+        out[k * 3 + 1] = all[k].y
+        out[k * 3 + 2] = all[k].z
+    }
+    for k in 0..r.sky.lamps.len() {
+        let g = r.sky.lamps[k]
+        let q = 24 + k * 7
+        out[q] = g.at.x
+        out[q + 1] = g.at.y
+        out[q + 2] = g.at.z
+        out[q + 3] = g.color.x
+        out[q + 4] = g.color.y
+        out[q + 5] = g.color.z
+        out[q + 6] = g.reach
+    }
+    let n = r.sky.lamps.len().to_u32()
+    std.hot.box_put(h, move r)
+    n
+}
+
+/// The object a ray meets first, or 0. The page gives the camera's place and a direction.
+@export("skit_pick")
+pub fn skit_pick(h: u64, t: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    fresh(mut r)
+    let id = studio.pick(r.s.doc, r.m, t, math.Ray.new(studio.v3(ox, oy, oz), studio.v3(dx, dy, dz)))
+    std.hot.box_put(h, move r)
+    id
+}
+
+/// One animated number over a stretch of time, evenly spaced. Returns 0 if it has no keys.
+@export("skit_curve")
+pub fn skit_curve(h: u64, id: u32, ch: u32, from: f32, to: f32, mut out: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let ok: u32 = 0
+    if r.s.doc.index(id) is .Some(i) {
+        for k in 0..r.s.doc.objects[i].tracks.len() {
+            if r.s.doc.objects[i].tracks[k].ch.to_u32() != ch { continue }
+            let n = out.len()
+            for j in 0..n { out[j] = r.s.doc.objects[i].tracks[k].at(from + (to - from) * j.to_f32() / (n - 1).to_f32()) }
+            ok = 1
+        }
+    }
+    std.hot.box_put(h, move r)
+    ok
+}
+
+/// The face of one object under a ray. Fills its middle and direction in the shape's own space, then
+/// its corners in the world, and returns how many corners there are.
+@export("skit_face")
+pub fn skit_face(h: u64, id: u32, t: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, mut out: [f32]) -> u32 {
+    let r = std.hot.box_take<Room>(h)
+    let n: u32 = 0
+    if studio.pick_face(r.s.doc, id, t, math.Ray.new(studio.v3(ox, oy, oz), studio.v3(dx, dy, dz))) is .Some(f) {
+        let all: Vec<math.Vec3> = [f.mid, f.facing]
+        for q in f.ring { all.push(q) }
+        for k in 0..all.len() {
+            if k * 3 + 3 > out.len() { break }
+            out[k * 3] = all[k].x
+            out[k * 3 + 1] = all[k].y
+            out[k * 3 + 2] = all[k].z
+        }
+        n = std.num.min(f.ring.len(), out.len() / 3 - 2).to_u32()
+    }
+    std.hot.box_put(h, move r)
+    n
+}
+
+/// How many heap allocations the module has made; used to prove warm frames make none.
+@export("skit_allocs")
+pub fn skit_allocs() -> u32 { std.perf.heap_allocs().to_u32() }
+
+/// The agent tools, as the MCP server lists them.
+@export("skit_tools")
+pub fn skit_tools(h: u64) {
+    let r = std.hot.box_take<Room>(h)
+    put(mut r, studio.TOOLS.clone())
+    std.hot.box_put(h, move r)
+}

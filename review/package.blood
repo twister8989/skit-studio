@@ -1,0 +1,7 @@
+/// Offline QA on numbered, rendered PNGs.
+Package {
+    name: "skit-review"
+    src: "."
+    entry: "review.main"
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+}

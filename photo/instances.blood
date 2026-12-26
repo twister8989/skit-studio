@@ -1,0 +1,111 @@
+/// Rigid objects share one local Embree acceleration structure per mesh.
+/// Materials, texture coordinates, owner IDs and smooth normals remain per
+/// object. The flat path is used for skins and ill-conditioned transforms.
+namespace photo
+
+@derive(Copy)
+priv struct NormalBasis {
+    x: math.Vec3 = math.Vec3.X
+    y: math.Vec3 = math.Vec3.Y
+    z: math.Vec3 = math.Vec3.Z
+}
+
+/// Embree reports geometric normals in prototype coordinates. Apply the
+/// cofactor of the full linear transform, including any nonuniform scale.
+@inline
+priv fn world_hit(w: World, origin: math.Vec3, dir: math.Vec3, mut hit: [f32;6]) -> u32 needs { Rays } {
+    let face = Rays.hit(w.id,origin.x,origin.y,origin.z,dir.x,dir.y,dir.z,mut hit)
+    if face != 0xffffffff && w.tri.basis.len() > 0 {
+        let basis = w.tri.basis[w.tri.owner[face]]
+        let ng = basis.x.scale(hit[3]).add(basis.y.scale(hit[4])).add(basis.z.scale(hit[5]))
+        hit[3]=ng.x; hit[4]=ng.y; hit[5]=ng.z
+    }
+    face
+}
+
+priv fn affine(t: math.Transform, o: studio.Object, mut basis: NormalBasis) -> Option<[f32;12]> {
+    let span = o.span()
+    let x=t.x_axis.scale(span.x)
+    let y=t.y_axis.scale(span.y)
+    let z=t.z_axis.scale(span.z)
+    let p=t.transform_point3(o.center)
+    let matrix: [f32;12] = [x.x,x.y,x.z,y.x,y.y,y.z,z.x,z.y,z.z,p.x,p.y,p.z]
+    for f in matrix { if !std.f32.is_finite(f) { return .None } }
+    basis.x=y.cross(z)
+    basis.y=z.cross(x)
+    basis.z=x.cross(y)
+    let det = x.dot(basis.x)
+    let volume2=x.length_sq()*y.length_sq()*z.length_sq()
+    if !std.f32.is_finite(det) || !std.f32.is_finite(volume2) || std.f32.abs(det)<1e-20 || det*det<volume2*1e-12 { return .None }
+    .Some(matrix)
+}
+
+priv fn prototype(stage:u64, m:studio.Mesh) -> u64 needs { Rays } {
+    let xyz: Vec<f32> = []
+    for p in m.p { xyz.push(p.x); xyz.push(p.y); xyz.push(p.z) }
+    Rays.prototype(stage,xyz,m.ix)
+}
+
+priv fn populate_instances(stage:u64, mut tri:Triangles, d:studio.Doc, w:Vec<math.Transform>, meshes:studio.Meshes,
+                          mut prototypes:Vec<u64>) -> bool needs { Rays } {
+    tri.basis = Vec.filled(d.objects.len(),NormalBasis {})
+    for i in 0..d.objects.len() {
+        let o=d.objects[i]
+        if o.kind != .Shape || studio.hidden(d,i) { continue }
+        if o.skin.len()>0 { return false }
+        let slot=meshes.of(o)
+        let mesh=meshes.all[slot]
+        if mesh.ix.len()==0 { continue }
+        let xf=affine(w[i],o,mut tri.basis[i]) ?? return false
+        if prototypes[slot]==0 {
+            prototypes[slot]=prototype(stage,mesh)
+            if prototypes[slot]==0 { return false }
+            tri.prototypes+=1
+        }
+        if Rays.attach(stage,prototypes[slot],i.to_u32(),tri.owner.len().to_u32(),xf)==0 { return false }
+        tri.parts.push(Part { object:i,mesh:slot,start:tri.normal.len() })
+        append_geometry(mut tri,mesh,w[i],o.span(),o.center,i.to_u32())
+    }
+    tri.parts.len()>0 && Rays.seal(stage)!=0
+}
+
+priv fn shift_instances(stage:u64, mut tri:Triangles, d:studio.Doc, w:Vec<math.Transform>,
+                        prior:Vec<math.Transform>, meshes:studio.Meshes) -> bool needs { Rays } {
+    let moved=false
+    for j in 0..tri.parts.len() {
+        let part=tri.parts[j]
+        let i=part.object
+        if same_pose(w[i],prior[i]) { continue }
+        let o=d.objects[i]
+        let xf=affine(w[i],o,mut tri.basis[i]) ?? return false
+        if Rays.shift(stage,i.to_u32(),xf)==0 { return false }
+        place_geometry(mut tri,meshes.all[part.mesh],w[i],o.span(),o.center,part.start)
+        moved=true
+    }
+    !moved || Rays.seal(stage)!=0
+}
+
+priv fn instance_geometry(mut scene:Studio, d:studio.Doc) -> bool needs { Rays } {
+    let ok=false
+    if scene.world.id==0 {
+        let stage=Rays.stage()
+        if stage==0 { return false }
+        let handles=Vec.filled(scene.meshes.all.len(),0u64)
+        scene.world.id=stage
+        scene.world.tri=Triangles {}
+        ok=populate_instances(stage,mut scene.world.tri,d,scene.transforms,scene.meshes,mut handles)
+        // Attached instances keep their own references.
+        for child in handles { if child!=0 { Rays.close(child) } }
+    } else if scene.previous.len()==scene.transforms.len() && scene.world.tri.basis.len()>0 {
+        ok=shift_instances(scene.world.id,mut scene.world.tri,d,scene.transforms,scene.previous,scene.meshes)
+    }
+    if !ok {
+        Rays.close(scene.world.id)
+        scene.world.id=0
+        scene.previous.clear()
+        return false
+    }
+    scene.world.tri.begin_frame=false
+    scene.previous=scene.transforms.clone()
+    true
+}

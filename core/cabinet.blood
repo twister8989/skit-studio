@@ -1,0 +1,144 @@
+namespace studio
+
+/// The cabinet generator returns ordinary, editable additions. A door pivots
+/// on its outer edge. Drawers carry their box and hardware when moved.
+priv fn cabinet(d: Doc, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let fields = ["op","name","parent","size","pos","turn","color","style","doors","drawers","top","plinth","pulls"]
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if !(for field in fields { if field == k { break true } } else { false }) {
+                fail trouble("unknown cabinet field \"$k\".${did_you_mean(k,fields)}")
+            }
+        }
+    }
+    let want = if v.get_view("name") is .Some(x) { text(x,"name")? } else { "Cabinet" }
+    if want.trim() == "" || want.len() > 256 { fail trouble("use a cabinet name of 1 to 256 bytes") }
+    let name = d.free_name(want,0)
+    let parent: u32 = if v.get_view("parent") is .Some(x) { if x.is_null() { 0 } else { find(d,x)? } } else { 0 }
+    let size = if v.get_view("size") is .Some(x) { vec(x,"size")? } else { v3(0.8,0.9,0.6) }
+    let pos = if v.get_view("pos") is .Some(x) { vec(x,"pos")? } else { math.Vec3.ZERO }
+    let turn = if v.get_view("turn") is .Some(x) { vec(x,"turn")? } else { math.Vec3.ZERO }
+    let w = size.x
+    let h = size.y
+    let z = size.z
+    if w < 0.18 || w > 4.0 || h < 0.18 || h > 3.0 || z < 0.16 || z > 1.5 {
+        fail trouble("cabinet size in metres is [width 0.18–4, height 0.18–3, depth 0.16–1.5]")
+    }
+    let style = if v.get_view("style") is .Some(x) { text(x,"style")? } else { "shaker" }
+    if style != "shaker" && style != "slab" { fail trouble("choose shaker or slab for cabinet style") }
+    let drawers = v.get_view("drawers") is .Some(_)
+    if drawers && v.get_view("doors") is .Some(_) { fail trouble("choose drawers or doors for this cabinet") }
+    let key = if drawers { "drawers" } else { "doors" }
+    let n: u64 = if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 2 }
+    if n == 0 || n > (if drawers { 8 } else { 4 }) { fail trouble("use 1–8 drawers or 1–4 doors") }
+    let paint: u32 = if v.get_view("color") is .Some(x) { read_color(x)? } else { 0xece9e2 }
+    let top = cabinet_option(v,"top",false,0x504e48)?
+    let plinth = cabinet_option(v,"plinth",true,paint)?
+    let pulls = cabinet_option(v,"pulls",true,0xaaa9a3)?
+    let foot: f32 = if plinth is .Some(_) { std.f32.min(0.09,h*0.17) } else { 0.0 }
+    let cap: f32 = if top is .Some(_) { 0.03 } else { 0.0 }
+    let rise = h-foot-cap
+    let fw = (if drawers { w } else { w/n.to_f32() })-0.003
+    let fh = (if drawers { rise/n.to_f32() } else { rise })-0.003
+    if fw < 0.12 || fh < 0.08 { fail trouble("allow at least 123 mm wide and 83 mm high per front") }
+    // Even eight drawers, their boxes and handles use fewer than 64 ids.
+    if d.next > 0xffff_ffbf { fail trouble("not enough free ids for a cabinet") }
+    let root = d.next
+    let out: Vec<Cmd> = []
+    out.push(.Add(Object { id:root,name:name.clone(),kind:.Group,parent,pos,turn,tracks:[],pins:[] }))
+    if plinth is .Some(c) {
+        cabinet_box(mut out,root,"$name plinth",v3(0.0,foot*0.5,-0.029),v3(w-0.024,foot,z-0.074),c)
+    }
+    if top is .Some(c) {
+        cabinet_box(mut out,root,"$name top",v3(0.0,h-cap*0.5,0.0),v3(w,cap,z),c)
+    }
+    // 18 mm side panels, a 10 mm back and a 2 mm gap behind the fronts.
+    let mid = foot+rise*0.5
+    let depth = z-0.034
+    for side in [-1.0f32,1.0f32] {
+        let suffix = if side < 0.0 { "left" } else { "right" }
+        cabinet_box(mut out,root,"$name $suffix",v3(side*(w-0.018)*0.5,mid,-0.012),v3(0.018,rise,z-0.024),paint)
+    }
+    cabinet_box(mut out,root,"$name back",v3(0.0,mid,0.005-z*0.5),v3(w-0.036,rise,0.01),paint)
+    for side in [-1.0f32,1.0f32] {
+        let suffix = if side < 0.0 { "base" } else { "lid" }
+        cabinet_box(mut out,root,"$name $suffix",v3(0.0,mid+side*(rise-0.018)*0.5,-0.007),v3(w-0.036,0.018,depth),paint)
+    }
+    if !drawers {
+        cabinet_box(mut out,root,"$name shelf",v3(0.0,mid,-0.013),v3(w-0.038,0.016,depth-0.012),paint)
+    }
+    let rail = std.f32.min(0.055,std.f32.min(fw,fh)*0.25)
+    let face = Object { id:0,name:"Panel",parent:root,size:v3(fw,fh,0.022),color:paint,rough:0.38,tracks:[],pins:[] }
+    let steps = if style == "shaker" {
+        "{\"steps\":[{\"bevel\":0.002},{\"inset\":\"front\",\"by\":$rail},{\"extrude\":\"new\",\"by\":-0.006,\"scale\":0.99}]}"
+    } else { "{\"steps\":[{\"bevel\":0.002}]}" }
+    let recipe = std.json.Value.parse(steps) ?? fail trouble("invalid cabinet panel recipe")
+    face.made = read_recipe(recipe,"",false)?
+    face.bake()?
+    let bar: Option<Object> = if pulls is .Some(c) { Option<Object>.Some(cabinet_pull(d,c,if drawers { fw } else { fh })?) } else { .None }
+    for i in 0..n {
+        let sign: f32 = if drawers { 0.0 } else if i%2 == 0 { 1.0 } else { -1.0 }
+        let offset = (i.to_f32()+0.5)/n.to_f32()-0.5
+        let x: f32 = if drawers { 0.0 } else { offset*w }
+        let y = if drawers { mid+offset*rise } else { mid }
+        let label = if drawers { "$name drawer ${i+1}" } else { "$name door ${i+1}" }
+        let id = root+out.len().to_u32()
+        face.id = id
+        face.name = label.clone()
+        face.center.x = sign*fw*0.5
+        face.pos = v3(x-face.center.x,y,z*0.5-0.011)
+        out.push(.Add(face.clone()))
+        if bar is .Some(template) {
+            let pull = template.clone()
+            pull.name = "$label pull"
+            pull.parent = id
+            pull.pos = if drawers { v3(0.0,if style == "shaker" { (fh-rail)*0.5 } else { 0.0 },0.011) }
+                else { v3(sign*(fw-rail*0.5),0.0,0.011) }
+            if !drawers { pull.turn.z = 90.0 }
+            out.push(.Add(move pull))
+        }
+        if drawers { cabinet_tray(mut out,id,label,fw,fh,z) }
+    }
+    move out
+}
+
+priv fn cabinet_option(v: std.json.Value, key: str, enabled: bool, color: u32) -> Option<u32> fails { Trouble } {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return if b { .Some(color) } else { .None } }
+        if x.as_str() is .Some(_) { return .Some(read_color(x)?) }
+        fail trouble("cabinet $key accepts true, false or a color")
+    }
+    if enabled { .Some(color) } else { .None }
+}
+
+priv fn cabinet_box(mut out: Vec<Cmd>, parent: u32, name: str, pos: math.Vec3, size: math.Vec3, color: u32) {
+    out.push(.Add(Object { id:0,name:name.clone(),parent,pos,size,color,rough:0.4,
+        made:r#"{"steps":[{"bevel":0.001}]}"#,tracks:[],pins:[] }))
+}
+
+priv fn cabinet_tray(mut out: Vec<Cmd>, parent: u32, name: str, fw: f32, fh: f32, depth: f32) {
+    let w = fw-0.052
+    let h = fh-0.046
+    let z = depth-0.060
+    let mid = -0.011-z*0.5
+    let wood: u32 = 0xd5be9f
+    cabinet_box(mut out,parent,"$name bottom",v3(0.0,0.005-h*0.5,mid),v3(w,0.010,z),wood)
+    cabinet_box(mut out,parent,"$name back",v3(0.0,0.005,mid-0.5*(z-0.012)),v3(w-0.024,h-0.010,0.012),wood)
+    for side in [-1.0f32,1.0f32] {
+        let suffix = if side < 0.0 { "left" } else { "right" }
+        cabinet_box(mut out,parent,"$name $suffix",v3(side*(w-0.012)*0.5,0.005,mid),v3(0.012,h-0.010,z),wood)
+    }
+}
+
+priv fn cabinet_pull(d: Doc, color: u32, length: f32) -> Object fails { Trouble } {
+    let a = std.f32.min(0.065,length*0.26)
+    let b = a-0.009
+    let path = "[[-$a,0,0],[-$a,0,0.018],[-$b,0,0.028],[0,0,0.029],[$b,0,0.028],[$a,0,0.018],[$a,0,0]]"
+    let v = std.json.Value.parse("{\"path\":$path,\"thick\":0.01,\"sides\":10,\"curve\":true}") ?? fail trouble("invalid cabinet pull recipe")
+    let o = read_object(d,v,false)?
+    o.color = color
+    o.metal = 0.82
+    o.rough = 0.25
+    move o
+}

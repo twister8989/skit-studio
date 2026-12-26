@@ -1,0 +1,361 @@
+/// Read-only QC on the same world matrices as render and playback.
+/// All ranges are [from, to). Each extremum is [value, time in seconds].
+namespace studio
+
+@derive(Copy)
+priv struct Extremum {
+    value: f32 = 0.0
+    time: f32 = -1.0
+}
+
+priv fn observe(mut x: Extremum, y: f32, t: f32, low: bool) {
+    if x.time < 0.0 || (if low { y < x.value } else { y > x.value }) {
+        x.value = y
+        x.time = t
+    }
+}
+
+priv fn extreme(mut s: str, name: str, x: Extremum) fails { Trouble } {
+    key(mut s,name)
+    if x.time < 0.0 { s.push("null"); return }
+    s.push("[")
+    pose_number(mut s,x.value)?
+    s.push(",")
+    pose_number(mut s,x.time)?
+    s.push("]")
+}
+
+/// Finite differences restart after each cut. A third difference of
+/// the projected pivot picks up one-frame kicks even on fast pans.
+@derive(Copy)
+priv struct Travel {
+    pos: math.Vec3 = math.Vec3.ZERO
+    delta: math.Vec3 = math.Vec3.ZERO
+    second: math.Vec3 = math.Vec3.ZERO
+    speed: Extremum = Extremum {}
+    accel: Extremum = Extremum {}
+    jerk: Extremum = Extremum {}
+}
+
+priv fn sample_motion(mut m: Travel, p: math.Vec3, t: f32, n: u64, fps: f32, space: bool) {
+    let dx = p.sub(m.pos)
+    let dd = dx.sub(m.delta)
+    let scale = if space { fps } else { 1.0f32 }
+    if n > 0 { observe(mut m.speed,dx.length()*scale,t,false) }
+    if n > 1 { observe(mut m.accel,dd.length()*scale*scale,t-1.0/fps,false) }
+    if n > 2 { observe(mut m.jerk,dd.sub(m.second).length()*scale*scale*scale,t-1.5/fps,false) }
+    m.pos = p
+    m.delta = dx
+    m.second = dd
+}
+
+priv fn cut_times(d: Doc, idx: u64, mut times: Vec<f32>) {
+    let i = idx
+    for _ in 0..201 {
+        let o = d.objects[i]
+        for tr in o.tracks {
+            if tr.ch > 9 { continue }
+            for k in 1..tr.keys.len() {
+                let a = tr.keys[k-1]
+                let b = tr.keys[k]
+                if a.ease == .Hold && a.v != b.v && !times.contains(b.t) { times.push(b.t) }
+            }
+        }
+        let .Some(up) = d.index(o.parent) else { return }
+        i = up
+    }
+}
+
+priv fn report_shapes(d: Doc, root: u32) -> Vec<u64> fails { Trouble } {
+    let shapes: Vec<u64> = []
+    for i in 0..d.objects.len() {
+        if d.objects[i].kind == .Shape && inside(d,i,root) && !hidden(d,i) { shapes.push(i) }
+    }
+    if shapes.len() == 0 { fail trouble("#$root has no visible surfaces to check") }
+    shapes
+}
+
+@derive(Copy)
+priv struct Framing {
+    margin: f32 = 1.0e30
+    near: f32 = 1.0e30
+    bounds: math.Aabb = math.Aabb.EMPTY
+}
+
+/// Bound the projected extent of each shape separately. A near-side
+/// projection can err on the safe side for a slanted silhouette.
+priv fn framing(d: Doc, shapes: [u64], w: Vec<math.Transform>, v: View, with_bounds: bool) -> Framing {
+    let f = Framing {}
+    for i in shapes {
+        let o = d.objects[i]
+        let p = w[i].transform_point3(o.center)
+        let side = v.lens.right
+        let up = v.lens.up
+        let depth = v.lens.fwd.neg()
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        let top: f32 = 0.0
+        let bottom: f32 = 0.0
+        let back: f32 = 0.0
+        if o.skin.len() == 0 {
+            left = reach(o,w[i],side.neg())
+            right = reach(o,w[i],side)
+            top = reach(o,w[i],up)
+            bottom = reach(o,w[i],up.neg())
+            back = reach(o,w[i],depth)
+            if with_bounds { f.bounds = join(f.bounds,shape_box(o,w[i])) }
+        } else {
+            let b = box_of(d,i,w)
+            if b.is_empty() { continue }
+            p = b.max.add(b.min).scale(0.5)
+            let ext = b.max.sub(b.min).scale(0.5)
+            left = hull(0,ext.mul(side)); right = left
+            top = hull(0,ext.mul(up)); bottom = top
+            back = hull(0,ext.mul(depth))
+            if with_bounds { f.bounds = join(f.bounds,b) }
+        }
+        let delta = p.sub(v.lens.eye)
+        let z = delta.dot(v.lens.fwd) - back
+        f.near = std.f32.min(f.near,z)
+        if z <= NEAR { continue }
+        let x = delta.dot(side)
+        let y = delta.dot(up)
+        let k = v.focal / z
+        f.margin = std.f32.min(f.margin,v.cx-std.f32.max(left-x,right+x)*k)
+        f.margin = std.f32.min(f.margin,v.cy-std.f32.max(bottom-y,top+y)*k)
+    }
+    f
+}
+
+priv struct EdgePose {
+    world: math.Transform
+    velocity: math.Vec3
+    camera: math.Transform
+    camera_velocity: math.Vec3
+    fov: f32
+    screen: math.Vec3
+}
+
+/// Second-order one-sided estimate, measured on the requested side
+/// of the join. Report both screen and world discontinuities.
+priv fn edge_pose(d: Doc, v: std.json.Value, t: f32, dt: f32, width: u32, height: u32) -> EdgePose fails { Trouble } {
+    let id = subject(d,v)?
+    let .Some(k) = d.index(id) else { fail missing(id) }
+    let .Some(c) = sheet_camera(d,v) else { fail trouble("both scenes need the named camera") }
+    let w: Vec<math.Transform> = []
+    d.worlds(t,mut w)
+    let origin = w[k]
+    let camera = w[c]
+    let fov = d.objects[c].pose(t).fov
+    let screen = View.new(Lens.of(camera,fov),width,height).project(origin.translation)
+    d.worlds(t+dt,mut w)
+    let a = w[k].translation.sub(origin.translation).scale(4.0)
+    let b = w[c].translation.sub(camera.translation).scale(4.0)
+    d.worlds(t+dt*2.0,mut w)
+    let velocity = a.sub(w[k].translation.sub(origin.translation)).scale(0.5/dt)
+    let camera_velocity = b.sub(w[c].translation.sub(camera.translation)).scale(0.5/dt)
+    EdgePose { world: origin, velocity, camera, camera_velocity, fov, screen }
+}
+
+priv fn angle_gap(a: math.Transform, b: math.Transform) -> f32 {
+    let q = matrix_quat(a).conjugate().mul(matrix_quat(b))
+    2.0*std.f32.atan2(v3(q.x,q.y,q.z).length(),std.f32.abs(q.w))/RAD
+}
+
+priv fn put_join(mut s: str, a: EdgePose, b: EdgePose, offset: math.Vec3) fails { Trouble } {
+    let subject_error = b.world.translation.sub(a.world.translation).sub(offset)
+    let camera_error = b.camera.translation.sub(a.camera.translation).sub(offset)
+    s.push(",\"join\":{\"position_m\":")
+    pose_number(mut s,subject_error.length())?
+    s.push(",\"velocity_m_s\":")
+    pose_number(mut s,b.velocity.sub(a.velocity).length())?
+    s.push(",\"rotation_deg\":")
+    pose_number(mut s,angle_gap(a.world,b.world))?
+    s.push(",\"camera_m\":")
+    pose_number(mut s,camera_error.length())?
+    s.push(",\"camera_m_s\":")
+    pose_number(mut s,b.camera_velocity.sub(a.camera_velocity).length())?
+    s.push(",\"camera_deg\":")
+    pose_number(mut s,angle_gap(a.camera,b.camera))?
+    s.push(",\"fov_deg\":")
+    pose_number(mut s,std.f32.abs(b.fov-a.fov))?
+    s.push(",\"screen_px\":")
+    pose_number(mut s,std.f32.hypot(b.screen.x-a.screen.x,b.screen.y-a.screen.y))?
+    s.push("}")
+}
+
+priv fn report_size(v: std.json.Value, k: str, usual: f32) -> u32 fails { Trouble } {
+    let x = view_num(v,k,usual)?
+    if x < 1.0 || x > 65536.0 || std.f32.round(x) != x { fail trouble("use an integer $k from 1 to 65536") }
+    x.to_u32()
+}
+
+/// A compact, read-only shot report. Optional probes trace visibility rays
+/// to named pivots; optional on measures the gap over a flat support.
+pub fn motion_report(d: Doc, raw: std.json.Value, next: Option<Doc>) -> str fails { Trouble } {
+    let v = clocked(d,raw)?
+    let std.json.Value.Object { keys, .. } = v else { fail trouble("give motion settings as a JSON object") }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let ok = false
+        for allowed in ["object","camera","from","to","fps","width","height","on","contact","probes","offset"] {
+            if k == allowed { ok = true }
+        }
+        if !ok { fail trouble("unknown motion report field \"$k\"") }
+    }
+    let id = subject(d,v)?
+    let .Some(root) = d.index(id) else { fail missing(id) }
+    let .Some(cam) = sheet_camera(d,v) else { fail trouble("give a camera name or id in \"camera\"") }
+    let shapes = report_shapes(d,id)?
+    let from = view_num(v,"from",0.0)?
+    let to = view_num(v,"to",d.length)?
+    let fps = view_num(v,"fps",24.0)?
+    let width = report_size(v,"width",1600.0)?
+    let height = report_size(v,"height",800.0)?
+    if from < 0.0 || to > d.length || to <= from || fps <= 0.0 || fps > 1000.0 { fail trouble("motion needs from < to inside the scene and fps in (0,1000]") }
+    let length = (to-from)*fps
+    if length > 100000.0 { fail trouble("choose a shorter interval or lower fps for at most 100000 samples") }
+    let frames = std.f32.max(1.0,std.f32.ceil(length-0.00001)).to_u64()
+    let on = v.get_view("on") is .Some(_)
+    let base: Vec<u64> = []
+    if v.get_view("on") is .Some(x) {
+        if x.as_str() != .Some("ground") {
+            let surface = find(d,x)?
+            let .Some(i) = d.index(surface) else { fail missing(surface) }
+            if inside(d,i,id) || inside(d,root,surface) { fail trouble("choose a separate surface for on") }
+            base = report_shapes(d,surface)?
+        }
+    }
+    let start = from
+    let end = to
+    if v.get_view("contact") is .Some(x) {
+        if !on || !x.is_array() || x.len() != 2 { fail trouble("give on and contact:[from,to] to check a landing") }
+        if x.at_view(0) is .Some(y) { start = num(moment(d,y,true)?,"contact")? }
+        if x.at_view(1) is .Some(y) { end = num(moment(d,y,true)?,"contact")? }
+        if start < from || end <= start || end > to { fail trouble("contact must fit inside the sampled range") }
+    }
+    let probes: Vec<u64> = []
+    if v.get_view("probes") is .Some(list) {
+        if !list.is_array() || list.len() == 0 || list.len() > 16 { fail trouble("give one to sixteen named pivots for probes") }
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { fail trouble("missing probe") }
+            let p = find(d,x)?
+            let .Some(j) = d.index(p) else { fail missing(p) }
+            if !inside(d,j,id) || hidden(d,j) { fail trouble("probe #$p should belong to the visible subject") }
+            probes.push(j)
+        }
+    }
+    let offset = math.Vec3.ZERO
+    if v.get_view("offset") is .Some(x) {
+        if next is .None || !x.is_array() || x.len() != 3 { fail trouble("give --next and offset:[x,y,z] for a change of origin") }
+        offset = vec(x,"offset")?
+    }
+    let meshes = Meshes.new()
+    if probes.len() > 0 { meshes.ready(d) }
+    let cuts: Vec<f32> = []
+    cut_times(d,root,mut cuts)
+    cut_times(d,cam,mut cuts)
+    let w: Vec<math.Transform> = []
+    let work = Work.new()
+    let body = Travel {}
+    let camera = Travel {}
+    let screen = Travel {}
+    let margin = Extremum {}
+    let depth = Extremum {}
+    let low = Extremum {}
+    let high = Extremum {}
+    let outside: u64 = 0
+    let clipped: u64 = 0
+    let near_clips: u64 = 0
+    let occluded: u64 = 0
+    let missed: u64 = 0
+    let first_block = ""
+    let run: u64 = 0
+    let projected: u64 = 0
+    let previous = from
+    let breaks: u64 = 0
+    for i in 0..frames {
+        let t = from+i.to_f32()/fps
+        for cut in cuts {
+            if cut > previous && cut <= t { run = 0; projected = 0; breaks += 1; break }
+        }
+        previous = t
+        d.worlds_into(t,mut w,mut work)
+        let fov = d.objects[cam].pose(t).fov
+        if !std.f32.is_finite(fov) || fov <= 0.0 || fov >= 180.0 { fail trouble("invalid field of view at ${t}s") }
+        let view = View.new(Lens.of(w[cam],fov),width,height)
+        let f = framing(d,shapes,w,view,on)
+        let p = w[root].translation
+        let px = view.project(p)
+        if !std.f32.is_finite(px.length_sq()) || !std.f32.is_finite(f.near) || !std.f32.is_finite(f.margin) {
+            fail trouble("invalid world transform at ${t}s")
+        }
+        sample_motion(mut body,p,t,run,fps,true)
+        sample_motion(mut camera,view.lens.eye,t,run,fps,true)
+        run += 1
+        observe(mut depth,f.near,t,true)
+        if f.near <= NEAR { near_clips += 1 }
+        else {
+            observe(mut margin,f.margin,t,true)
+            if f.margin < 0.0 { clipped += 1 }
+        }
+        if px.z <= NEAR { projected = 0 } else {
+            sample_motion(mut screen,v3(px.x,px.y,0.0),t,projected,fps,false)
+            projected += 1
+        }
+        for j in probes {
+            let eye = view.lens.eye
+            let hit = pick(d,meshes,t,math.Ray.new(eye,unit(w[j].translation.sub(eye))))
+            if hit == 0 { missed += 1; continue }
+            if d.index(hit) is .Some(h) {
+                if inside(d,h,id) { continue }
+                occluded += 1
+                if first_block == "" {
+                    first_block = ",\"first_block\":["
+                    pose_number(mut first_block,t)?
+                    first_block.push(",${d.objects[j].id},$hit]")
+                }
+            }
+        }
+        if on {
+            let gap = f.bounds.min.y
+            let over = true
+            if base.len() > 0 {
+                let b = math.Aabb.EMPTY
+                for j in base { b = join(b,box_of(d,j,w)) }
+                over = !(b.is_empty() || b.max.x < f.bounds.min.x || b.min.x > f.bounds.max.x || b.max.z < f.bounds.min.z || b.min.z > f.bounds.max.z)
+                gap -= b.max.y
+            }
+            if over { observe(mut low,gap,t,true) }
+            if t >= start && t < end {
+                if over { observe(mut high,gap,t,false) } else { outside += 1 }
+            }
+        }
+    }
+    if on && high.time < 0.0 && outside == 0 { fail trouble("no sample in contact, increase fps") }
+    let s = "{\"frames\":$frames,\"fps\":"
+    put_num(mut s,fps)
+    s.push(",\"cuts\":$breaks,\"near_clips\":$near_clips,\"edge_risks\":$clipped")
+    extreme(mut s,"margin_px",margin)?
+    extreme(mut s,"depth_m",depth)?
+    extreme(mut s,"speed_m_s",body.speed)?
+    extreme(mut s,"accel_m_s2",body.accel)?
+    extreme(mut s,"camera_accel_m_s2",camera.accel)?
+    extreme(mut s,"screen_accel_px_f2",screen.accel)?
+    extreme(mut s,"screen_jerk_px_f3",screen.jerk)?
+    if probes.len() > 0 { s.push(",\"rays\":${frames*probes.len()},\"blocked\":$occluded,\"missed\":$missed$first_block") }
+    if on {
+        extreme(mut s,"min_gap_m",low)?
+        extreme(mut s,"max_contact_gap_m",high)?
+        s.push(",\"off_support\":$outside")
+    }
+    if next is .Some(n) {
+        let h = std.f32.min(0.5/fps,std.f32.min(n.length,to-from)*0.5)
+        if h <= 0.0 { fail trouble("a join needs time on both sides") }
+        let a = edge_pose(d,v,to,-h,width,height)?
+        let b = edge_pose(n,v,0.0,h,width,height)?
+        put_join(mut s,a,b,offset)?
+    }
+    s.push("}")
+    s
+}

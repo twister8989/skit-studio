@@ -1,0 +1,196 @@
+/// Sample a set of constraints together. The answer is small even for long
+/// clips. Verification never produces a trace or changes the document.
+namespace studio
+
+priv struct Verification {
+    ok: bool
+    text: str
+}
+
+@derive(Copy, Eq)
+priv enum CheckKind { Distance, Height, Speed, Low, Gap }
+
+priv struct FrameCheck {
+    kind: CheckKind
+    object: u64
+    other: u64 = 0
+    left: Vec<u64> = []
+    right: Vec<u64> = []
+    lower: f32
+    upper: f32 = std.f32.INFINITY
+    previous: math.Vec3 = math.Vec3.ZERO
+    low: f32 = std.f32.INFINITY
+    high: f32
+    failures: u64 = 0
+    samples: Vec<(u64, f32)> = []
+}
+
+priv fn check_index(v: std.json.Value, k: str, maximum: u64) -> u64 fails { Trouble } {
+    let .Some(x) = v.get_view(k) else { return 0 }
+    let n = x.as_u64() ?? fail trouble("verify needs a whole nonnegative $k")
+    if n > maximum { fail trouble("verify allows $k up to $maximum") }
+    n
+}
+
+priv fn read_frame_check(d: Doc, v: std.json.Value, frames: u64) -> FrameCheck fails { Trouble } {
+    let std.json.Value.Object { keys, .. } = v else { fail trouble("each check should be an object") }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != "kind" && k != "object" && k != "other" && k != "min" && k != "max" && k != "target" && k != "tolerance" {
+            fail trouble("unknown check field \"$k\"")
+        }
+    }
+    let .Some(x) = v.get_view("kind") else { fail trouble("give each check a kind") }
+    let kind = match text(x,"kind")? {
+        "distance" => CheckKind.Distance,
+        "height" => CheckKind.Height,
+        "speed" => CheckKind.Speed,
+        "min_y" => CheckKind.Low,
+        "gap" => CheckKind.Gap,
+        _ => fail trouble("check kind should be distance, height, speed, min_y or gap"),
+    }
+    let .Some(a) = v.get_view("object") else { fail trouble("give each check an object") }
+    let c = FrameCheck { kind, object: pose_exact(d,a)?, lower: -std.f32.INFINITY, high: -std.f32.INFINITY }
+    if kind == .Distance || kind == .Gap {
+        let .Some(b) = v.get_view("other") else { fail trouble("distance and gap need another object in \"other\"") }
+        c.other = pose_exact(d,b)?
+        if c.object == c.other { fail trouble("name two different objects") }
+    } else if v.get_view("other") is .Some(_) { fail trouble("only distance and gap take \"other\"") }
+    if kind == .Speed && frames < 2 { fail trouble("speed requires at least two frames") }
+    if v.get_view("target") is .Some(t) {
+        if v.get_view("min") is .Some(_) || v.get_view("max") is .Some(_) {
+            fail trouble("use target and tolerance or min and max separately")
+        }
+        let target = num(t,"target")?
+        let pad = view_num(v,"tolerance",0.0)?
+        if pad < 0.0 { fail trouble("tolerance must be nonnegative") }
+        c.lower = target - pad
+        c.upper = target + pad
+        if !std.f32.is_finite(c.lower) || !std.f32.is_finite(c.upper) { fail trouble("check bounds are too large") }
+    } else {
+        if v.get_view("tolerance") is .Some(_) { fail trouble("tolerance requires target") }
+        if v.get_view("min") is .None && v.get_view("max") is .None { fail trouble("give a min, max or target") }
+        c.lower = view_num(v,"min",c.lower)?
+        c.upper = view_num(v,"max",c.upper)?
+        if c.lower > c.upper { fail trouble("min must not exceed max") }
+    }
+    if kind == .Low || kind == .Gap {
+        c.left = shapes_in(d,d.objects[c.object].id)
+        if c.left.len() == 0 { fail trouble("the object needs at least one visible shape") }
+    }
+    if kind == .Gap {
+        let other = d.objects[c.other].id
+        if inside(d,c.object,other) || inside(d,c.other,d.objects[c.object].id) { fail trouble("use disjoint subtrees for gap") }
+        c.right = shapes_in(d,other)
+        if c.right.len() == 0 { fail trouble("the other object needs at least one visible shape") }
+    }
+    move c
+}
+
+priv fn sample_check(mut c: FrameCheck, d: Doc, w: Vec<math.Transform>, frame: u64, first: bool, fps: f32, limit: u64) fails { Trouble } {
+    let p = w[c.object].translation
+    let x = std.f32.INFINITY
+    match c.kind {
+        .Distance => { x = p.distance(w[c.other].translation) },
+        .Height => { x = p.y },
+        .Speed => {
+            if !first { x = p.distance(c.previous) * fps }
+            c.previous = p
+            if first { return }
+        }
+        .Low => {
+            for i in c.left {
+                let y = pose_low(d,i,w)
+                if !std.f32.is_finite(y) { fail trouble("invalid shape height at frame $frame") }
+                x = std.f32.min(x,y)
+            }
+        }
+        .Gap => {
+            for i in c.left {
+                for j in c.right {
+                    x = capped_gap(d,i,j,w,x)
+                    if !std.f32.is_finite(x) { fail trouble("invalid gap at frame $frame") }
+                }
+            }
+        }
+    }
+    if !std.f32.is_finite(x) { fail trouble("non-finite measurement at frame $frame") }
+    c.low = std.f32.min(c.low,x)
+    c.high = std.f32.max(c.high,x)
+    if x < c.lower || x > c.upper {
+        c.failures += 1
+        if c.samples.len() < limit { c.samples.push((frame,x)) }
+    }
+}
+
+/// Keep full float precision for the values. Rounding a value before reporting
+/// a narrow tolerance failure could make the failure appear to be in range.
+priv fn check_result(mut out: str, c: FrameCheck) {
+    out.push("{\"min\":")
+    put_num(mut out,c.low)
+    out.push(",\"max\":")
+    put_num(mut out,c.high)
+    out.push(",\"failures\":${c.failures}")
+    if c.samples.len() > 0 {
+        out.push(",\"samples\":[")
+        for i in 0..c.samples.len() {
+            if i > 0 { out.push(",") }
+            out.push("[${c.samples[i].0},")
+            put_num(mut out,c.samples[i].1)
+            out.push("]")
+        }
+        out.push("]")
+    }
+    out.push("}")
+}
+
+priv fn verify_run(d: Doc, v: std.json.Value) -> Verification fails { Trouble } {
+    let std.json.Value.Object { keys, .. } = v else { fail trouble("give verification settings as a JSON object") }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != "what" && k != "who" && k != "try" && k != "frames" && k != "fps" && k != "start_frame" && k != "limit" && k != "checks" {
+            fail trouble("unknown verify field \"$k\"")
+        }
+    }
+    let count = check_index(v,"frames",4096)?
+    if count == 0 { fail trouble("verify needs 1 to 4096 frames") }
+    let first = check_index(v,"start_frame",1000000)?
+    let fps = view_num(v,"fps",24.0)?
+    if fps <= 0.0 || fps > 1000.0 { fail trouble("choose a positive fps up to 1000") }
+    if (first+count-1).to_f32()/fps > d.length { fail trouble("last frame is outside the scene") }
+    let limit = if v.get_view("limit") is .Some(_) { check_index(v,"limit",32)? } else { 4u64 }
+    let .Some(list) = v.get_view("checks") else { fail trouble("give a list of checks") }
+    if !list.is_array() || list.len() == 0 || list.len() > 32 { fail trouble("give 1 to 32 checks") }
+    let plan: Vec<FrameCheck> = []
+    let pairs: u64 = 0
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { fail trouble("missing check") }
+        let c = read_frame_check(d,row,count)?
+        pairs += c.left.len()*c.right.len()
+        if pairs*count > 2000000 { fail trouble("narrow gap subtrees or frame range to 2000000 shape pair samples") }
+        plan.push(move c)
+    }
+    let roots: Vec<u64> = []
+    for c in plan {
+        // Geometry queries may read descendant shapes or skin joints.
+        if c.kind == .Gap || c.kind == .Low { roots.clear(); break }
+        roots.push(c.object)
+        if c.kind == .Distance { roots.push(c.other) }
+    }
+    let steps = pivot_plan(d,roots)
+    let work = Work.new()
+    let w: Vec<math.Transform> = []
+    for frame in first..first+count {
+        pivot_sample(d,steps,frame.to_f32()/fps,mut w,mut work)
+        for j in 0..plan.len() { sample_check(mut plan[j],d,w,frame,frame == first,fps,limit)? }
+    }
+    let ok = true
+    for c in plan { if c.failures > 0 { ok = false } }
+    let out = "{\"ok\":$ok,\"frames\":$count,\"checks\":["
+    for i in 0..plan.len() {
+        if i > 0 { out.push(",") }
+        check_result(mut out,plan[i])
+    }
+    out.push("]}")
+    Verification { ok, text: move out }
+}

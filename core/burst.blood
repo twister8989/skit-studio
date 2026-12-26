@@ -1,0 +1,126 @@
+/// One seeded emission produces ordinary objects and editable motion tracks.
+/// The simulation is baked at edit time. Frames can then render in any order.
+namespace studio
+
+priv fn spray_number(v:std.json.Value,k:str,base:f32,lo:f32,hi:f32) -> f32 fails { Trouble } {
+    let x=opt_num(v,k,base)?
+    if x<lo || x>hi { fail trouble("burst $k must be between $lo and $hi") }
+    x
+}
+
+priv fn spray_vector(v:std.json.Value,k:str,base:math.Vec3) -> math.Vec3 fails { Trouble } {
+    let p=if v.get_view(k) is .Some(x) { vec(x,k)? } else { base }
+    if p.length_sq()>1.0e8 { fail trouble("burst $k is too large") }
+    p
+}
+
+priv fn spray_axis(p:math.Vec3,ch:u8) -> f32 {
+    if ch==0 { p.x } else if ch==1 { p.y } else { p.z }
+}
+
+/// Exact integral of dv/dt = a - drag*v. Use the ballistic limit near zero.
+priv fn parabola(p:math.Vec3,v:math.Vec3,a:math.Vec3,drag:f32,t:f32) -> (math.Vec3,math.Vec3) {
+    let u=drag*t
+    let f=if u<0.005 { t*(1.0-u*(0.5-u/6.0)) } else { (1.0-std.f32.exp(-u))/drag }
+    let g=if u<0.005 { t*t*(0.5-u*(1.0/6.0-u/24.0)) } else { (t-f)/drag }
+    (p.add(v.scale(f)).add(a.scale(g)),v.add(a.sub(v.scale(drag)).scale(f)))
+}
+
+/// The generator is sampled in its own coordinate frame at birth. Acceleration,
+/// wind, spread and velocities are in world coordinates from then on.
+priv fn burst(d:Doc,v:std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    if v is .Object { keys, .. } {
+        for j in 0..keys.len() {
+            let k=keys[j]
+            let ok=for key in ["op","name","seed","count","emitter","pos","radius","plane","from","to","life","velocity",
+                                "spread","acceleration","drag","radial","size","color","rough","metal","glow","shape"] {
+                if key==k { break true }
+            } else { false }
+            if !ok { fail trouble("unknown burst field \"$k\"") }
+        }
+    }
+    let seed=if v.get_view("seed") is .Some(x) { x.as_u64() ?? fail trouble("burst needs an unsigned seed") } else { 1u64 }
+    if seed>4294967295 { fail trouble("burst seed is a 32-bit unsigned integer") }
+    let count=if v.get_view("count") is .Some(x) { x.as_u64() ?? fail trouble("burst count must be an integer") } else { 24u64 }
+    if count==0 || count>512 { fail trouble("burst count must be 1 to 512") }
+    let state=seed.to_u32()
+    let request=if v.get_view("name") is .Some(x) { text(x,"name")? } else { "Spray" }
+    if request.trim()=="" || request.len()>192 { fail trouble("give the burst a name of 1–192 bytes") }
+    let name=d.free_name(request,0)
+    let emitter:Option<u64> = if v.get_view("emitter") is .Some(x) {
+        let id=find(d,x)?
+        .Some(d.index(id) ?? fail missing(id))
+    } else { .None }
+    let start=spray_number(v,"from",0.0,0.0,d.length)?
+    let end=spray_number(v,"to",start,start,d.length)?
+    let life=spray_number(v,"life",0.6,0.04,30.0)?
+    let speed=spray_vector(v,"velocity",v3(0.0,2.3,0.0))?
+    let spread=spray_vector(v,"spread",v3(1.4,0.8,1.4))?
+    let acc=spray_vector(v,"acceleration",v3(0.0,-9.81,0.0))?
+    let drag=spray_number(v,"drag",0.0,0.0,20.0)?
+    let radial=spray_number(v,"radial",0.0,0.0,500.0)?
+    let plane:Option<f32> = if v.get_view("plane") is .Some(x) { .Some(num(x,"plane")?) } else { .None }
+    let radius=spray_number(v,"radius",0.0,0.0,500.0)?
+    let pos=spray_vector(v,"pos",math.Vec3.ZERO)?
+    let size=spray_vector(v,"size",v3(0.028,0.028,0.028))?
+    check_size(size)?
+    let color=if v.get_view("color") is .Some(x) { read_color(x)? } else { 0xc1e7ffu32 }
+    let rough=spray_number(v,"rough",0.19,0.0,1.0)?
+    let metal=spray_number(v,"metal",0.2,0.0,1.0)?
+    let glow=spray_number(v,"glow",0.25,0.0,100.0)?
+    let shape=if v.get_view("shape") is .Some(x) { read_shape(text(x,"shape")?)? } else { 10u32 }
+    let out:Vec<Cmd> = []
+    out.push(Cmd.Add(Object { id:d.next, name:name.clone(),kind:.Group,decor:true,tracks:[],pins:[] }))
+    let w:Vec<math.Transform> = []
+    let scratch=Work.new()
+    for i in 0..count {
+        let birth=std.f32.lerp(start,end,(i.to_f32()+board_sample(mut state))/count.to_f32())
+        let span=life*(0.74+board_sample(mut state)*0.26)
+        let p=pos
+        if emitter is .Some(index) {
+            d.worlds_into(birth,mut w,mut scratch)
+            p=w[index].transform_point3(pos)
+        }
+        let (sn,cs)=std.f32.sin_cos(board_sample(mut state)*6.2831853)
+        let dir=v3(cs,0.0,sn)
+        p=p.add(dir.scale(radius*std.f32.sqrt(board_sample(mut state))))
+        let variation=v3(board_sample(mut state),board_sample(mut state),board_sample(mut state))
+        let u=speed.add(variation.scale(2.0).sub(math.Vec3.ONE).mul(spread)).add(dir.scale(radial*(0.67+0.57*board_sample(mut state))))
+        if plane is .Some(level) {
+            p.y=level
+            if u.y<=0.0 { fail trouble("launch a burst above its plane with positive vertical velocity") }
+            let (finish,_)=parabola(p,u,acc,drag,span)
+            if finish.y<level {
+                let lo:f32=0.0
+                for _ in 0..20 {
+                    let t=(lo+span)*0.5
+                    let (q,_)=parabola(p,u,acc,drag,t)
+                    if q.y<level { span=t } else { lo=t }
+                }
+            }
+        }
+        if span<0.015 { fail trouble("burst lifetime too short, check vertical speed and acceleration") }
+        let tracks:Vec<Track> = []
+        let steps=std.f32.clamp(std.f32.ceil(span*drag*1.7),1.0,32.0).to_u32()
+        for ch in 0..3u8 {
+            let keys:Vec<Key> = []
+            for j in 0..steps+1 {
+                let t=span*j.to_f32()/steps.to_f32()
+                let (q,dq)=parabola(p,u,acc,drag,t)
+                keys.push(Key { t:birth+t,v:spray_axis(q,ch),tangent:.Some(spray_axis(dq,ch)) })
+            }
+            tracks.push(Track { ch, keys:move keys })
+        }
+        let scale=0.32+board_sample(mut state)*0.94
+        for ch in 6u8..9u8 {
+            tracks.push(Track { ch,keys:[
+                Key { t:birth,v:0.0001 },
+                Key { t:birth+span*0.105,v:scale },
+                Key { t:birth+span*0.59,v:scale*0.85 },
+                Key { t:birth+span,v:0.0001 }] })
+        }
+        out.push(Cmd.Add(Object { id:d.next+i.to_u32()+1,name:"$name ${i+1}",parent:d.next,decor:true,
+            pos:p, size,shape,color,rough,metal,glow,tracks:move tracks,pins:[] }))
+    }
+    move out
+}

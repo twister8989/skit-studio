@@ -1,0 +1,77 @@
+/// Exercise the same calls used by several agents sharing the live scene.
+namespace studio
+
+test "team jobs share adjacent times and skip occupied subtrees in both directions" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"Lead","commands":[{"op":"add","name":"Body","shape":"group"},{"op":"add","name":"Arm","shape":"group","parent":"Body"},{"op":"add","name":"Hand","shape":"box","parent":"Arm"},{"op":"add","name":"Lamp","shape":"lamp"},{"op":"beat","name":"cut","time":2}]}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Lead","action":"plan","jobs":[
+        {"text":"start","about":"Body","from_time":0,"to_time":"cut"},
+        {"text":"wave","about":["Hand","Lamp"],"from_time":1,"to_time":3},
+        {"text":"finish","about":"Arm","from_time":"cut","to_time":4},
+        {"text":"light","about":"Lamp"},
+        {"text":"review","needs":[1,2,3,4]}]}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"next"}"#)
+    assert a.text.contains("Your job is #1")
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"next"}"#)
+    assert a.text.contains("Your job is #3")
+    a = ask(mut s, "board", r#"{"who":"Ari","action":"next"}"#)
+    assert a.text.contains("Your job is #4")
+    a = ask(mut s, "board", r#"{"who":"Rae","action":"take","job":2}"#)
+    assert a.bad && a.text.contains("waiting for #1")
+    a = ask(mut s, "board", r#"{"who":"Rae","action":"take","job":5}"#)
+    assert a.bad && s.pick_job("Rae") is .None
+    // A worker on the second stretch can't change the first in a single batch.
+    a = ask(mut s, "apply", r#"{"who":"Dot","commands":[{"op":"key","object":"Hand","time":0,"turn.x":30},{"op":"key","object":"Hand","time":3,"turn.x":45}]}"#)
+    assert a.bad && a.text.contains("job #1") && s.doc.objects[2].tracks.len() == 0
+    a = ask(mut s, "apply", r#"{"who":"Dot","commands":[{"op":"key","object":"Hand","time":"cut","turn.x":45}]}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"done","job":1,"next":true}"#)
+    assert !a.bad && a.text.contains("Nothing ready") && !a.text.contains("#5 review")
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"done","job":3}"#)
+    assert !a.bad && s.pick_job("Rae") is .None
+    a = ask(mut s, "board", r#"{"who":"Ari","action":"done","job":4}"#)
+    assert !a.bad && s.has_mail("Rae")
+    a = ask(mut s, "board", r#"{"who":"Rae","action":"next"}"#)
+    assert a.text.contains("Your job is #2")
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"job","about":"Body","text":"polish"}"#)
+    assert !a.bad && s.pick_job("Mo") is .None
+    a = ask(mut s, "board", r#"{"who":"Rae","action":"done","job":2,"text":"wave at cut","next":true}"#)
+    assert a.text.contains("Your job is #5") && a.text.contains("From #2, by Rae: wave at cut")
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"next"}"#)
+    assert a.text.contains("Your job is #6")
+}
+
+test "team jobs cannot be stolen or closed by another agent and release on drop or leave" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"Lead","commands":[{"op":"add","name":"Eye","shape":"ball"}]}"#)
+    a = ask(mut s, "board", r#"{"who":"Lead","action":"plan","jobs":[{"text":"blink","about":"Eye","for":"Mo"},{"text":"check","about":"Eye","for":"Dot"}]}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"take","job":1}"#)
+    assert a.bad
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"take","job":1}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"done","job":1}"#)
+    assert a.bad
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"drop","job":1}"#)
+    assert a.bad && s.pick_job("Dot") is .None
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"drop","job":1}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"next"}"#)
+    assert a.text.contains("Your job is #2") && s.pick_job("Mo") is .None
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"leave","text":42}"#)
+    assert a.bad && s.pick_job("Mo") is .None
+    a = ask(mut s, "board", r#"{"who":"Dot","action":"leave"}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Mo","action":"next"}"#)
+    assert a.text.contains("Your job is #1")
+}
+
+test "team plans reject reversed times and cycles without posting a partial plan" {
+    let s = Session.new()
+    let a = ask(mut s, "board", r#"{"action":"plan","jobs":[{"text":"a"},{"text":"b","from_time":2,"to_time":1}]}"#)
+    assert a.bad
+    a = ask(mut s, "board", r#"{"action":"plan","jobs":[{"text":"a","needs":[2]},{"text":"b","needs":[1]}]}"#)
+    assert a.bad && s.board.jobs.len() == 0 && s.board.posts.len() == 0
+}

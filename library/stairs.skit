@@ -1,0 +1,4 @@
+{"part":{"name":"Stairs","kind":"model","about":"Short flight of steps","tags":["house","building","step"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.8333,1,1.3889],"count":1},"skit":1,"name":"Stairs","next":3,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Stairs","kind":"group"},
+{"id":2,"name":"Stairs shape","kind":"shape","shape":"box","steps":[{"bevel":0.012},{"repeat":6,"by":[0,0.12,-0.16]}],"parent":1,"pos":[-0.0,0.083333336,0.5555555],"scale":[1.388889,1.388889,1.388889],"size":[0.6,0.12,0.2],"color":"#e6cf9b"}
+]}

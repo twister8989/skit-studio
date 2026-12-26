@@ -1,0 +1,16 @@
+/// Optional offline renderer. Kept out of the interactive renderer and agent server.
+Package {
+    name: "skit-photo"
+    src: "."
+    entry: "photo.main"
+    deps: [
+        Dep { name: "studio", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "math", source: .Blood, caps: [] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["skit_rtc_*", "skit_oidn", "skit_oidn_*", "skit_simplify"]
+        linux: Link { c_sources: ["embree.c", "vk_loader.c", "oidn.c", "guide.c", "meshopt.c"], libs: ["embree4", "dl"] }
+    } }
+}

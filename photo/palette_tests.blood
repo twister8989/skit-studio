@@ -1,0 +1,62 @@
+namespace photo
+
+test "a palette preserves the shot and restores overrides across sparse IDs and renames" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Test","next":42,"objects":[
+        {"id":2,"kind":"shape","shape":"box","name":"Left","metal":0.25},
+        {"id":6,"kind":"shape","shape":"box","name":"Middle"},
+        {"id":41,"kind":"shape","shape":"box","name":"Right","metal":0.75}]}"#)?
+    let v = std.json.Value.parse(r#"{"camera":"front","lights":[{"power":0.2}],"samples":5,"materials":{
+        "Left":{"kind":"oak","rough":0.21},"Middle":{"metal":0.6},"Right":{"rough":0.21,"kind":"oak"}}}"#)?
+    let packed = compact_shot(d,v)?
+    assert packed.get("styles")?.len() == 2
+    assert packed.get("members")?.at(0)?.encode() == "[2,41]"
+    assert packed.get_view("materials") is .None
+    let full = expand_shot(d,packed)?
+    assert full.get("camera")?.encode() == v.get("camera")?.encode()
+    assert full.get("lights")?.encode() == v.get("lights")?.encode()
+    assert full.get("samples")?.encode() == "5"
+    assert compact_shot(d,packed)?.encode() == packed.encode()
+    let a = materials(d,0.0,v)
+    let b = materials(d,0.0,full)
+    for i in 0..a.len() {
+        assert a[i].pattern.kind == b[i].pattern.kind && a[i].surface.rough == b[i].surface.rough
+        assert a[i].surface.metal == b[i].surface.metal
+    }
+    d.objects[2].name = "New name"
+    let renamed = expand_shot(d,packed)?
+    assert renamed.get("materials")?.get("New name")?.get("kind")?.as_str() == .Some("oak")
+    let bare = std.json.Value.parse(r#"{"camera":"front"}"#)?
+    assert compact_shot(d,bare)?.encode() == bare.encode()
+    assert expand_shot(d,v)?.encode() == v.encode()
+}
+
+test "malformed palettes and stale or ambiguous references fail before rendering" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Test","next":4,"objects":[
+        {"id":1,"kind":"shape","shape":"box","name":"A"}]}"#)?
+    for json in [
+        r#"[]"#, r#"{"styles":[]}"#, r#"{"members":[]}"#,
+        r#"{"styles":[],"members":[],"materials":{}}"#,
+        r#"{"styles":[{}],"members":[]}"#,
+        r#"{"styles":{},"members":[]}"#,
+        r#"{"styles":[1],"members":[[1]]}"#,
+        r#"{"styles":[{}],"members":[1]}"#,
+        r#"{"styles":[{}],"members":[[]]}"#,
+        r#"{"styles":[{}],"members":[[3]]}"#,
+        r#"{"styles":[{}],"members":[[0]]}"#,
+        r#"{"styles":[{}],"members":[[1.5]]}"#,
+        r#"{"styles":[{}],"members":[[4294967297]]}"#,
+        r#"{"styles":[{}],"members":[["1"]]}"#,
+        r#"{"styles":[{},{}],"members":[[1],[1]]}"#
+    ] {
+        let v = std.json.Value.parse(json)?
+        assert (try expand_shot(d,v)) is .Err(_)
+    }
+    for json in [r#"{"materials":[]}"#,r#"{"materials":{"A":0}}"#,r#"{"materials":{"Absent":{}}}"#] {
+        let v = std.json.Value.parse(json)?
+        assert (try compact_shot(d,v)) is .Err(_)
+    }
+    let ambiguous = studio.read_doc(r#"{"skit":1,"name":"Test","next":3,"objects":[
+        {"id":1,"kind":"shape","shape":"box","name":"A"},{"id":2,"kind":"shape","shape":"box","name":"A"}]}"#)?
+    let palette = std.json.Value.parse(r#"{"styles":[{}],"members":[[1]]}"#)?
+    assert (try expand_shot(ambiguous,palette)) is .Err(_)
+}

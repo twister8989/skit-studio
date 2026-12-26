@@ -1,0 +1,7 @@
+{"part":{"name":"Stapler","kind":"model","about":"Desk stapler","tags":["office","paper"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.13,0.0433,0.0272],"count":4},"skit":1,"name":"Stapler","next":6,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Stapler","kind":"group"},
+{"id":2,"name":"Stapler body","kind":"group","parent":1,"pos":[0.0003403158,-0.0,-0.0],"scale":[0.13612564,0.13612564,0.13612564]},
+{"id":3,"name":"StaplerBase","kind":"shape","shape":"box","parent":2,"pos":[0,0.03,0],"size":[0.95,0.06,0.2],"color":"#22262e"},
+{"id":4,"name":"StaplerArm","kind":"shape","shape":"box","parent":2,"pos":[0.02,0.2,0],"turn":[0,0,7],"size":[0.88,0.13,0.17],"color":"#5b6b86","rough":0.35},
+{"id":5,"name":"StaplerHinge","kind":"shape","shape":"box","parent":2,"pos":[-0.4,0.12,0],"size":[0.16,0.2,0.2],"color":"#22262e"}
+]}

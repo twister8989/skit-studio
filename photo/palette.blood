@@ -1,0 +1,108 @@
+namespace photo
+
+/// Keep camera, lighting and all future shot fields intact when converting.
+priv fn shot_fields(v: std.json.Value) -> std.json.ObjectBuilder fails { studio.Trouble } {
+    let .Object { keys, values } = v else { fail studio.Trouble { msg: "expected a shot object" } }
+    let out = std.json.object()
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) { fail studio.Trouble { msg: "duplicate shot field $key" } }
+        if key != "materials" && key != "styles" && key != "members" { out.push(key,values[i]) }
+    }
+    move out
+}
+
+/// Group equivalent overrides even if the fields came from different agents in different orders.
+priv fn style_key(v: std.json.Value) -> str fails { studio.Trouble } {
+    let .Object { keys, .. } = v else { fail studio.Trouble { msg: "each material override must be an object" } }
+    let order: Vec<str> = []
+    for i in 0..keys.len() { order.push(keys[i].clone()) }
+    order.sort()
+    let b = std.json.object()
+    for i in 0..order.len() {
+        let k = order[i]
+        if i > 0 && k == order[i-1] { fail studio.Trouble { msg: "duplicate style field $k" } }
+        if v.get_view(k) is .Some(x) { b.push(k,x.to_owned()) }
+    }
+    b.finish().encode()
+}
+
+priv fn palette_ids(d: studio.Doc) -> Map<str,u32> fails { studio.Trouble } {
+    let ids: Map<str,u32> = Map.with_capacity(d.objects.len())
+    for obj in d.objects {
+        if ids.contains(obj.name) { fail studio.Trouble { msg: "material packing requires unique object names" } }
+        let _ = ids.put(obj.name.clone(),obj.id)
+    }
+    move ids
+}
+
+/// Object IDs survive a rename in the same document. Each object inherits its
+/// own unspecified fields, so group only by the explicit override.
+priv fn compact_shot(d: studio.Doc, v: std.json.Value) -> std.json.Value fails { studio.Trouble } {
+    let full = expand_shot(d,v)?
+    let .Some(m) = full.get_view("materials") else { return move full }
+    let .Object { keys, values } = m else { fail studio.Trouble { msg: "materials must map object names to overrides" } }
+    let out = shot_fields(full)?
+    let ids = palette_ids(d)?
+    let seen: Set<u32> = Set.new()
+    let index: Map<str,u64> = Map.new()
+    let styles = std.buf.new<std.json.Value>()
+    let groups: Vec<Vec<u32>> = []
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let .Some(id) = ids.lookup(name) else { fail studio.Trouble { msg: "no object named $name for material" } }
+        if !seen.insert(id) { fail studio.Trouble { msg: "duplicate material for $name" } }
+        let key = style_key(values[i])?
+        let g = index.lookup(key) ?? groups.len()
+        if g == groups.len() {
+            let _ = index.put(move key,g)
+            styles.push(values[i].clone())
+            groups.push([])
+        }
+        groups[g].push(id)
+    }
+    let members = std.buf.new<std.json.Value>()
+    for group in groups {
+        let list = std.buf.new<std.json.Value>()
+        for id in group { list.push(std.json.Value.from_u64(id.to_u64())) }
+        members.push(std.json.Value.List { items: move list })
+    }
+    out.push("styles",std.json.Value.List { items: move styles })
+    out.push("members",std.json.Value.List { items: move members })
+    out.finish()
+}
+
+/// Read a conventional sidecar or paired styles and member ID arrays.
+/// Reject stale IDs and ambiguous assignments instead of painting the wrong objects.
+priv fn expand_shot(d: studio.Doc, v: std.json.Value) -> std.json.Value fails { studio.Trouble } {
+    if !v.is_object() { fail studio.Trouble { msg: "expected a shot object" } }
+    if v.get_view("styles") is .None && v.get_view("members") is .None { return v.clone() }
+    if v.get_view("materials") is .Some(_) { fail studio.Trouble { msg: "choose materials or styles and members" } }
+    let .Some(styles) = v.get_view("styles") else { fail studio.Trouble { msg: "missing styles" } }
+    let .Some(members) = v.get_view("members") else { fail studio.Trouble { msg: "missing members" } }
+    let .List { items } = styles else { fail studio.Trouble { msg: "styles must be an array" } }
+    if !members.is_array() || styles.len() != members.len() {
+        fail studio.Trouble { msg: "styles and members must be arrays of equal length" }
+    }
+    let _ = palette_ids(d)?
+    let out = shot_fields(v)?
+    let mats = std.json.object()
+    let seen: Set<u32> = Set.new()
+    for i in 0..styles.len() {
+        let _ = style_key(items[i])?
+        let .Some(group) = members.at_view(i) else { fail studio.Trouble { msg: "missing member list $i" } }
+        if !group.is_array() || group.len() == 0 { fail studio.Trouble { msg: "members[$i] must be a nonempty list of object IDs" } }
+        for j in 0..group.len() {
+            let .Some(x) = group.at_view(j) else { fail studio.Trouble { msg: "missing object ID" } }
+            let n = x.as_u64() ?? 0
+            if n == 0 || n > 4294967295 { fail studio.Trouble { msg: "members[$i] needs positive 32-bit object IDs" } }
+            let id = n.to_u32()
+            let .Some(at) = d.index(id) else { fail studio.Trouble { msg: "no object with material ID $id" } }
+            if !seen.insert(id) { fail studio.Trouble { msg: "duplicate material for object $id" } }
+            mats.push(d.objects[at].name,items[i])
+        }
+    }
+    out.push("materials",mats.finish())
+    out.finish()
+}

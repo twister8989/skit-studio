@@ -1,0 +1,445 @@
+/// Opt-in solid finishes for moving objects. A patina modifies a linear Finish
+/// before lighting. Only the shot file decides which shapes receive a finish.
+namespace photo
+
+@derive(Copy, Eq)
+priv enum PatinaKind {
+    Bare, Enamel, Polymer, Alloy, Turned, Glass, Aperture, Cast, Deck, Bronze,
+    Rock, Cave, Foliage, Crystal, Shell, Masonry, FresnelLens
+}
+
+priv struct Patina {
+    kind: PatinaKind = .Bare
+    frame: math.Transform = math.Transform.IDENTITY
+    extent: math.Vec3 = math.Vec3.ONE
+    basis: math.Vec3 = math.Vec3.ONE
+    seed: math.Vec3 = math.Vec3.ZERO
+    density: f32 = 1.0
+    amount: f32 = 1.0
+    wear: f32 = 1.0
+    blades: f32 = 8.0
+    panels: f32 = 0.0
+    joint_z: f32 = 2.0
+    seam: f32 = 0.002
+}
+
+priv fn patina_kind(name: str) -> PatinaKind {
+    match name {
+        "enamel" => .Enamel, "polymer" => .Polymer, "alloy" => .Alloy,
+        "turned" => .Turned, "glass" => .Glass, "aperture" => .Aperture, "fresnel" => .FresnelLens,
+        "cast" => .Cast, "deck" => .Deck, "bronze" => .Bronze,
+        "rock" => .Rock, "cave" => .Cave, "foliage" => .Foliage,
+        "crystal" => .Crystal, "shell" => .Shell, "masonry" => .Masonry,
+        _ => .Bare
+    }
+}
+
+priv fn patina_for(d: studio.Doc, index: u64, pose: math.Transform, v: std.json.Value) -> Patina {
+    let o = d.objects[index]
+    if o.kind != .Shape { return Patina {} }
+    let .Some(rule) = finish_for(v,o.name) else { return Patina {} }
+    let kind = patina_kind(word(rule,"patina"))
+    let amount = std.f32.clamp(number(rule,"amount",1.0),0.0,2.0)
+    if kind == .Bare || amount == 0.0 { return Patina {} }
+    // A prefix can cover a whole assembly, including its indicator lamps.
+    if !flag(rule,"includeGlow") {
+        if number(rule,"emission",o.glow) > 0.0 { return Patina {} }
+        for track in o.tracks { if track.ch == 10 { return Patina {} } }
+    }
+    let scale = 1.0/std.f32.clamp(number(rule,"scale",1.0),0.01,100.0)
+    let style = Patina { kind, amount, wear: std.f32.clamp(number(rule,"wear",1.0),0.0,2.0),
+        blades: std.f32.round(std.f32.clamp(number(rule,"blades",8.0),3.0,32.0)) }
+    if word(rule,"space") == "world" {
+        // Continuous sediment across adjacent pieces of a static landscape.
+        style.frame = math.Transform.from_scale(math.Vec3.splat(scale))
+        // Place local stages on the same continuous world texture field.
+        if v.get_view("patinaOrigin") is .Some(p) {
+            style.frame.translation = studio.v3(number(p,"x",0.0),number(p,"y",0.0),number(p,"z",0.0)).scale(scale)
+        }
+        style.density = scale
+        style.extent = math.Vec3.ZERO
+        return move style
+    }
+    let .Some(inv) = pose.try_inverse() else { return Patina {} }
+    // Measure in rest metres, then follow all parent and local animation. The
+    // rest scale stays fixed so even animated squash carries the same pattern.
+    let m = d.rest_world(index)
+    let axes = studio.v3(m.x_axis.length(),m.y_axis.length(),m.z_axis.length()).scale(scale)
+    let f = math.Transform.from_scale(axes).mul(inv)
+    f.translation = f.translation.sub(o.center.mul(axes))
+    style.frame = f
+    style.seed = studio.v3(fleck(o.id,163),fleck(o.id,239),fleck(o.id,433)).scale(5.3)
+    style.basis = axes
+    style.extent = math.Vec3.splat(2.0).div(o.size.mul(axes).max(math.Vec3.splat(0.0001)))
+    style.joint_z = number(rule,"jointZ",2.0)
+    style.panels = std.f32.round(std.f32.clamp(number(rule,"panels",0.0),0.0,64.0))
+    style.seam = scale*std.f32.clamp(number(rule,"seamWidth",0.002),0.0001,0.1)
+    style.density = std.f32.sqrt(std.f32.max(f.x_axis.length_sq(),std.f32.max(f.y_axis.length_sq(),f.z_axis.length_sq())))
+    move style
+}
+
+priv fn patinas(d: studio.Doc, transforms: Vec<math.Transform>, v: std.json.Value) -> Vec<Patina> {
+    let out: Vec<Patina> = Vec.with_capacity(d.objects.len())
+    for i in 0..d.objects.len() { out.push(patina_for(d,i,transforms[i],v)) }
+    move out
+}
+
+/// One lattice evaluation gives both the value and its three partial
+/// derivatives. H is in lattice units, so each octave can set its own slope.
+@derive(Copy)
+priv struct Relief {
+    h: f32 = 0.0
+    slope: math.Vec3 = math.Vec3.ZERO
+}
+
+@inline
+priv fn resolved(foot: f32) -> f32 { 1.0-std.f32.smoothstep(0.19,0.66,foot) }
+
+@overflow(wrap)
+priv fn relief_noise(p: math.Vec3, frequency: f32, foot: f32) -> Relief {
+    let lod = resolved(foot*frequency)
+    if lod == 0.0 { return Relief {} }
+    let q = p.scale(frequency)
+    let cell = q.floor()
+    let r = q.sub(cell)
+    let x = ease_texture(r.x)
+    let y = ease_texture(r.y)
+    let z = ease_texture(r.z)
+    let i = cell.x.to_i32_sat().to_u32() + cell.z.to_i32_sat().to_u32()*0x9e3779b9
+    let j = cell.y.to_i32_sat().to_u32()
+    let k = i+0x9e3779b9
+    let a = fleck(i,j)
+    let b = fleck(i,j+1)
+    let c = fleck(k,j)
+    let d = fleck(k,j+1)
+    let da = fleck(i+1,j)-a
+    let db = fleck(i+1,j+1)-b
+    let dc = fleck(k+1,j)-c
+    let dd = fleck(k+1,j+1)-d
+    let ax = a+x*da
+    let cx = c+x*dc
+    let ay = b+x*db-ax
+    let cy = d+x*dd-cx
+    let low = ax+y*ay
+    let dz = cx+y*cy-low
+    let dx = (da+(db-da)*y)*(1.0-z)+(dc+(dd-dc)*y)*z
+    let dy = ay+(cy-ay)*z
+    let slope = studio.v3(dx,dy,dz).mul(r).mul(math.Vec3.ONE.sub(r)).scale(lod*6.0)
+    Relief { h: lod*(low+z*dz), slope }
+}
+
+/// A fixed rotation separates lattice axes between octaves. Its symmetric
+/// matrix is also its transpose, used to bring gradients back.
+@inline
+priv fn tilt_grain(p: math.Vec3) -> math.Vec3 {
+    math.Vec3.splat((p.x+p.y+p.z)*(2.0/3.0)).sub(p)
+}
+
+priv fn cross_grain(p: math.Vec3, frequency: f32, foot: f32) -> Relief {
+    let g = relief_noise(tilt_grain(p),frequency,foot)
+    g.slope = tilt_grain(g.slope)
+    g
+}
+
+@inline
+priv fn near_edge(uv: math.Vec3) -> f32 {
+    let b = uv.abs()
+    // Second largest of the three box coordinates isolates edges and corners.
+    let side = std.f32.max(std.f32.min(b.x,b.y),std.f32.min(b.z,std.f32.max(b.x,b.y)))
+    std.f32.smoothstep(0.62,0.94,side)
+}
+
+/// Short tapered scuffs. A stroke lies strictly inside its cell. Widen the
+/// filter beyond the physical line width while preserving integrated coverage.
+@overflow(wrap)
+priv fn scuff(u: f32, v: f32, foot: f32) -> f32 {
+    if foot >= 0.012 { return 0.0 }
+    let i = std.f32.floor(u*15.0)
+    let j = std.f32.floor(v*23.0)
+    let h = fleck(i.to_i32_sat().to_u32(),j.to_i32_sat().to_u32())
+    if h < 0.28 { return 0.0 }
+    let t = fleck(i.to_i32_sat().to_u32()+93,j.to_i32_sat().to_u32())
+    let x = u-(i+0.5+0.086*t)/15.0
+    let y = v-(j+0.5)/23.0+t*(0.006+x*0.17)
+    let taper = std.f32.max(0.0,1.0-std.f32.abs(x)/(0.025*h))
+    let w = (0.00065+0.001*taper)*h
+    let blur = w+0.75*foot
+    let coverage = std.f32.max(0.0,1.0-std.f32.abs(y)/blur)*w/blur
+    taper*coverage*resolved(foot*55.0)
+}
+
+/// The normal field temporarily holds the negative gradient of the height
+/// field in texture space. patinate() projects it onto the surface tangent.
+priv fn factory_finish(t: Patina, p: math.Vec3, q: math.Vec3, foot: f32, s: Finish) -> Finish {
+    let r = s
+    let edge = near_edge(q.mul(t.extent))
+    let touch = cross_grain(p,7.3,foot)
+    let grain = relief_noise(p,47.0,foot)
+    let pore = cross_grain(p,185.0,foot)
+    let mark = t.wear*scuff(p.x+0.21*p.y-0.36*p.z,p.y+0.15*p.x+0.44*p.z,foot)
+    let chalk = std.f32.smoothstep(0.31,0.76,touch.h*0.77+grain.h*0.45)
+    let fade = 1.0+0.068*touch.h+0.075*grain.h+0.064*pore.h
+    if t.kind == .Polymer {
+        r.base = s.base.scale(fade+0.094*grain.h+edge*0.08).lerp(studio.v3(0.34,0.31,0.25),0.028*t.wear*chalk+0.13*mark)
+        r.normal = grain.slope.scale(-0.022).sub(pore.slope.scale(0.076))
+        r.rough += 0.12*pore.h+0.081*touch.h-0.05*edge
+        return r
+    }
+    if t.kind == .Enamel {
+        // Worn paint reveals a cool primer and occasional bare metal on the
+        // outer bevels. Keep broad flat faces readable at a distance.
+        let wear = 0.67*grain.h+0.86*pore.h+0.21*touch.h+edge*0.41
+        let chip = std.f32.smoothstep(0.84,1.34,wear)*resolved(foot*72.0)
+        let through = std.f32.min(0.66,t.wear*chip*0.51+mark*0.82)
+        r.base = s.base.scale(fade-0.13*t.wear*chalk).lerp(studio.v3(0.18,0.20,0.204),through)
+        r.rough += 0.059*touch.h+0.057*grain.h+0.043*pore.h+0.18*through+0.082*t.wear*chalk
+        r.metal += (0.52-s.metal)*through
+        r.normal = touch.slope.scale(-0.004).sub(grain.slope.scale(0.008)).sub(pore.slope.scale(0.014)).add(grain.slope.scale(chip*0.033*t.wear))
+        return r
+    }
+    // Lathe cuts follow the local Y axis. Brushed sheet uses a fixed oblique
+    // direction so the same fibres continue over a bevel.
+    let across = studio.v3(0.11,0.84,0.53)
+    let along = p.x-p.z*0.19
+    let dist = p.dot(across)
+    if t.kind == .Turned {
+        let rad = std.f32.sqrt(q.x*q.x+q.z*q.z)
+        let inv = 0.75/std.f32.max(rad,0.0001)
+        across = studio.v3(q.x*inv,0.66,q.z*inv)
+        dist = rad*0.75+q.y*0.66+p.y-q.y
+        along = q.x*0.48+q.z*0.84
+    }
+    let cut = 0.0
+    if foot < 0.013 {
+        cut = mottling(dist*52.0,along*2.2)*resolved(foot*52.0)
+        if foot < 0.0045 { cut += mottling(dist*146.0,along*7.5)*resolved(foot*146.0) }
+    }
+    r.base = s.base.scale(fade+0.16*cut+0.08*edge).lerp(studio.v3(0.48,0.51,0.50),0.27*mark)
+    r.rough += 0.044*cut+0.034*grain.h+0.052*touch.h+t.wear*chalk*0.098-0.026*edge
+    r.normal = across.scale(cut*0.014).sub(grain.slope.scale(0.006)).sub(pore.slope.scale(0.009))
+    r
+}
+
+priv fn optical_finish(t: Patina, p: math.Vec3, q: math.Vec3, nv: f32, foot: f32, s: Finish) -> Finish {
+    let r = s
+    let polish = cross_grain(p,11.0,foot)
+    let tint = (1.0-nv)*(1.0-nv)
+    r.normal = polish.slope.scale(-0.002)
+    r.rough += 0.016*polish.h
+    r.base = s.base.lerp(studio.v3(0.068,0.16,0.34),0.52*tint)
+    if t.kind == .Aperture {
+        // An iris in the local XY plane, under a glossy unbroken front element.
+        let uv = q.mul(t.extent)
+        let d = std.f32.sqrt(uv.x*uv.x+uv.y*uv.y)
+        let px = foot*std.f32.max(t.extent.x,t.extent.y)
+        let open = std.f32.smoothstep(0.40-px,0.45+px,d)
+        let theta = std.f32.atan2(uv.y,uv.x)
+        let index = (theta*0.15915494+0.14*d)*t.blades
+        let blade = index-std.f32.floor(index)
+        let width = px*t.blades*0.15915494/std.f32.max(0.40,d)
+        let lip = std.f32.abs(blade-0.5)
+        let joint = (1.0-std.f32.smoothstep(0.0,0.075+width,lip))*0.075/(0.075+width)
+        let teeth = resolved(width)*(0.28*std.f32.cos(6.2831853*blade)+joint)
+        let band = std.f32.smoothstep(0.48,0.80,d)*(1.0-std.f32.smoothstep(0.83,0.98,d))
+        let ring = (1.0-std.f32.smoothstep(0.0,0.020+px,std.f32.abs(d-0.87)))*0.020/(0.020+px)
+        let glass = s.base.scale(0.48+0.66*open).add(studio.v3(0.010,0.089,0.139).scale(band*(0.63+teeth)))
+        r.base = r.base.lerp(glass.add(studio.v3(0.012,0.143,0.168).scale(ring)),resolved(px*3.0))
+    }
+    r
+}
+
+priv fn construction_finish(t: Patina, p: math.Vec3, q: math.Vec3, foot: f32, s: Finish) -> Finish {
+    let r = s
+    let stain = relief_noise(p,1.22,foot)
+    let patch = cross_grain(p,5.1,foot)
+    let grit = relief_noise(p,29.0,foot)
+    let dust = cross_grain(p,102.0,foot)
+    let broad = 0.17*stain.h+0.16*patch.h+0.115*grit.h+0.112*dust.h
+    if t.kind == .Deck {
+        let drag = resolved(foot*24.0)*mottling(p.x*24.0,p.z*1.4)
+        let scuffs = scuff(p.z*0.22+p.x*0.08,p.x*0.25-p.z*0.031,foot*0.25)
+        let tread = t.wear*(std.f32.smoothstep(0.25,0.71,stain.h+0.42*drag+0.18*grit.h)+scuffs)
+        r.base = s.base.scale(1.0+broad+0.13*drag-0.19*tread).lerp(studio.v3(0.38,0.40,0.42),0.28*scuffs*t.wear)
+        r.rough += 0.074*patch.h+0.051*grit.h+0.083*drag+0.14*tread
+        r.normal = stain.slope.scale(-0.007).sub(patch.slope.scale(0.017)).sub(grit.slope.scale(0.017)).sub(dust.slope.scale(0.028))
+        return r
+    }
+    if t.kind == .Masonry {
+        // Staggered masonry with feathered recessed joints, in object metres.
+        let course = p.y*3.07
+        let row = std.f32.floor(course)
+        let block = (p.x+0.91*p.z)*1.34+0.5*row
+        let u = block-std.f32.floor(block)
+        let v = course-row
+        let gap = std.f32.min(std.f32.min(u,1.0-u)*0.745,std.f32.min(v,1.0-v)*0.326)
+        let edge = (1.0-std.f32.smoothstep(0.0,0.019+foot,gap))*0.019/(0.019+foot)
+        let stone = fleck(std.f32.floor(block).to_bits(),row.to_bits())
+        let scale = resolved(foot*3.07)
+        let gain = broad+scale*(0.13*stone*(1.0-edge)-0.44*edge)
+        r.base = s.base.scale(1.0+gain)
+        r.rough += 0.081*patch.h+0.095*grit.h
+        r.normal = patch.slope.scale(-0.043).sub(grit.slope.scale(0.09)).sub(dust.slope.scale(0.068))
+        return r
+    }
+    // Paint and bronze collect run-off and oxidise unevenly.
+    let drip = resolved(foot*10.0)*mottling(p.x*9.7+p.z*7.9,p.y*0.91)
+    let edge = near_edge(q.mul(t.extent))
+    let stain_mask = std.f32.smoothstep(0.17,0.82,stain.h+0.37*patch.h+0.52*drip+0.28*grit.h)
+    let tarnish = std.f32.min(1.0,t.wear*stain_mask)
+    let chip = t.wear*std.f32.smoothstep(0.89,1.43,grit.h+0.25*patch.h+0.38*edge+0.52*dust.h)*resolved(foot*42.0)
+    r.base = s.base.scale(1.0+broad-0.31*tarnish+0.091*drip).lerp(studio.v3(0.24,0.25,0.27),chip*0.27)
+    r.rough += 0.081*patch.h+0.051*grit.h+0.16*tarnish-0.045*edge
+    r.normal = patch.slope.scale(-0.014).sub(grit.slope.scale(0.022)).sub(dust.slope.scale(0.027))
+    if t.kind == .Bronze {
+        r.base = r.base.lerp(studio.v3(0.041,0.167,0.124),0.77*tarnish)
+        r.metal *= 1.0-0.84*tarnish
+        r.normal = r.normal.sub(grit.slope.scale(tarnish*0.067))
+    }
+    r
+}
+
+priv fn outcrop(t: Patina, p: math.Vec3, foot: f32, s: Finish) -> Finish {
+    let r = s
+    let cave = t.kind == .Cave
+    let fold = relief_noise(p,0.39,foot)
+    let erosion = cross_grain(p,1.51,foot)
+    let fracture = relief_noise(p,4.31,foot)
+    let grit = cross_grain(p,14.8,foot)
+    let sand = relief_noise(p,53.0,foot)
+    // Fold a sediment layer through each mass. Veins follow the zero contour
+    // of a second, independent field, with feathering in contour units.
+    let warp = p.y+0.39*fold.h+0.113*erosion.h+0.04*fracture.h
+    let layer = relief_noise(studio.v3(0.26*p.x,warp,0.28*p.z),3.74,foot*1.4)
+    let seam = erosion.h+0.32*fracture.h+0.11*grit.h
+    let width = 0.074+foot*1.86
+    let crack = (1.0-std.f32.smoothstep(0.0,width,std.f32.abs(seam)))*0.074/width*resolved(foot*3.3)
+    let mineral = std.f32.smoothstep(0.17,0.79,fold.h+0.39*layer.h+0.35*fracture.h)
+    let wear = 0.32*fold.h+0.23*erosion.h+0.29*fracture.h+0.23*grit.h+0.16*sand.h
+    let gain = std.f32.max(0.29,1.0+wear+0.22*layer.h-0.57*crack)
+    let slope = fold.slope.scale(0.084).add(erosion.slope.scale(0.121)).add(fracture.slope.scale(0.148))
+        .add(grit.slope.scale(0.125)).add(sand.slope.scale(0.084))
+        .add(layer.slope.mul(studio.v3(0.029,0.112,0.029)))
+    r.normal = slope.neg()
+    r.base = s.base.scale(gain)
+    r.rough += 0.11*erosion.h+0.078*grit.h
+    if cave {
+        let wet = std.f32.smoothstep(-0.11,0.73,layer.h+0.33*grit.h-0.52*fold.h)
+        r.base = r.base.mul(studio.v3(1.0-0.26*mineral,1.0+0.43*mineral,1.0+0.23*mineral)).scale(1.0-0.24*wet)
+        r.rough = std.f32.max(0.37,r.rough+(0.36-r.rough)*0.77*wet)
+        r.normal = r.normal.scale(0.83-0.37*wet)
+    } else {
+        r.base = r.base.mul(studio.v3(1.0+0.083*mineral,1.0+0.31*mineral,1.0+0.053*mineral))
+    }
+    r
+}
+
+priv fn organic_finish(t: Patina, p: math.Vec3, q: math.Vec3, foot: f32, s: Finish) -> Finish {
+    let r = s
+    let mottled = cross_grain(p,1.31,foot)
+    let detail = relief_noise(p,5.2,foot)
+    let freckle = cross_grain(p,19.0,foot)
+    if t.kind == .Crystal {
+        let stria = resolved(foot*7.2)*mottling(7.2*p.x+4.7*p.z+p.y,0.73*p.y)
+        let shine = std.f32.smoothstep(0.39,0.91,0.42*detail.h+stria+0.31*mottled.h)
+        r.base = s.base.scale(0.92+0.20*mottled.h+0.15*stria+0.071*detail.h).lerp(math.Vec3.ONE,0.14*shine)
+        r.rough += 0.048*detail.h-0.031*stria
+        r.normal = detail.slope.scale(-0.015).sub(freckle.slope.scale(0.008))
+        return r
+    }
+    if t.kind == .Shell {
+        let rad = std.f32.sqrt(q.x*q.x+q.z*q.z)
+        let ribs = resolved(foot*8.3)*mottling(8.1*rad+1.1*mottled.h,2.1*p.y)
+        let speck = std.f32.smoothstep(0.52,0.95,freckle.h+0.39*detail.h)*resolved(foot*24.0)
+        r.base = s.base.scale(1.0+0.22*mottled.h+0.18*detail.h+0.13*freckle.h+0.15*ribs)
+            .lerp(studio.v3(0.96,0.72,0.48),0.22*speck)
+        r.rough += 0.061*detail.h+0.053*ribs
+        r.normal = detail.slope.scale(-0.059).sub(freckle.slope.scale(0.042))
+        return r
+    }
+    let bud = std.f32.smoothstep(-0.05,0.67,detail.h+0.53*freckle.h)
+    let flecks = relief_noise(p,58.0,foot)
+    let gain = std.f32.max(0.25,0.84+0.26*mottled.h+0.36*detail.h+0.44*freckle.h+0.31*flecks.h)
+    r.base = s.base.scale(gain).mul(studio.v3(1.0+0.41*bud,1.0+0.13*bud,1.0-0.20*bud))
+    r.rough += 0.095*freckle.h
+    r.normal = detail.slope.scale(-0.16).sub(freckle.slope.scale(0.24)).sub(flecks.slope.scale(0.18))
+    r
+}
+
+/// A casing can split at a plane in its local Z span and/or into sectors
+/// around its Y axis. Filter the narrow recess and its brighter machined lip.
+priv fn panel_joints(t: Patina, q: math.Vec3, foot: f32, mut r: Finish) {
+    let gap = 10000.0
+    if std.f32.abs(t.joint_z) <= 1.0 { gap = std.f32.abs(q.z-t.joint_z/t.extent.z) }
+    if t.panels >= 2.0 {
+        let radius = std.f32.sqrt(q.x*q.x+q.z*q.z)
+        let pitch = 6.2831853*radius/t.panels
+        let small = 2.0*foot+4.0*t.seam
+        if pitch > small {
+            let phase = std.f32.atan2(q.z,q.x)*t.panels*0.15915494
+            let distance = std.f32.abs(phase-std.f32.floor(phase)-0.5)*pitch
+            gap = std.f32.min(gap,distance+small*(1.0-std.f32.smoothstep(small,2.0*small,pitch)))
+        }
+    }
+    let w = t.seam+0.88*foot
+    if gap < w+1.8*t.seam {
+        let dark = (1.0-std.f32.smoothstep(0.0,w,gap))*t.seam/w
+        let lip = (1.0-std.f32.smoothstep(0.0,w,std.f32.abs(gap-1.8*t.seam)))*t.seam/w
+        r.base = r.base.scale(1.0-0.72*dark+0.14*lip)
+        r.metal *= 1.0-0.49*dark
+        r.rough += 0.24*dark-0.06*lip
+    }
+}
+
+/// pixel is the world width of a frontal pixel at the hit (depth / focal).
+/// Use an equal-area square as an estimate for oblique texture footprints.
+priv fn patinate(t: Patina, hit: math.Vec3, s: Finish, ray: math.Vec3, pixel: f32) -> Finish {
+    if t.kind == .Bare || t.amount <= 0.0 { return s }
+    let n = s.normal
+    let nv = std.f32.clamp(-n.dot(ray),0.0,1.0)
+    let foot = pixel*t.density/std.f32.sqrt(std.f32.max(0.04,nv))
+    let q = t.frame.transform_point3(hit)
+    let p = q.add(t.seed)
+    let r = match t.kind {
+        .Bare => return s,
+        .Rock | .Cave => outcrop(t,p,foot,s),
+        .Enamel | .Polymer | .Turned | .Alloy => factory_finish(t,p,q,foot,s),
+        .Deck | .Bronze | .Cast | .Masonry => construction_finish(t,p,q,foot,s),
+        .Foliage | .Crystal | .Shell => organic_finish(t,p,q,foot,s),
+        .FresnelLens => fresnel_lens(t,q,foot,s),
+        .Glass | .Aperture => optical_finish(t,p,q,nv,foot,s)
+    }
+    if t.panels >= 2.0 || std.f32.abs(t.joint_z) <= 1.0 { panel_joints(t,q,foot,mut r) }
+    // Transform the gradient as a covector. Keep only the tangent component
+    // and limit it near silhouettes so a bump cannot turn away from the eye.
+    let f = t.frame
+    let grad = studio.v3(f.x_axis.dot(r.normal),f.y_axis.dot(r.normal),f.z_axis.dot(r.normal))
+    let tangent = grad.sub(n.scale(grad.dot(n))).scale(t.amount/std.f32.max(0.0001,t.density))
+    let limit = std.f32.min(0.72,nv*0.89)
+    let fade = limit/std.f32.sqrt(0.0000001+limit*limit+tangent.length_sq())
+    let normal = studio.unit(n.add(tangent.scale(fade)))
+    let base = s.base.lerp(r.base,t.amount).clamp(math.Vec3.ZERO,math.Vec3.ONE)
+    let rough = std.f32.clamp(s.rough+(r.rough-s.rough)*t.amount,0.03,1.0)
+    let metal = std.f32.clamp(s.metal+(r.metal-s.metal)*t.amount,0.0,1.0)
+    Finish { base, normal, rough, metal }
+}
+
+/// Circular stepped prisms for signalling lenses. The local Y axis goes
+/// through the centre. Integrate away fine rings below a pixel footprint.
+priv fn fresnel_lens(t:Patina,q:math.Vec3,foot:f32,s:Finish) -> Finish {
+    let a=q.mul(t.extent)
+    let r=std.f32.sqrt(a.x*a.x+a.z*a.z+0.000001)
+    let rings=t.blades
+    let n=std.f32.max(t.extent.x,t.extent.z)
+    let coverage=foot*n*rings
+    let fade=resolved(coverage)
+    let y=frac01(r*rings)
+    let ridge=std.f32.min(y,1.0-y)
+    let e=0.025+std.f32.min(0.24,coverage*0.5)
+    let line=1.0-std.f32.smoothstep(0.006,e+0.018,ridge)
+    let (sn,cs)=std.f32.sin_cos(y*6.283185307)
+    let step=(0.77-0.21*sn-0.49*line+0.12*cs)*fade+0.72*(1.0-fade)
+    let tint=studio.v3(1.0,0.47,0.18).lerp(math.Vec3.ONE,sat01(1.04*step))
+    let light=s.base.mul(tint).scale(step)
+    let slope=(0.33*cs-0.13*sn)*fade/r
+    Finish {base:light,normal:studio.v3(a.x*slope,0.0,a.z*slope),rough:0.18+0.16*line*fade,metal:0.07}
+}

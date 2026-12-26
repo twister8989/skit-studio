@@ -1,0 +1,5 @@
+{"part":{"name":"Paper clip","kind":"model","about":"Bent wire paper clip","tags":["office","metal"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0152,0.0016,0.035],"count":2},"skit":1,"name":"Paper clip","next":4,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Paper clip","kind":"group"},
+{"id":2,"name":"Paper clip 1 body","kind":"group","parent":1,"pos":[-0.000316036,0.0008134855,-0.002585324],"scale":[0.10430069,0.10430069,0.10430069]},
+{"id":3,"name":"Clip wire 1","kind":"shape","shape":"sweep","path":[[-0.0275,0,0.06],[-0.0275,0,0.16000000000000003],[0,0,0.19],[0.0385,0,0.16000000000000003],[0.0385,0,-0.02],[0.0,0,-0.085],[-0.055,0,-0.02],[-0.055,0,0.2],[-0.0,0,0.23399999999999999],[0.06325,0,0.2],[0.06325,0,0.05]],"thick":0.016,"curve":true,"parent":2,"pos":[0,0,-0.05],"size":[0.1458101,0.015598852,0.33556825],"center":[0.003030043,4.656613e-10,0.074787214],"color":"#a4553f","rough":0.3,"metal":0.6}
+]}

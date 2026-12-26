@@ -1,0 +1,1363 @@
+/// Commands and scenes as JSON. Reading is forgiving, writing is exact: what is written reads back
+/// as the same command, bit for bit.
+namespace studio
+
+pub const SHAPES: [str; 14] = [
+    "box", "ball", "cylinder", "cone", "pyramid", "wedge", "roof",
+    "ring", "pill", "dome", "gem", "star", "heart", "tube",
+]
+
+/// Shapes drawn from the maker's own points. They come after the stock ones.
+pub const CRAFTED: [str; 5] = ["lathe", "outline", "sweep", "mesh", "clay"]
+
+pub fn shape_name(i: u32) -> str {
+    let n = SHAPES.len().to_u32()
+    (if i < n { SHAPES[i.to_u64()] } else { CRAFTED[(i - n).to_u64()] }).clone()
+}
+
+/// What a new object is called when nobody names it.
+pub const TITLES: [str; 14] = [
+    "Box", "Ball", "Cylinder", "Cone", "Pyramid", "Wedge", "Roof",
+    "Ring", "Pill", "Dome", "Gem", "Star", "Heart", "Tube",
+]
+
+// ── Writing ─────────────────────────────────────────────────────────────────────────────────
+
+pub fn put_num(mut s: str, v: f32) {
+    let r = std.f32.round(v)
+    if r == v && std.f32.abs(v) < 1000000.0 && v.to_bits() != 0x8000_0000 { s.push_i64(r.to_i64()) } else { s.push("$v") }
+}
+pub fn put_vec(mut s: str, v: math.Vec3) {
+    s.push("[")
+    put_num(mut s, v.x)
+    s.push(",")
+    put_num(mut s, v.y)
+    s.push(",")
+    put_num(mut s, v.z)
+    s.push("]")
+}
+pub fn put_text(mut s: str, t: str) { s.push(std.json.encode(t)) }
+pub fn put_color(mut s: str, c: u32) {
+    s.push("\"#")
+    let sh: u32 = 24
+    while sh > 0 {
+        sh -= 4
+        let d = ((c >> sh) & 15).to_u64()
+        s.push("0123456789abcdef"[d..d + 1])
+    }
+    s.push("\"")
+}
+
+priv fn key(mut s: str, k: str) {
+    s.push(",\"")
+    s.push(k)
+    s.push("\":")
+}
+
+/// A recipe is kept as text; its fields sit beside the object's own.
+priv fn put_recipe(mut s: str, made: str) {
+    if made.len() < 3 { return }
+    s.push(",")
+    s.push(made[1..made.len() - 1])
+}
+
+/// The fields of an object, leaving out any that are still at their usual value.
+pub fn put_object(mut s: str, o: Object) {
+    let base = Object { id: 0, name: "", tracks: [], pins: [] }
+    s.push("\"id\":${o.id}")
+    key(mut s, "name")
+    put_text(mut s, o.name)
+    key(mut s, "kind")
+    s.push(match o.kind { .Shape => "\"shape\"", .Group => "\"group\"", .Camera => "\"camera\"", .Lamp => "\"lamp\"" })
+    if o.kind == .Shape {
+        key(mut s, "shape")
+        put_text(mut s, shape_name(o.shape))
+        put_recipe(mut s, o.made)
+    }
+    if o.parent != 0 { key(mut s, "parent"); s.push("${o.parent}") }
+    if o.pos != base.pos { key(mut s, "pos"); put_vec(mut s, o.pos) }
+    if o.turn != base.turn { key(mut s, "turn"); put_vec(mut s, o.turn) }
+    if o.scale != base.scale { key(mut s, "scale"); put_vec(mut s, o.scale) }
+    if o.size != base.size { key(mut s, "size"); put_vec(mut s, o.size) }
+    if o.center != base.center { key(mut s, "center"); put_vec(mut s, o.center) }
+    if o.kind == .Lamp { base.glow = 1.0; base.color = 0xffe0b0 }
+    if o.color != base.color { key(mut s, "color"); put_color(mut s, o.color) }
+    if o.rough != base.rough { key(mut s, "rough"); put_num(mut s, o.rough) }
+    if o.metal != base.metal { key(mut s, "metal"); put_num(mut s, o.metal) }
+    if o.glow != base.glow { key(mut s, "glow"); put_num(mut s, o.glow) }
+    if o.fov != base.fov { key(mut s, "fov"); put_num(mut s, o.fov) }
+    if o.hidden { key(mut s, "hidden"); s.push("true") }
+    if o.decor { key(mut s, "decor"); s.push("true") }
+    if o.reach != 0 { key(mut s, "reach"); s.push("${o.reach}") }
+    if o.while_ != base.while_ { key(mut s, "reach_time"); put_vec(mut s, o.while_) }
+    if o.bend != base.bend { key(mut s, "bend"); put_vec(mut s, o.bend) }
+    if o.skin.len() > 0 { key(mut s, "skin"); put_ids(mut s, o.skin) }
+    if o.tracks.len() > 0 {
+        key(mut s, "tracks")
+        s.push("{")
+        for i in 0..o.tracks.len() {
+            if i > 0 { s.push(",") }
+            put_text(mut s, CHANNELS[o.tracks[i].ch.to_u64()])
+            s.push(":[")
+            for j in 0..o.tracks[i].keys.len() {
+                let k = o.tracks[i].keys[j]
+                if j > 0 { s.push(",") }
+                s.push("[")
+                put_num(mut s, k.t)
+                s.push(",")
+                put_num(mut s, k.v)
+                s.push(",\"${EASES[k.ease.index()]}\"")
+                if k.tangent is .Some(m) { s.push(","); put_num(mut s, m) }
+                s.push("]")
+            }
+            s.push("]")
+        }
+        s.push("}")
+    }
+    if o.pins.len() > 0 {
+        key(mut s, "pins")
+        s.push("[")
+        for i in 0..o.pins.len() {
+            if i > 0 { s.push(",") }
+            put_pin(mut s, o.pins[i])
+        }
+        s.push("]")
+    }
+}
+
+/// [from, to, [place], [facing], lift, limb, roll]
+priv fn put_pin(mut s: str, p: Pin) {
+    s.push("[")
+    put_num(mut s, p.from)
+    s.push(",")
+    put_num(mut s, p.to)
+    s.push(",")
+    put_vec(mut s, p.at)
+    s.push(",[")
+    let q: [f32; 4] = [p.face.x, p.face.y, p.face.z, p.face.w]
+    for i in 0..4 {
+        if i > 0 { s.push(",") }
+        put_num(mut s, q[i])
+    }
+    s.push("],")
+    put_num(mut s, p.lift)
+    s.push(",${p.limb}")
+    if p.roll != 0.0 { s.push(","); put_num(mut s, p.roll) }
+    s.push("]")
+}
+
+priv fn read_pin(v: std.json.Value) -> Pin fails { Trouble } {
+    let p = Pin { from: 0.0, to: 0.0, at: math.Vec3.ZERO, face: math.Quat.IDENTITY, lift: 0.0, limb: 0 }
+    if v.at_view(0) is .Some(x) { p.from = num(x, "pin start")? }
+    if v.at_view(1) is .Some(x) { p.to = num(x, "pin end")? }
+    if v.at_view(2) is .Some(x) { p.at = vec(x, "pin place")? }
+    if v.at_view(3) is .Some(l) {
+        let q: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        for i in 0..4 { if l.at_view(i) is .Some(x) { q[i] = num(x, "pin facing")? } }
+        p.face = math.Quat { x: q[0], y: q[1], z: q[2], w: q[3] }
+    }
+    if v.at_view(4) is .Some(x) { p.lift = num(x, "pin lift")? }
+    if v.at_view(5) is .Some(x) { p.limb = (x.as_u64() ?? 0).to_u32() }
+    if v.at_view(6) is .Some(x) { p.roll = num(x, "pin roll")? }
+    p
+}
+
+pub fn put_cmd(mut s: str, c: Cmd) {
+    match c {
+        .Add(o) => {
+            s.push("{\"op\":\"add\",")
+            put_object(mut s, o)
+        }
+        .Edit { id, patch } => {
+            s.push("{\"op\":\"edit\",\"id\":$id")
+            if patch.name is .Some(v) { key(mut s, "name"); put_text(mut s, v) }
+            if patch.parent is .Some(v) { key(mut s, "parent"); s.push("$v") }
+            if patch.shape is .Some(v) { key(mut s, "shape"); put_text(mut s, shape_name(v)) }
+            if patch.made is .Some(v) { put_recipe(mut s, if v == "" { "{\"steps\":[]}" } else { v }) }
+            if patch.pos is .Some(v) { key(mut s, "pos"); put_vec(mut s, v) }
+            if patch.turn is .Some(v) { key(mut s, "turn"); put_vec(mut s, v) }
+            if patch.scale is .Some(v) { key(mut s, "scale"); put_vec(mut s, v) }
+            if patch.size is .Some(v) { key(mut s, "size"); put_vec(mut s, v) }
+            if patch.center is .Some(v) { key(mut s, "center"); put_vec(mut s, v) }
+            if patch.color is .Some(v) { key(mut s, "color"); put_color(mut s, v) }
+            if patch.rough is .Some(v) { key(mut s, "rough"); put_num(mut s, v) }
+            if patch.metal is .Some(v) { key(mut s, "metal"); put_num(mut s, v) }
+            if patch.glow is .Some(v) { key(mut s, "glow"); put_num(mut s, v) }
+            if patch.fov is .Some(v) { key(mut s, "fov"); put_num(mut s, v) }
+            if patch.hidden is .Some(v) { key(mut s, "hidden"); s.push(if v { "true" } else { "false" }) }
+            if patch.decor is .Some(v) { key(mut s, "decor"); s.push(if v { "true" } else { "false" }) }
+            if patch.reach is .Some(v) { key(mut s, "reach"); s.push("$v") }
+            if patch.while_ is .Some(v) { key(mut s, "reach_time"); put_vec(mut s, v) }
+            if patch.bend is .Some(v) { key(mut s, "bend"); put_vec(mut s, v) }
+            if patch.skin is .Some(v) { key(mut s, "skin"); put_ids(mut s, v) }
+        }
+        .Key { id, ch, key: k } => {
+            s.push("{\"op\":\"key\",\"id\":$id,\"channel\":\"${CHANNELS[ch.to_u64()]}\",\"time\":")
+            put_num(mut s, k.t)
+            s.push(",\"value\":")
+            put_num(mut s, k.v)
+            s.push(",\"ease\":\"${EASES[k.ease.index()]}\"")
+            if k.tangent is .Some(m) { key(mut s, "tangent"); put_num(mut s, m) }
+        }
+        .Unkey { id, ch, t } => {
+            s.push("{\"op\":\"unkey\",\"id\":$id,\"channel\":\"${CHANNELS[ch.to_u64()]}\"")
+            if t >= 0.0 { key(mut s, "time"); put_num(mut s, t) }
+        }
+        .Pin { id, pin } => {
+            s.push("{\"op\":\"pin\",\"id\":$id,\"pin\":")
+            put_pin(mut s, pin)
+        }
+        .Unpin { id, from, to } => {
+            s.push("{\"op\":\"unpin\",\"id\":$id,\"from\":")
+            put_num(mut s, from)
+            s.push(",\"to\":")
+            put_num(mut s, to)
+        }
+        .Delete { id } => s.push("{\"op\":\"delete\",\"id\":$id"),
+        .Scene { name, length, ground, light } => {
+            s.push("{\"op\":\"scene\"")
+            if name is .Some(v) { key(mut s, "name"); put_text(mut s, v) }
+            if length is .Some(v) { key(mut s, "length"); put_num(mut s, v) }
+            if ground is .Some(v) { key(mut s, "ground"); s.push(if v { "true" } else { "false" }) }
+            if light is .Some(v) { key(mut s, "light"); put_light(mut s, v) }
+        }
+        .Clip { name, from, to } => {
+            s.push("{\"op\":\"clip\"")
+            key(mut s, "name")
+            put_text(mut s, name)
+            key(mut s, "from")
+            put_num(mut s, from)
+            key(mut s, "to")
+            put_num(mut s, to)
+        }
+        .Beat { name, t } => {
+            s.push("{\"op\":\"beat\"")
+            key(mut s, "name")
+            put_text(mut s, name)
+            key(mut s, "time")
+            put_num(mut s, t)
+            key(mut s, "carry")
+            s.push("false")
+        }
+        .Restore { next, put, gone } => {
+            s.push("{\"op\":\"restore\",\"next\":$next,\"put\":[")
+            for i in 0..put.len() {
+                if i > 0 { s.push(",") }
+                s.push("{")
+                put_object(mut s, put[i])
+                s.push("}")
+            }
+            s.push("],\"gone\":[")
+            for i in 0..gone.len() {
+                if i > 0 { s.push(",") }
+                s.push("${gone[i]}")
+            }
+            s.push("]")
+        }
+    }
+    s.push("}")
+}
+
+pub fn put_light(mut s: str, l: Light) {
+    s.push("{\"turn\":")
+    put_num(mut s, l.turn)
+    key(mut s, "height")
+    put_num(mut s, l.height)
+    key(mut s, "power")
+    put_num(mut s, l.power)
+    key(mut s, "sun")
+    put_color(mut s, l.sun)
+    key(mut s, "sky")
+    put_color(mut s, l.sky)
+    key(mut s, "haze")
+    put_color(mut s, l.haze)
+    key(mut s, "fill")
+    put_num(mut s, l.fill)
+    key(mut s, "floor")
+    put_color(mut s, l.floor)
+    s.push("}")
+}
+
+/// A mood by name, or any of its settings on top of the ones in use.
+pub fn read_light(v: std.json.Value, now: Light) -> Light fails { Trouble } {
+    if v.as_str() is .Some(w) {
+        if mood(w) is .Some(l) { return l }
+        fail trouble("there is no light called \"$w\".${did_you_mean(w, MOODS)} Use ${list_of(MOODS)}, or settings like {\"mood\": \"night\", \"power\": 0.3}")
+    }
+    if !v.is_object() { fail trouble("\"light\" is ${list_of(MOODS)}, or settings like {\"turn\": 40, \"height\": 30, \"power\": 1, \"sky\": \"navy\"}") }
+    let l = now
+    if v.get_view("mood") is .Some(x) { l = read_light(x, now)? }
+    let names: [str; 9] = ["mood", "turn", "height", "power", "sun", "sky", "haze", "fill", "floor"]
+    if v is .Object { keys, .. } { for i in 0..keys.len() { let good = false; for w in names { if w == keys[i] { good = true } }; if !good { fail trouble("light has no \"${keys[i]}\".${did_you_mean(keys[i], names)} It has ${list_of(names)}") } } }
+    if v.get_view("turn") is .Some(x) { l.turn = num(x, "turn")? }
+    if v.get_view("height") is .Some(x) { l.height = std.f32.clamp(num(x, "height")?, 1.0, 90.0) }
+    if v.get_view("power") is .Some(x) { l.power = std.f32.max(0.0, num(x, "power")?) }
+    if v.get_view("sun") is .Some(x) { l.sun = read_color(x)? }
+    if v.get_view("sky") is .Some(x) { l.sky = read_color(x)?; if v.get_view("haze") is .None { l.haze = l.sky } }
+    if v.get_view("haze") is .Some(x) { l.haze = read_color(x)? }
+    if v.get_view("fill") is .Some(x) { l.fill = std.f32.max(0.0, num(x, "fill")?) }
+    if v.get_view("floor") is .Some(x) { l.floor = read_color(x)? }
+    l
+}
+
+pub fn put_clips(mut s: str, d: Doc) {
+    s.push("[")
+    for i in 0..d.clips.len() {
+        if i > 0 { s.push(",") }
+        s.push("[")
+        put_text(mut s, d.clips[i].name)
+        s.push(",")
+        put_num(mut s, d.clips[i].from)
+        s.push(",")
+        put_num(mut s, d.clips[i].to)
+        s.push("]")
+    }
+    s.push("]")
+}
+
+pub fn put_beats(mut s: str, d: Doc) {
+    s.push("[")
+    for i in 0..d.beats.len() {
+        if i > 0 { s.push(",") }
+        s.push("[")
+        put_text(mut s, d.beats[i].name)
+        s.push(",")
+        put_num(mut s, d.beats[i].t)
+        s.push("]")
+    }
+    s.push("]")
+}
+
+pub fn put_doc(mut s: str, d: Doc) {
+    s.push("{\"skit\":1,\"name\":")
+    put_text(mut s, d.name)
+    s.push(",\"next\":${d.next},\"length\":")
+    put_num(mut s, d.length)
+    s.push(",\"ground\":${d.ground}")
+    if d.light != (Light {}) { s.push(",\"light\":"); put_light(mut s, d.light) }
+    if d.clips.len() > 0 {
+        s.push(",\"clips\":")
+        put_clips(mut s, d)
+    }
+    if d.beats.len() > 0 {
+        s.push(",\"beats\":")
+        put_beats(mut s, d)
+    }
+    s.push(",\"objects\":[")
+    for i in 0..d.objects.len() {
+        s.push(if i > 0 { ",\n{" } else { "\n{" })
+        put_object(mut s, d.objects[i])
+        s.push("}")
+    }
+    s.push("\n]}")
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────────────────────
+
+pub const COLORS: str = "red 14829117 crimson 11808323 pink 16027569 orange 15960119 peach 16430479 yellow 16239944 gold 15180590 cream 16707794 tan 13935988 brown 9067067 chocolate 6109736 green 5943375 lime 10406725 mint 9691066 forest 3108674 olive 8489022 teal 2723212 cyan 6082016 sky 8965618 blue 3833820 navy 2241375 indigo 5000114 purple 8211376 violet 10911460 lavender 12890357 magenta 13778846 white 16315630 ivory 16181970 silver 12173516 gray 8620697 grey 8620697 charcoal 4474714 black 2500655 steel 9150648 stone 10263178 sand 15126427 wood 11039551 skin 15776141 rust 11554864 snow 15791354 grass 7649877 dirt 9267786 water 4888790 aliceblue 15792383 antiquewhite 16444375 aqua 65535 aquamarine 8388564 azure 15794175 beige 16119260 bisque 16770244 blanchedalmond 16772045 blueviolet 9055202 burlywood 14596231 cadetblue 6266528 chartreuse 8388352 coral 16744272 cornflowerblue 6591981 cornsilk 16775388 darkblue 139 darkcyan 35723 darkgoldenrod 12092939 darkgray 11119017 darkgrey 11119017 darkgreen 25600 darkkhaki 12433259 darkmagenta 9109643 darkolivegreen 5597999 darkorange 16747520 darkorchid 10040012 darkred 9109504 darksalmon 15308410 darkseagreen 9419919 darkslateblue 4734347 darkslategray 3100495 darkslategrey 3100495 darkturquoise 52945 darkviolet 9699539 deeppink 16716947 deepskyblue 49151 dimgray 6908265 dimgrey 6908265 dodgerblue 2003199 firebrick 11674146 floralwhite 16775920 forestgreen 2263842 fuchsia 16711935 gainsboro 14474460 ghostwhite 16316671 goldenrod 14329120 greenyellow 11403055 honeydew 15794160 hotpink 16738740 indianred 13458524 khaki 15787660 lavenderblush 16773365 lawngreen 8190976 lemonchiffon 16775885 lightblue 11393254 lightcoral 15761536 lightcyan 14745599 lightgoldenrodyellow 16448210 lightgreen 9498256 lightgray 13882323 lightgrey 13882323 lightpink 16758465 lightsalmon 16752762 lightseagreen 2142890 lightskyblue 8900346 lightslategray 7833753 lightslategrey 7833753 lightsteelblue 11584734 lightyellow 16777184 limegreen 3329330 linen 16445670 maroon 8388608 mediumaquamarine 6737322 mediumblue 205 mediumorchid 12211667 mediumpurple 9662683 mediumseagreen 3978097 mediumslateblue 8087790 mediumspringgreen 64154 mediumturquoise 4772300 mediumvioletred 13047173 midnightblue 1644912 mintcream 16121850 mistyrose 16770273 moccasin 16770229 navajowhite 16768685 oldlace 16643558 olivedrab 7048739 orangered 16729344 orchid 14315734 palegoldenrod 15657130 palegreen 10025880 paleturquoise 11529966 palevioletred 14381203 papayawhip 16773077 peachpuff 16767673 peru 13468991 plum 14524637 powderblue 11591910 rebeccapurple 6697881 rosybrown 12357519 royalblue 4286945 saddlebrown 9127187 salmon 16416882 sandybrown 16032864 seagreen 3050327 seashell 16774638 sienna 10506797 skyblue 8900331 slateblue 6970061 slategray 7372944 slategrey 7372944 springgreen 65407 steelblue 4620980 thistle 14204888 tomato 16737095 turquoise 4251856 wheat 16113331 whitesmoke 16119285 yellowgreen 10145074"
+
+pub fn color_named(w: str) -> Option<u32> {
+    let parts = COLORS.split(" ")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if parts[i] == w { return .Some((std.num.parse_u64(parts[i + 1]) ?? 0).to_u32()) }
+        i += 2
+    }
+    .None
+}
+
+@inline
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// How many letters differ between two words.
+pub fn misspelt(a: str, b: str) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    let row: Vec<u64> = []
+    for j in 0..m + 1 { row.push(j) }
+    for i in 0..n {
+        let diag = row[0]
+        row[0] = i + 1
+        for j in 0..m {
+            let same = low(a.byte(i)) == low(b.byte(j))
+            let best = std.num.min(diag + (if same { 0u64 } else { 1u64 }), std.num.min(row[j], row[j + 1]) + 1)
+            diag = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[m]
+}
+
+/// ` Did you mean "Cup"?`, or nothing when no choice is close.
+pub fn did_you_mean(w: str, choices: [str]) -> str {
+    let best: u64 = w.len() / 2 + 1
+    let pick: str = ""
+    for c in choices {
+        let d = misspelt(w, c)
+        if d < best { best = d; pick = c.clone() }
+    }
+    if pick == "" { "" } else { " Did you mean \"$pick\"?" }
+}
+
+pub fn list_of(words: [str]) -> str {
+    let s: str = ""
+    for i in 0..words.len() {
+        if i > 0 { s.push(", ") }
+        s.push(words[i])
+    }
+    s
+}
+
+priv fn trouble(msg: str) -> Trouble { Trouble { msg: msg.clone() } }
+
+priv fn num(v: std.json.Value, what: str) -> f32 fails { Trouble } {
+    let .Some(n) = v.as_f64() else { fail trouble("\"$what\" should be a number") }
+    let f = n.to_f32()
+    if !std.f32.is_finite(f) { fail trouble("\"$what\" is too large") }
+    f
+}
+
+priv fn vec(v: std.json.Value, what: str) -> math.Vec3 fails { Trouble } {
+    if v.is_number() {
+        let n = num(v, what)?
+        return v3(n, n, n)
+    }
+    if !v.is_array() || v.len() != 3 { fail trouble("\"$what\" should be three numbers, like [0, 1, 0]") }
+    let out = math.Vec3.ZERO
+    if v.at_view(0) is .Some(a) { out.x = num(a, what)? }
+    if v.at_view(1) is .Some(a) { out.y = num(a, what)? }
+    if v.at_view(2) is .Some(a) { out.z = num(a, what)? }
+    out
+}
+
+priv fn text(v: std.json.Value, what: str) -> str fails { Trouble } {
+    let .Some(s) = v.as_str() else { fail trouble("\"$what\" should be text") }
+    s
+}
+
+pub fn read_color(v: std.json.Value) -> u32 fails { Trouble } {
+    let s = text(v, "color")?
+    if s.starts_with("#") && (s.len() == 7 || s.len() == 4) {
+        let out: u32 = 0
+        let good = true
+        for i in 1..s.len() {
+            let c = low(s.byte(i))
+            let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 99 }
+            if d > 15 { good = false; break }
+            out = if s.len() == 4 { out * 256 + d * 17 } else { out * 16 + d }
+        }
+        if good { return out }
+    }
+    if color_named(s) is .Some(c) { return c }
+    let names: Vec<str> = []
+    let parts = COLORS.split(" ")
+    let i: u64 = 0
+    while i < parts.len() { names.push(parts[i].clone()); i += 2 }
+    fail trouble("I don't know the color \"$s\".${did_you_mean(s, names)} You can also use a code like \"#e2463d\"")
+}
+
+pub fn read_shape(s: str) -> u32 fails { Trouble } {
+    let w = if s == "cube" || s == "block" { "box" } else if s == "sphere" { "ball" } else if s == "capsule" { "pill" } else if s == "torus" { "ring" } else { s }
+    for i in 0..SHAPES.len() { if w == SHAPES[i] { return i.to_u32() } }
+    fail trouble("there is no shape called \"$s\".${did_you_mean(s, SHAPES)} The shapes are ${list_of(SHAPES)}")
+}
+
+/// A stock shape or one drawn from points.
+pub fn read_shape_any(s: str) -> u32 fails { Trouble } {
+    for i in 0..CRAFTED.len() { if s == CRAFTED[i] { return (SHAPES.len() + i).to_u32() } }
+    try { read_shape(s)? } catch { Trouble { msg } => fail trouble("$msg, and lathe, outline, sweep, mesh or clay for your own") }
+}
+
+/// Picks the recipe's fields out of a command and writes them as text, or "" if it has none.
+/// `more` puts the new steps after the ones already in `old`; otherwise fields replace their old selves.
+priv fn read_recipe(v: std.json.Value, old: str, more: bool) -> str fails { Trouble } {
+    let was: std.json.Value = try { std.json.Value.parse(if old == "" { "{}" } else { old })? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let out: str = "{"
+    for k in RECIPE {
+        let now = v.get_view(k)
+        let had = was.get_view(k)
+        if now is .None && had is .None { continue }
+        let part: str = ""
+        if k == "steps" {
+            if now is .Some(x) { if !x.is_array() { fail trouble("\"steps\" should be a list, like [{\"bevel\": 0.02}]") } }
+            let lists: [bool; 2] = [more || now is .None, true]
+            for turn in 0..2 {
+                if !lists[turn] { continue }
+                let src = if turn == 0 { had } else { now }
+                if src is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { if part != "" { part.push(",") }; part.push(y.to_owned().encode()) } } }
+            }
+            if part == "" { continue }
+            part = "[$part]"
+        } else {
+            if now is .Some(x) { part = x.to_owned().encode() } else if had is .Some(x) { part = x.to_owned().encode() }
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$k\":$part")
+    }
+    if out.len() == 1 { return "" }
+    out.push("}")
+    out
+}
+
+/// An object given by id (3 or "#3") or by name.
+pub fn find(d: Doc, v: std.json.Value) -> u32 fails { Trouble } {
+    if v.as_u64() is .Some(n) {
+        if n == 0 { return 0 }
+        if n>4294967295 { fail trouble("object ID $n is too large") }
+        if d.index(n.to_u32()) is .Some(_) { return n.to_u32() }
+        fail missing(n.to_u32())
+    }
+    let s = text(v, "object")?
+    for o in d.objects { if o.name == s { return o.id } }
+    if s.starts_with("#") {
+        let n = std.num.parse_u64(s[1..s.len()]) ?? 0
+        if n>4294967295 { fail trouble("object ID $n is too large") }
+        if d.index(n.to_u32()) is .Some(_) { return n.to_u32() }
+    }
+    let names: Vec<str> = []
+    for o in d.objects { names.push(o.name.clone()) }
+    let hint = did_you_mean(s, names)
+    if hint == "" && names.len() > 0 && names.len() < 13 { hint = " The scene has ${list_of(names)}" }
+    fail trouble("there is no object called \"$s\".$hint")
+}
+
+/// The object a command is about.
+priv fn subject(d: Doc, v: std.json.Value) -> u32 fails { Trouble } {
+    for k in ["id", "object", "target"] {
+        if v.get_view(k) is .Some(x) {
+            let id = find(d, x)?
+            if id != 0 { return id }
+        }
+    }
+    fail trouble("say which object with \"object\": a name or an id")
+}
+
+priv fn read_ease(v: std.json.Value) -> Ease fails { Trouble } {
+    let s = text(v, "ease")?
+    let .Some(e) = Ease.named(s) else { fail trouble("I don't know the ease \"$s\".${did_you_mean(s, EASES)} Use one of ${list_of(EASES)}") }
+    e
+}
+
+priv const RECIPE: [str; 15] = ["blobs", "blend", "detail", "profile", "outline", "depth", "path", "thick", "thick_end", "points", "faces", "sides", "curve", "steps", "note"]
+
+priv const KNOWN: [str; 79] = [
+    "tangent", "start_rate", "end_rate",
+    "preserve_outside",
+    "decor", "carry", "reach_time", "skin", "light", "reach", "bend", "roll", "end", "op", "id", "object", "target", "name", "kind", "shape", "parent", "pos", "at", "turn", "scale", "size", "center",
+    "origin", "color", "rough", "metal", "glow", "fov", "hidden", "tracks", "pins", "by", "turn_by", "twist", "about", "on",
+    "left_of", "right_of", "in_front_of", "behind", "above", "below", "next_to", "gap", "look_at", "time", "value", "channel",
+    "ease", "length", "ground", "next", "put", "gone", "space", "from", "to", "pin", "limb", "lift", "feet", "body", "steps",
+    "times", "later", "stretch", "other", "pos.x", "pos.y", "pos.z", "turn.x", "turn.y", "turn.z", "scale.x",
+]
+
+/// A field that would be silently ignored is worse than an error, so each op names the ones it reads.
+priv fn idle(op: str, k: str) fails { Trouble } {
+    if k == "op" || k == "id" || k == "object" || k == "target" || k == "note" { return }
+    if k == "tangent" && op != "key" { fail trouble("tangent belongs on a key") }
+    if (k == "start_rate" || k == "end_rate") && op != "spline" { fail trouble("start_rate and end_rate belong on a spline") }
+    let takes: str = if op == "key" {
+        "time ease tangent channel value pos at by turn turn_by twist about scale fov glow look_at space on above below left_of right_of in_front_of behind next_to gap pos.x pos.y pos.z turn.x turn.y turn.z scale.x scale.y scale.z from to"
+    } else if op == "spline" { "channel from to start_rate end_rate"
+    } else if op == "settle" { "on from to preserve_outside"
+    } else if op == "unkey" { "channel time from to" } else if op == "pin" { "from to at on turn lift roll limb pin" } else if op == "unpin" { "from to" } else if op == "walk" {
+        "feet from to steps lift body end"
+    } else if op == "repeat" { "from to times by" } else if op == "shift" { "from to later stretch" } else if op == "mirror" { "other later" } else if op == "delete" { "" } else if op == "scene" {
+        "name length ground light"
+    } else if op == "clip" { "name from to" } else if op == "beat" { "name time carry" } else { return }
+    for w in takes.split(" ") { if w == k { return } }
+    fail trouble("\"$k\" does nothing in \"$op\". It takes ${if takes == "" { "just the object" } else { list_of(takes.split(" ")) }}")
+}
+
+priv fn known(k: str) -> bool {
+    if k == "material" || k == "scale.y" || k == "scale.z" { return true }
+    for w in KNOWN { if w == k { return true } }
+    for w in RECIPE { if w == k { return true } }
+    false
+}
+
+/// Reads a whole object, as saved or as written in an "add".
+/// `raw` trusts the parent id as written, because the parent may come later in a file.
+pub fn read_object(d: Doc, v: std.json.Value, raw: bool) -> Object fails { Trouble } {
+    let o = Object { id: 0, name: "", tracks: [], pins: [] }
+    let kind: str = if v.get_view("kind") is .Some(k) { text(k, "kind")? } else { "shape" }
+    let shape: str = if v.get_view("shape") is .Some(k) { text(k, "shape")? } else { "" }
+    if kind == "group" || shape == "group" || shape == "empty" { o.kind = .Group } else if kind == "camera" || shape == "camera" { o.kind = .Camera } else if kind == "lamp" || shape == "lamp" {
+        o.kind = .Lamp
+        o.glow = 1.0
+        o.color = 0xffe0b0
+    } else {
+        let drawn = if v.get_view("profile") is .Some(_) { "lathe" } else if v.get_view("outline") is .Some(_) { "outline" } else if v.get_view("path") is .Some(_) { "sweep" } else if v.get_view("points") is .Some(_) { "mesh" } else if v.get_view("blobs") is .Some(_) { "clay" } else { "box" }
+        o.shape = read_shape_any(if shape != "" { shape } else if kind != "shape" { kind } else { drawn })?
+        o.made = read_recipe(v, "", false)?
+    }
+    if v.get_view("id") is .Some(x) { o.id = (x.as_u64() ?? 0).to_u32() }
+    if v.get_view("name") is .Some(x) { o.name = text(x, "name")? }
+    if o.name == "" {
+        o.name = if o.kind == .Group { "Group" } else if o.kind == .Camera { "Camera" } else if o.kind == .Lamp { "Lamp" } else if o.shape < SHAPES.len().to_u32() { TITLES[o.shape.to_u64()].clone() } else { "Part" }
+    }
+    if v.get_view("parent") is .Some(x) { o.parent = if raw { (x.as_u64() ?? 0).to_u32() } else { find(d, x)? } }
+    for k in ["pos", "at"] { if v.get_view(k) is .Some(x) { let unused: [bool; 11] = [false; 11]; axes(x, "pos", 0.0, mut o.pos, mut unused, 0)? } }
+    if v.get_view("turn") is .Some(x) { o.turn = vec(x, "turn")? }
+    if v.get_view("scale") is .Some(x) { o.scale = vec(x, "scale")? }
+    if o.kind == .Shape && o.shape >= SHAPES.len().to_u32() { o.measure_points()? }
+    if v.get_view("size") is .Some(x) { o.size = vec(x, "size")? }
+    if v.get_view("center") is .Some(x) { o.center = vec(x, "center")? }
+    if v.get_view("origin") is .Some(x) { o.center = read_origin(text(x, "origin")?, o.size)? }
+    if v.get_view("material") is .Some(x) {
+        if o.kind != .Shape { fail trouble("material needs a shape") }
+        let (color,rough,metal) = finish_preset(text(x,"material")?)?
+        o.color = color
+        o.rough = rough
+        o.metal = metal
+    }
+    if v.get_view("color") is .Some(x) { o.color = read_color(x)? }
+    if v.get_view("rough") is .Some(x) { o.rough = num(x, "rough")? }
+    if v.get_view("metal") is .Some(x) { o.metal = num(x, "metal")? }
+    if v.get_view("glow") is .Some(x) { o.glow = num(x, "glow")? }
+    if v.get_view("fov") is .Some(x) { o.fov = num(x, "fov")? }
+    if v.get_view("hidden") is .Some(x) { o.hidden = x.as_bool() ?? false }
+    if v.get_view("decor") is .Some(x) { o.decor = x.as_bool() ?? false }
+    if v.get_view("reach") is .Some(x) { o.reach = if raw { (x.as_u64() ?? 0).to_u32() } else if x.is_null() { 0 } else { find(d, x)? } }
+    if v.get_view("reach_time") is .Some(x) { o.while_ = read_window(x)? }
+    if v.get_view("bend") is .Some(x) { o.bend = read_bend(x)? }
+    if v.get_view("skin") is .Some(x) { o.skin = read_skin(d, x, raw)? }
+    if v.get_view("tracks") is .Some(tr) {
+        for ch in 0..CHANNELS.len() {
+            if tr.get_view(CHANNELS[ch]) is .Some(list) {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(k) {
+                        let key = Key { t: 0.0, v: 0.0 }
+                        if k.at_view(0) is .Some(x) { key.t = num(x, "time")? }
+                        if k.at_view(1) is .Some(x) { key.v = num(x, "value")? }
+                        if k.at_view(2) is .Some(x) { key.ease = read_ease(x)? }
+                        if k.at_view(3) is .Some(x) { key.tangent = .Some(num(x, "tangent")?) }
+                        o.set_key(ch.to_u8(), key)
+                    }
+                }
+            }
+        }
+    }
+    if v.get_view("pins") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { o.pins.push(read_pin(x)?) } } }
+    check_size(o.size)?
+    // A file is baked once it is all read, so that repeats are only worked out once.
+    if !raw { o.bake()? }
+    o
+}
+
+priv fn check_size(s: math.Vec3) fails { Trouble } {
+    if s.x <= 0.0 || s.y <= 0.0 || s.z <= 0.0 { fail trouble("every number in \"size\" must be above 0") }
+}
+
+priv fn put_ids(mut s: str, v: [u32]) {
+    s.push("[")
+    for i in 0..v.len() { if i > 0 { s.push(",") }; s.push("${v[i]}") }
+    s.push("]")
+}
+
+/// [from, to] or [from, to, blend]: when a limb reaches, and how long it takes to begin and let go.
+priv fn read_window(v: std.json.Value) -> math.Vec3 fails { Trouble } {
+    if v.is_null() { return Object { id: 0, name: "", tracks: [], pins: [] }.while_ }
+    if !v.is_array() || v.len() < 2 || v.len() > 3 { fail trouble("\"reach_time\" is [from, to] in seconds, or [from, to, blend]") }
+    let w = v3(0.0, 0.0, 0.15)
+    if v.at_view(0) is .Some(x) { w.x = num(x, "reach_time")? }
+    if v.at_view(1) is .Some(x) { w.y = num(x, "reach_time")? }
+    if v.at_view(2) is .Some(x) { w.z = std.f32.max(0.0, num(x, "reach_time")?) }
+    if w.y <= w.x { fail trouble("\"reach_time\" should end after it starts") }
+    w
+}
+
+/// The joints of a skin: a list, or one group, which means it and every group inside it.
+priv fn read_skin(d: Doc, v: std.json.Value, raw: bool) -> Vec<u32> fails { Trouble } {
+    let out: Vec<u32> = []
+    if v.is_null() { return out }
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { let id = if raw { (x.as_u64() ?? 0).to_u32() } else { find(d, x)? }; if id != 0 && !out.contains(id) { out.push(id) } } }
+    } else {
+        let id = find(d, v)?
+        out.push(id)
+        for x in d.below(id) { if d.index(x) is .Some(k) { if d.objects[k].kind == .Group { out.push(x) } } }
+    }
+    if out.len() > MOST_JOINTS { fail trouble("a skin can use up to $MOST_JOINTS joints; this has ${out.len()}. Name just the ones that bend") }
+    if !raw { for x in out { if d.index(x) is .Some(k) { if d.objects[k].kind == .Shape { fail trouble("\"${d.objects[k].name}\" is a shape. Joints are groups") } } } }
+    out
+}
+
+/// Which way a knee or elbow points: "front", "back", "left", "right", "auto" or a direction.
+priv fn read_bend(v: std.json.Value) -> math.Vec3 fails { Trouble } {
+    if v.is_array() { return unit(vec(v, "bend")?) }
+    let w = text(v, "bend")?
+    if w == "auto" { return math.Vec3.ZERO }
+    if w == "front" { return math.Vec3.Z }
+    if w == "back" { return math.Vec3.Z.neg() }
+    if w == "right" { return math.Vec3.X }
+    if w == "left" { return math.Vec3.X.neg() }
+    fail trouble("\"bend\" is front, back, left, right, auto or a direction like [0, 0, 1]")
+}
+
+/// Where the pivot sits on the shape: "bottom" puts it under the shape's feet.
+priv fn read_origin(w: str, size: math.Vec3) -> math.Vec3 fails { Trouble } {
+    if w == "center" { return math.Vec3.ZERO }
+    if w == "bottom" { return v3(0.0, size.y * 0.5, 0.0) }
+    if w == "top" { return v3(0.0, -size.y * 0.5, 0.0) }
+    if w == "left" { return v3(size.x * 0.5, 0.0, 0.0) }
+    if w == "right" { return v3(-size.x * 0.5, 0.0, 0.0) }
+    if w == "front" { return v3(0.0, 0.0, -size.z * 0.5) }
+    if w == "back" { return v3(0.0, 0.0, size.z * 0.5) }
+    fail trouble("\"origin\" should be center, bottom, top, left, right, front or back")
+}
+
+/// Turns one JSON command into typed ones, working out names and words like "on" against the
+/// scene as it stands.
+pub fn read_cmd(d: Doc, raw: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let v = clocked(d, raw)?
+    if !v.is_object() { fail trouble("a command is an object like {\"op\": \"add\", \"shape\": \"box\"}") }
+    let op: str = if v.get_view("op") is .Some(x) { text(x, "op")? } else { "" }
+    if op == "cabinet" { return cabinet(d,v)? }
+    if op == "floor" { return floor_boards(d,v)? }
+    if op == "burst" { return burst(d,v)? }
+    if op != "add" && op != "edit" && v.get_view("material") is .Some(_) { fail trouble("material goes with add or edit") }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if !known(k) { fail trouble("I don't know the field \"$k\".${did_you_mean(k, KNOWN)}") }
+        }
+    }
+    if v is .Object { keys, .. } { for i in 0..keys.len() { idle(op, keys[i])? } }
+    let out: Vec<Cmd> = []
+    if op == "add" {
+        let o = read_object(d, v, false)?
+        let where_ = place(d, v, o, o.pos, 0.0)?
+        if where_ is .Some(p) { o.pos = p }
+        if v.get_view("look_at") is .Some(x) { o.turn = aim(d, x, o, o.pos, 0.0)? }
+        out.push(Cmd.Add(move o))
+        return out
+    }
+    if op == "scene" {
+        let name: Option<str> = .None
+        let length: Option<f32> = .None
+        let ground: Option<bool> = .None
+        if v.get_view("name") is .Some(x) { name = .Some(text(x, "name")?) }
+        if v.get_view("length") is .Some(x) { length = .Some(num(x, "length")?) }
+        if v.get_view("ground") is .Some(x) { ground = x.as_bool() }
+        let light: Option<Light> = .None
+        if v.get_view("light") is .Some(x) { light = .Some(read_light(x, d.light)?) }
+        out.push(Cmd.Scene { name: move name, length, ground, light })
+        return out
+    }
+    if op == "clip" {
+        let .Some(x) = v.get_view("name") else { fail trouble("a clip needs a \"name\", like \"walk\"") }
+        let from: f32 = if v.get_view("from") is .Some(y) { num(y, "from")? } else { 0.0 }
+        let to: f32 = if v.get_view("to") is .Some(y) { num(y, "to")? } else { d.length }
+        out.push(Cmd.Clip { name: text(x, "name")?, from, to })
+        return out
+    }
+    if op == "beat" {
+        let .Some(x) = v.get_view("name") else { fail trouble("a beat needs a \"name\", like \"face lands\"") }
+        let name = text(x, "name")?
+        if name.contains("+") || (try std.num.parse_f64(name)).ok() is .Some(_) { fail trouble("a beat's name can't be a number or hold a +") }
+        let t: f32 = if v.get_view("time") is .Some(y) { if y.is_null() { -1.0 } else { num(y, "time")? } } else { fail trouble("say when with \"time\"; null removes the beat") }
+        let carry = if v.get_view("carry") is .Some(y) { y.as_bool() ?? true } else { true }
+        for i in 0..d.beats.len() { if d.beats[i].name == name && t >= 0.0 && carry { retime(d, i, t, mut out)? } }
+        out.push(Cmd.Beat { name, t })
+        return out
+    }
+    if op == "restore" {
+        let put: Vec<Object> = []
+        let gone: Vec<u32> = []
+        let next: u32 = 1
+        if v.get_view("next") is .Some(x) { next = (x.as_u64() ?? 1).to_u32() }
+        if v.get_view("put") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { put.push(read_saved(x)?) } } }
+        if v.get_view("gone") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { gone.push((x.as_u64() ?? 0).to_u32()) } } }
+        out.push(Cmd.Restore { next, put: move put, gone: move gone })
+        return out
+    }
+    let on_object: [str; 15] = ["edit", "spline", "settle", "model", "key", "unkey", "delete", "move", "copy", "pin", "unpin", "walk", "repeat", "shift", "mirror"]
+    let fits = false
+    for w in on_object { if w == op { fits = true } }
+    if !fits {
+        let ops: [str; 20] = ["perform", "spline", "settle", "beat", "add", "edit", "model", "move", "copy", "key", "unkey", "pin", "unpin", "walk", "repeat", "shift", "mirror", "delete", "scene", "clip"]
+        fail trouble(if op == "" { "every command needs an \"op\": ${list_of(ops)}" } else { "there is no op \"$op\".${did_you_mean(op, ops)} The ops are ${list_of(ops)}" })
+    }
+    let id = subject(d, v)?
+    let .Some(at) = d.index(id) else { fail missing(id) }
+    if op == "settle" { return read_settle(d, at, v)? }
+    if op == "spline" { return read_spline(d.objects[at], v)? }
+    if v.get_view("tangent") is .Some(_) && (op != "key" || v.get_view("time") is .None) {
+        fail trouble("give tangent on a key with a time")
+    }
+    if op == "delete" {
+        out.push(Cmd.Delete { id })
+        return out
+    }
+    if op == "copy" {
+        copy_tree(d, id, v, mut out)?
+        return out
+    }
+    if op == "pin" || op == "unpin" || op == "walk" || op == "repeat" || op == "shift" || op == "mirror" {
+        read_motion(d, op, id, at, v, mut out)?
+        return out
+    }
+    if op == "unkey" && (v.get_view("from") is .Some(_) || v.get_view("to") is .Some(_)) {
+        let lo: f32 = if v.get_view("from") is .Some(x) { num(x, "from")? } else { 0.0 }
+        let hi: f32 = if v.get_view("to") is .Some(x) { num(x, "to")? } else { 1.0e9 }
+        for ch in read_channels(v)? {
+            for k in d.objects[at].tracks { if k.ch == ch { for q in k.keys { if q.t >= lo - 0.0005 && q.t <= hi + 0.0005 { out.push(Cmd.Unkey { id, ch, t: q.t }) } } } }
+        }
+        return out
+    }
+    if op == "unkey" {
+        let t: f32 = if v.get_view("time") is .Some(x) { num(x, "time")? } else { -1.0 }
+        for ch in read_channels(v)? {
+            // Asking for "pos" clears whichever of x, y and z have keys.
+            let has = false
+            for k in d.objects[at].tracks { if k.ch == ch { has = true } }
+            if has && t >= 0.0 {
+                has = false
+                for k in d.objects[at].tracks { if k.ch == ch { for q in k.keys { if std.f32.abs(q.t - t) <= 0.0005 { has = true } } } }
+            }
+            if has { out.push(Cmd.Unkey { id, ch, t }) }
+        }
+        return out
+    }
+    // Eyes and cameras that follow something: a turn ten times a second.
+    if op == "key" && v.get_view("look_at") is .Some(goal) && v.get_view("time") is .None && v.get_view("from") is .Some(x) {
+        let from = num(x, "from")?
+        let to: f32 = if v.get_view("to") is .Some(y) { num(y, "to")? } else { d.length }
+        if to <= from { fail trouble("\"to\" must be later than \"from\"") }
+        for k in d.objects[at].tracks { if k.ch >= 3 && k.ch < 6 { for q in k.keys { if q.t > from + 0.0005 && q.t < to - 0.0005 { out.push(Cmd.Unkey { id, ch: k.ch, t: q.t }) } } } }
+        let n = std.f32.max(1.0, std.f32.round((to - from) * 10.0)).to_u32()
+        let last = d.objects[at].pose(from).turn
+        for i in 0..n + 1 {
+            let t = from + (to - from) * i.to_f32() / n.to_f32()
+            last = near_turn(aim(d, goal, d.objects[at], d.objects[at].pose(t).pos, t)?, last)
+            out.push(Cmd.Key { id, ch: 3, key: Key { t, v: last.x } })
+            out.push(Cmd.Key { id, ch: 4, key: Key { t, v: last.y } })
+        }
+        return out
+    }
+    if op == "key" {
+        let .Some(tv) = v.get_view("time") else { fail trouble("a key needs a \"time\" in seconds") }
+        let t = num(tv, "time")?
+        let ease: Ease = if v.get_view("ease") is .Some(x) { read_ease(x)? } else { .Smooth }
+        let tangent: Option<f32> = if v.get_view("tangent") is .Some(x) { .Some(num(x, "tangent")?) } else { .None }
+        if v.get_view("channel") is .Some(c) {
+            let name = text(c, "channel")?
+            let ch: i32 = -1
+            for i in 0..CHANNELS.len() { if CHANNELS[i] == name { ch = i.to_i32() } }
+            if ch >= 0 {
+                let .Some(x) = v.get_view("value") else { fail trouble("a key on \"$name\" needs a \"value\"") }
+                out.push(Cmd.Key { id, ch: ch.to_u8(), key: Key { t, v: num(x, "value")?, ease, tangent } })
+                return out
+            }
+            if name != "pos" && name != "turn" && name != "scale" {
+                fail trouble("there is no channel \"$name\".${did_you_mean(name, CHANNELS)} The channels are ${list_of(CHANNELS)}")
+            }
+        }
+        for bad in ["color", "rough", "metal", "size", "center", "origin", "hidden", "parent", "name", "shape"] {
+            if v.get_view(bad) is .Some(_) { fail trouble("\"$bad\" can't be animated yet. What can: ${list_of(CHANNELS)}") }
+        }
+        // With values given, key those. With none, key where the object is at that moment.
+        let now = d.objects[at].pose(t)
+        let set: [bool; 11] = [false; 11]
+        let p = now
+        let camera = d.objects[at].kind == .Camera
+        for k in ["pos", "at"] { if v.get_view(k) is .Some(x) { axes(x, "pos", 0.0, mut p.pos, mut set, 0)? } }
+        if v.get_view("by") is .Some(x) {
+            let step = math.Vec3.ZERO
+            axes(x, "by", 0.0, mut step, mut set, 0)?
+            p.pos = now.pos.add(shift(d, d.objects[at], v, step, t))
+        }
+        if place(d, v, d.objects[at], now.pos, t)? is .Some(w) { p.pos = w; mark(mut set, 0) }
+        if v.get_view("turn") is .Some(x) { axes(x, "turn", 0.0, mut p.turn, mut set, 3)? }
+        if v.get_view("look_at") is .Some(x) { p.turn = near_turn(aim(d, x, d.objects[at], p.pos, t)?, now.turn); mark(mut set, 3) }
+        if turned(d, d.objects[at], v, now, t)? is .Some(q) {
+            p.turn = q.turn
+            mark(mut set, 3)
+            if v.get_view("about") is .Some(_) { p.pos = q.pos; mark(mut set, 0) }
+        }
+        if v.get_view("scale") is .Some(x) { axes(x, "scale", 1.0, mut p.scale, mut set, 6)? }
+        if v.get_view("fov") is .Some(x) {
+            if !camera { fail trouble("only a camera has \"fov\"") }
+            p.fov = num(x, "fov")?
+            set[9] = true
+        }
+        if v.get_view("glow") is .Some(x) { p.glow = num(x, "glow")?; set[10] = true }
+        let vals: [f32; 11] = [p.pos.x, p.pos.y, p.pos.z, p.turn.x, p.turn.y, p.turn.z, p.scale.x, p.scale.y, p.scale.z, p.fov, p.glow]
+        for c in 0..9 { if v.get_view(CHANNELS[c]) is .Some(x) { vals[c] = num(x, CHANNELS[c])?; set[c] = true } }
+        let any = false
+        for f in set { if f { any = true } }
+        if !any { for c in 0..6 { set[c] = true } }
+        for c in 0..11 { if set[c] { out.push(Cmd.Key { id, ch: c.to_u8(), key: Key { t, v: vals[c], ease, tangent } }) } }
+        return out
+    }
+    // edit and move
+    let p = Patch {}
+    let o = d.objects[at].clone()
+    if v.get_view("name") is .Some(x) { p.name = .Some(text(x, "name")?) }
+    if v.get_view("parent") is .Some(x) { p.parent = .Some(if x.is_null() { 0 } else { find(d, x)? }) }
+    if v.get_view("shape") is .Some(x) { p.shape = .Some(read_shape_any(text(x, "shape")?)?) }
+    let recipe = false
+    for k in RECIPE { if v.get_view(k) is .Some(_) { recipe = true } }
+    if recipe && op != "walk" {
+        if o.kind != .Shape { fail trouble("\"${o.name}\" is a ${if o.kind == .Group { "group" } else if o.kind == .Lamp { "lamp" } else { "camera" }}, so it has no surface to work on") }
+        let made = read_recipe(v, o.made, op == "model")?
+        if p.shape is .Some(x) { o.shape = x }
+        // New points come with a new size and middle of their own.
+        if o.shape >= SHAPES.len().to_u32() && (v.get_view("profile") is .Some(_) || v.get_view("outline") is .Some(_) || v.get_view("depth") is .Some(_) || v.get_view("path") is .Some(_) || v.get_view("points") is .Some(_) || v.get_view("blobs") is .Some(_) || v.get_view("blend") is .Some(_)) {
+            o.made = made.clone()
+            o.measure_points()?
+            p.size = .Some(o.size)
+            p.center = .Some(o.center)
+        }
+        p.made = .Some(move made)
+    }
+    if v.get_view("size") is .Some(x) {
+        let s = vec(x, "size")?
+        check_size(s)?
+        p.size = .Some(s)
+        // Keep the pivot on the same spot of the shape as it is resized.
+        o.center = v3(o.center.x * s.x / o.size.x, o.center.y * s.y / o.size.y, o.center.z * s.z / o.size.z)
+        if o.center != d.objects[at].center && v.get_view("center") is .None { p.center = .Some(o.center) }
+        o.size = s
+    }
+    if v.get_view("center") is .Some(x) { p.center = .Some(vec(x, "center")?) }
+    if v.get_view("origin") is .Some(x) { p.center = .Some(read_origin(text(x, "origin")?, o.size)?) }
+    if p.center is .Some(c) { o.center = c }
+    let none: [bool; 11] = [false; 11]
+    for k in ["pos", "at"] { if v.get_view(k) is .Some(x) { axes(x, "pos", 0.0, mut o.pos, mut none, 0)?; p.pos = .Some(o.pos) } }
+    if v.get_view("by") is .Some(x) {
+        // Something that moves takes its whole path along.
+        let step = shift(d, o, v, vec(x, "by")?, 0.0)
+        o.pos = o.pos.add(step)
+        let rest = o.pos
+        for tr in d.objects[at].tracks {
+            if tr.ch > 2 { continue }
+            let more: f32 = if tr.ch == 0 { step.x } else if tr.ch == 1 { step.y } else { step.z }
+            if tr.ch == 0 { rest.x = d.objects[at].pos.x } else if tr.ch == 1 { rest.y = d.objects[at].pos.y } else { rest.z = d.objects[at].pos.z }
+            if more != 0.0 { for q in tr.keys { out.push(Cmd.Key { id, ch: tr.ch, key: Key { t: q.t, v: q.v + more, ease: q.ease, tangent: q.tangent } }) } }
+        }
+        p.pos = .Some(rest)
+    }
+    if place(d, v, o, o.pos, 0.0)? is .Some(w) { o.pos = w; p.pos = .Some(w) }
+    if v.get_view("turn") is .Some(x) { axes(x, "turn", 0.0, mut o.turn, mut none, 3)?; p.turn = .Some(o.turn) }
+    if turned(d, o, v, Pose { pos: o.pos, turn: o.turn, scale: o.scale, fov: o.fov, glow: o.glow }, 0.0)? is .Some(q) {
+        p.turn = .Some(q.turn)
+        if v.get_view("about") is .Some(_) { p.pos = .Some(q.pos) }
+    }
+    for c in 0..9 {
+        if v.get_view(CHANNELS[c]) is .Some(x) {
+            let n = num(x, CHANNELS[c])?
+            match c {
+                0 => { o.pos.x = n; p.pos = .Some(o.pos) }
+                1 => { o.pos.y = n; p.pos = .Some(o.pos) }
+                2 => { o.pos.z = n; p.pos = .Some(o.pos) }
+                3 => { o.turn.x = n; p.turn = .Some(o.turn) }
+                4 => { o.turn.y = n; p.turn = .Some(o.turn) }
+                5 => { o.turn.z = n; p.turn = .Some(o.turn) }
+                6 => { o.scale.x = n; p.scale = .Some(o.scale) }
+                7 => { o.scale.y = n; p.scale = .Some(o.scale) }
+                _ => { o.scale.z = n; p.scale = .Some(o.scale) }
+            }
+        }
+    }
+    if v.get_view("look_at") is .Some(x) { p.turn = .Some(aim(d, x, o, o.pos, 0.0)?) }
+    if v.get_view("scale") is .Some(x) { p.scale = .Some(vec(x, "scale")?) }
+    if v.get_view("material") is .Some(x) {
+        if o.kind != .Shape { fail trouble("material needs a shape") }
+        let (color,rough,metal) = finish_preset(text(x,"material")?)?
+        p.color = .Some(color)
+        p.rough = .Some(rough)
+        p.metal = .Some(metal)
+    }
+    if v.get_view("color") is .Some(x) { p.color = .Some(read_color(x)?) }
+    if v.get_view("rough") is .Some(x) { p.rough = .Some(num(x, "rough")?) }
+    if v.get_view("metal") is .Some(x) { p.metal = .Some(num(x, "metal")?) }
+    if v.get_view("glow") is .Some(x) { p.glow = .Some(num(x, "glow")?) }
+    if v.get_view("fov") is .Some(x) { p.fov = .Some(num(x, "fov")?) }
+    if v.get_view("hidden") is .Some(x) { p.hidden = x.as_bool() }
+    if v.get_view("decor") is .Some(x) { p.decor = x.as_bool() }
+    if v.get_view("reach") is .Some(x) { p.reach = .Some(if x.is_null() { 0 } else { find(d, x)? }) }
+    if v.get_view("reach_time") is .Some(x) { p.while_ = .Some(read_window(x)?) }
+    if v.get_view("bend") is .Some(x) { p.bend = .Some(read_bend(x)?) }
+    if v.get_view("skin") is .Some(x) { p.skin = .Some(read_skin(d, x, false)?) }
+    if p == (Patch {}) { fail trouble("nothing to change: give at least one field, like \"pos\" or \"color\"") }
+    stuck(d.objects[at], p)?
+    out.push(Cmd.Edit { id, patch: move p })
+    out
+}
+
+/// "by" is measured in the parent's space, unless "space" is "world".
+priv fn shift(d: Doc, o: Object, v: std.json.Value, by: math.Vec3, t: f32) -> math.Vec3 {
+    if o.parent == 0 { return by }
+    if v.get_view("space") is .Some(x) { if (x.as_str() ?? "") != "world" { return by } } else { return by }
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    if d.index(o.parent) is .Some(i) { w[i].inverse().transform_vector3(by) } else { by }
+}
+
+/// Reads [x, y, z], where null leaves an axis alone.
+priv fn axes(v: std.json.Value, what: str, usual: f32, mut to: math.Vec3, mut set: [bool; 11], first: u64) fails { Trouble } {
+    if v.is_number() {
+        let n = num(v, what)?
+        to = v3(n, n, n)
+        mark(mut set, first)
+        return
+    }
+    if !v.is_array() || v.len() != 3 { fail trouble("\"$what\" should be three numbers, like [0, 1, 0]. Use null for an axis to leave alone") }
+    if v.at_view(0) is .Some(x) { if !x.is_null() { to.x = num(x, what)?; set[first] = true } }
+    if v.at_view(1) is .Some(x) { if !x.is_null() { to.y = num(x, what)?; set[first + 1] = true } }
+    if v.at_view(2) is .Some(x) { if !x.is_null() { to.z = num(x, what)?; set[first + 2] = true } }
+}
+priv fn mark(mut set: [bool; 11], first: u64) { for i in 0..3 { set[first + i] = true } }
+
+/// "turn_by" adds to the turn, "twist" turns about the object's own axes, and "about" makes either
+/// one swing round a point or an object.
+priv fn turned(d: Doc, o: Object, v: std.json.Value, now: Pose, t: f32) -> Option<Pose> fails { Trouble } {
+    let p = now
+    if v.get_view("about") is .Some(x) {
+        let by = if v.get_view("turn_by") is .Some(y) { vec(y, "turn_by")? } else { fail trouble("\"about\" goes with \"turn_by\"") }
+        let c = if x.is_array() { vec(x, "about")? } else {
+            let w: Vec<math.Transform> = []
+            d.worlds(t, mut w)
+            let id = find(d, x)?
+            if d.index(id) is .Some(i) { w[i].translation } else { fail missing(id) }
+        }
+        if o.parent != 0 {
+            let w: Vec<math.Transform> = []
+            d.worlds(t, mut w)
+            if d.index(o.parent) is .Some(i) { c = w[i].inverse().transform_point3(c) }
+        }
+        let q = turn_quat(by)
+        p.pos = c.add(q.mul_vec3(now.pos.sub(c)))
+        p.turn = near_turn(quat_turn(q.mul(turn_quat(now.turn))), now.turn)
+        return .Some(p)
+    }
+    if v.get_view("twist") is .Some(x) {
+        p.turn = near_turn(quat_turn(turn_quat(now.turn).mul(turn_quat(vec(x, "twist")?))), now.turn)
+        return .Some(p)
+    }
+    if v.get_view("turn_by") is .Some(x) {
+        p.turn = now.turn.add(vec(x, "turn_by")?)
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn read_channels(v: std.json.Value) -> Vec<u8> fails { Trouble } {
+    let out: Vec<u8> = []
+    let .Some(c) = v.get_view("channel") else {
+        for i in 0..CHANNELS.len() { out.push(i.to_u8()) }
+        return out
+    }
+    let name = text(c, "channel")?
+    for i in 0..CHANNELS.len() { if CHANNELS[i] == name || CHANNELS[i].starts_with("$name.") { out.push(i.to_u8()) } }
+    if out.len() == 0 { fail trouble("there is no channel \"$name\".${did_you_mean(name, CHANNELS)}") }
+    out
+}
+
+/// Copies an object with everything inside it.
+priv fn copy_tree(d: Doc, id: u32, v: std.json.Value, mut out: Vec<Cmd>) fails { Trouble } {
+    let all: Vec<u32> = [id]
+    for x in d.below(id) { all.push(x) }
+    let fresh = d.next
+    for i in 0..all.len() {
+        let .Some(at) = d.index(all[i]) else { continue }
+        let o = d.objects[at].clone()
+        o.id = fresh + i.to_u32()
+        for j in 0..all.len() { if i > 0 && all[j] == o.parent { o.parent = fresh + j.to_u32(); break } }
+        if i == 0 {
+            if v.get_view("name") is .Some(x) { o.name = text(x, "name")? }
+            let old = o.pos
+            for k in ["pos", "at"] { if v.get_view(k) is .Some(x) { o.pos = vec(x, "pos")? } }
+            if v.get_view("by") is .Some(x) { o.pos = o.pos.add(vec(x, "by")?) }
+            if place(d, v, o, o.pos, 0.0)? is .Some(w) { o.pos = w }
+            let shift = o.pos.sub(old)
+            for t in mut o.tracks {
+                let s: f32 = if t.ch == 0 { shift.x } else if t.ch == 1 { shift.y } else if t.ch == 2 { shift.z } else { 0.0 }
+                for k in mut t.keys { k.v += s }
+            }
+        }
+        // A copied limb reaches for the copied goal.
+        for j in 0..all.len() { if all[j] == o.reach { o.reach = fresh + j.to_u32(); break } }
+        for q in 0..o.skin.len() { for j in 0..all.len() { if all[j] == o.skin[q] { o.skin[q] = fresh + j.to_u32(); break } } }
+        out.push(Cmd.Add(move o))
+    }
+}
+
+/// An object exactly as it was written.
+priv fn read_saved(v: std.json.Value) -> Object fails { Trouble } {
+    let o = read_object(Doc.new(), v, true)?
+    if o.id == 0 { fail trouble("a saved object has no id") }
+    o.bake()?
+    o
+}
+
+pub fn read_doc(textual: str) -> Doc fails { Trouble } {
+    let v = try { std.json.Value.parse(textual)? } catch { std.json.Bad { .. } => fail trouble("that file isn't valid JSON") }
+    let d = read_snapshot(v)?
+    for o in d.objects { if o.parent != 0 && d.index(o.parent) is .None { fail trouble("\"${o.name}\" is inside object #${o.parent}, which is not in the file") } }
+    d
+}
+
+/// Live deltas can refer to parents that were already on the page.
+priv fn read_snapshot(v: std.json.Value) -> Doc fails { Trouble } {
+    if v.get_view("skit") is .None { fail trouble("that isn't a Skit scene") }
+    let d = Doc.new()
+    if v.get_view("name") is .Some(x) { d.name = text(x, "name")? }
+    if v.get_view("length") is .Some(x) { d.length = num(x, "length")? }
+    if v.get_view("ground") is .Some(x) { d.ground = x.as_bool() ?? true }
+    if v.get_view("light") is .Some(x) { d.light = read_light(x, d.light)? }
+    if v.get_view("clips") is .Some(l) {
+        for i in 0..l.len() {
+            let c = Clip { name: "", from: 0.0, to: 0.0 }
+            if l.at_view(i) is .Some(x) {
+                if x.at_view(0) is .Some(y) { c.name = text(y, "clip name")? }
+                if x.at_view(1) is .Some(y) { c.from = num(y, "clip start")? }
+                if x.at_view(2) is .Some(y) { c.to = num(y, "clip end")? }
+            }
+            if c.name != "" { d.clips.push(move c) }
+        }
+    }
+    if v.get_view("beats") is .Some(l) {
+        for i in 0..l.len() {
+            let b = Beat { name: "", t: 0.0 }
+            if l.at_view(i) is .Some(x) {
+                if x.at_view(0) is .Some(y) { b.name = text(y, "beat name")? }
+                if x.at_view(1) is .Some(y) { b.t = num(y, "beat time")? }
+            }
+            if b.name != "" { d.beats.push(move b) }
+        }
+    }
+    if v.get_view("objects") is .Some(l) {
+        let ready = Map.new<u64, u32>()
+        for i in 0..l.len() {
+            if l.at_view(i) is .Some(x) {
+                let o = read_object(d, x, true)?
+                if o.id == 0 { fail trouble("a saved object has no id") }
+                if o.kind == .Shape {
+                    let key = o.cast_key()
+                    if ready.lookup(key) is .Some(twin) { if d.index(twin) is .Some(k) { o.cast = d.objects[k].cast; o.rim = d.objects[k].rim.clone() } }
+                    o.bake()?
+                    if o.cast != 0 { ready.insert(key, o.id) }
+                }
+                if o.id >= d.next { d.next = o.id + 1 }
+                d.put(move o)
+            }
+        }
+    }
+    if v.get_view("next") is .Some(x) { d.next = std.num.max(d.next, (x.as_u64() ?? 0).to_u32()) }
+    d
+}
+
+/// Reads a batch: one command, or a list of them. Each is read against the scene the ones before
+/// it have made, so a batch can add a table and then put a cup on it.
+pub fn Session.run_json(mut s: Session, src: str, who: str, group: u32, dry: bool) -> Vec<Cmd> fails { Trouble } {
+    let v = try { std.json.Value.parse(src)? } catch { std.json.Bad { .. } => fail trouble("that isn't valid JSON") }
+    s.run_value(v, who, group, dry)?
+}
+
+pub fn Session.run_value(mut s: Session, v: std.json.Value, who: str, group: u32, dry: bool) -> Vec<Cmd> fails { Trouble } {
+    let receipt = say("")
+    s.run_gated(v,who,group,dry,std.json.Value.Null,mut receipt)?
+}
+
+pub fn Session.run_gated(mut s: Session, v: std.json.Value, who: str, group: u32, dry: bool, gate: std.json.Value, mut receipt: Answer) -> Vec<Cmd> fails { Trouble } {
+    let list: Vec<std.json.Value> = []
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { list.push(x.to_owned()) } }
+    } else { list.push(v.clone()) }
+    if list.len() == 0 { fail trouble("the batch is empty") }
+    s.renamed.clear()
+    s.notes.clear()
+    // Keep the edits on success. The undo record doubles as a rollback on any failure.
+    let folded = s.unfold(group)
+    let b = Before { facts: s.doc.facts(), objects: [] }
+    let all: Vec<Cmd> = []
+    // Every mistake at once, so that fixing a batch takes one round and not five.
+    let wrong: Vec<str> = []
+    let more: u32 = 0
+    for i in 0..list.len() {
+        let bad: Option<Trouble> = try {
+            for c in s.meant(list[i])? {
+                apply(mut s.doc, c, mut b)?
+                // The log keeps the id and name a new object really got, so it replays the same
+                // whatever else has been undone in between.
+                all.push(settled(s.doc, c, mut s.renamed))
+            }
+            Option<Trouble>.None
+        } catch { Trouble { msg } => .Some(at_step(i, list, msg)) }
+        if bad is .Some(t) { if wrong.len() < 6 { wrong.push(t.msg.clone()) } else { more += 1 } }
+    }
+    let verified = gate.get_view("verify") is .Some(_)
+    if verified && wrong.len() == 0 {
+        try {
+            receipt = check_candidate(s,gate)?
+        } catch { Trouble { msg } => {
+            let _ = swap_back(mut s.doc,b)
+            if folded is .Some(f) { let _ = swap_back(mut s.doc,f) }
+            fail trouble(msg)
+        } }
+    }
+    let touched: Vec<u32> = []
+    for x in b.objects { if x.was is .Some(_) { touched.push(x.id) } }
+    // Guards and labels must see the old names and parentage. Restore that graph for
+    // structural edits and continued drags. Ordinary adds, poses and keys need one pass.
+    let restore = dry || wrong.len() > 0 || all.len() == 0 || folded is .Some(_)
+    for c in all {
+        if c is .Delete { .. } || c is .Restore { .. } { restore = true }
+        if c is .Edit { patch, .. } { if patch.name is .Some(_) || patch.parent is .Some(_) { restore = true } }
+    }
+    if restore {
+        let _ = swap_back(mut s.doc, b)
+        if folded is .Some(f) { let _ = swap_back(mut s.doc, f) }
+    }
+    if wrong.len() > 0 {
+        let m = wrong[0].clone()
+        if wrong.len() > 1 { m = "${wrong.len().to_u32() + more} commands don't work, so nothing was changed:\n- ${std.text.join(wrong, "\n- ")}${if more > 0 { "\n- and $more more" } else { "" }}\nLater ones may only fail because of earlier ones" }
+        fail Trouble { msg: m }
+    }
+    // Clearing keys that aren't there is no change, and no step to undo.
+    if all.len() == 0 { s.notes.push("There was nothing to change."); return all }
+    if dry { return all }
+    if who != "you" {
+        for i in 0..s.held.len() { if s.held[i].0 == who { remove_at(mut s.held, i); break } }
+        if !s.sure {
+            try {
+                s.guard(who, touched, all)?
+                s.heed(who, touched)?
+                s.fence(who, touched, all)?
+            } catch { Trouble { msg } => {
+                if !restore { let _ = swap_back(mut s.doc, b) }
+                // A bare retry must never bypass a verification gate.
+                if verified { fail trouble("Verified edit refused. Review conflicts and resend the complete batch. $msg") }
+                s.held.push((who.clone(), v.encode()))
+                fail Trouble { msg: msg.clone() }
+            } }
+        }
+    }
+    let what = label_of(all, s.doc)
+    let label = if s.title == "" { what.clone() } else { s.title.clone() }
+    if restore { s.run(all.clone(), label, who, group, false)? } else {
+        s.record(all.clone(), move b, label, who, group, false)
+    }
+    if s.title != "" { s.news[s.news.len() - 1].text = "${s.title} ($what)" }
+    all
+}
+
+/// Reads one command. The two that use the library need more than the scene.
+priv fn Session.meant(mut s: Session, raw: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    if raw.get_view("op") is .Some(k) {
+        let op = k.as_str() ?? ""
+        if op == "array" { return place_array(s,raw)? }
+        if op == "blocks" { return blocks(s.doc,raw)? }
+        if op == "parts" { return make_parts(s.doc,raw)? }
+    }
+    if raw.get_view("part") is .None {
+        let cmds = read_cmd(s.doc, raw)?
+        if raw.get_view("op") is .Some(x) { if (x.as_str() ?? "") == "settle" && cmds.len() > 0 {
+            // The first key is the landing itself. The others may just hold the original pose.
+            if cmds[0] is .Key { id, key, .. } { s.notes.push("Keyed #$id for contact at ${short(key.t)}s. Check the surrounding motion with measure or look.") }
+        } }
+        return cmds
+    }
+    let v = clocked(s.doc, raw)?
+    let op: str = if v.get_view("op") is .Some(x) { text(x, "op")? } else { "" }
+    if op == "add" { return s.from_shelf(v)? }
+    if op == "perform" { return s.perform(v)? }
+    fail trouble("\"part\" goes with add (a model) or perform (a motion)")
+}
+
+priv fn settled(d: Doc, c: Cmd, mut renamed: Vec<(str, str)>) -> Cmd {
+    match c {
+        .Add(o) => {
+            let q = o.clone()
+            if q.id == 0 { q.id = d.next - 1 }
+            if d.index(q.id) is .Some(k) {
+                if d.objects[k].name != q.name { renamed.push((q.name.clone(), d.objects[k].name.clone())) }
+                q.name = d.objects[k].name.clone()
+            }
+            Cmd.Add(move q)
+        }
+        _ => c.clone(),
+    }
+}
+
+priv fn at_step(i: u64, list: [std.json.Value], msg: str) -> Trouble {
+    if list.len() == 1 { return trouble(msg) }
+    let op: str = "?"
+    if list[i].get_view("op") is .Some(x) { op = x.as_str() ?? "?" }
+    trouble("command ${i + 1} of ${list.len()} ($op): $msg. Nothing was changed")
+}
+
+/// A short line for the history list, saying what changed and when in the film.
+pub fn label_of(cmds: [Cmd], d: Doc) -> str {
+    if cmds.len() == 0 { return "Nothing" }
+    let ids: Vec<u32> = []
+    let names: Vec<str> = []
+    let ups: Vec<u32> = []
+    let from: f32 = 1.0e9
+    let to: f32 = -1.0
+    let adds: u64 = 0
+    let motion: u64 = 0
+    if cmds[cmds.len() - 1] is .Beat { name, t } {
+        if t < 0.0 { return "Remove beat \"$name\"" }
+        let beats: u64 = 0
+        for c in cmds { if c is .Beat { .. } { beats += 1 } }
+        if beats > 1 && beats == cmds.len() { return "Beats" }
+        let s: str = if beats < cmds.len() { "Retime everyone's keys: " } else { "" }
+        s.push("beat \"$name\" at ")
+        put_num(mut s, std.f32.round(t * 100.0) / 100.0)
+        s.push("s")
+        return s
+    }
+    for c in cmds {
+        let id: u32 = match c { .Add(o) => o.id, .Edit { id, .. } => id, .Key { id, .. } => id, .Unkey { id, .. } => id, .Pin { id, .. } => id, .Unpin { id, .. } => id, .Delete { id } => id, _ => 0 }
+        match c {
+            .Add(_) => adds += 1,
+            .Key { key, .. } => { motion += 1; from = std.f32.min(from, key.t); to = std.f32.max(to, key.t) }
+            .Unkey { t, .. } => { motion += 1; if t >= 0.0 { from = std.f32.min(from, t); to = std.f32.max(to, t) } }
+            .Pin { pin, .. } => { motion += 1; from = std.f32.min(from, pin.from); to = std.f32.max(to, pin.to) }
+            .Unpin { .. } => motion += 1,
+            _ => {}
+        }
+        if id == 0 || ids.contains(id) { continue }
+        ids.push(id)
+        let name: str = "object"
+        let up: u32 = 0
+        if d.index(id) is .Some(i) { name = d.objects[i].name.clone(); up = d.objects[i].parent }
+        if c is .Add(o) { name = o.name.clone(); up = o.parent }
+        names.push(move name)
+        ups.push(up)
+    }
+    if ids.len() == 0 {
+        return match cmds[0] { .Scene { .. } => "Scene settings", .Clip { name, .. } => "Clip $name", .Restore { .. } => "Return to checkpoint", _ => "${cmds.len()} changes" }
+    }
+    let when: str = ""
+    if motion > 0 && to >= 0.0 {
+        when.push(if to - from < 0.005 { " at " } else { ", " })
+        put_num(mut when, std.f32.round(from * 100.0) / 100.0)
+        if to - from >= 0.005 { when.push(" to "); put_num(mut when, std.f32.round(to * 100.0) / 100.0) }
+        when.push("s")
+    }
+    if ids.len() == 1 {
+        let name = names[0].clone()
+        let verb: str = match cmds[0] {
+            .Add(_) => "Add",
+            .Edit { patch, .. } => if patch.made is .Some(_) { "Shape" } else if patch.size is .Some(_) { "Resize" } else if patch.pos is .Some(_) { "Move" } else if patch.turn is .Some(_) { "Turn" } else if patch.color is .Some(_) { "Color" } else if patch.name is .Some(_) { "Rename" } else { "Edit" },
+            .Key { .. } => "Key",
+            .Unkey { .. } => "Remove keys from",
+            .Pin { .. } => "Pin",
+            .Unpin { .. } => "Unpin",
+            _ => "Delete",
+        }
+        return "$verb $name$when"
+    }
+    // Name the outermost ones: "Robot" says more than its forty bolts.
+    let top: Vec<str> = []
+    for i in 0..ids.len() { if !ids.contains(ups[i]) { top.push(names[i].clone()) } }
+    let few: Vec<str> = []
+    for i in 0..std.num.min(top.len(), 4) { few.push(top[i].clone()) }
+    let verb: str = if adds == cmds.len() { "Add" } else if motion == cmds.len() { "Animate" } else { "Change" }
+    let more = ids.len() - few.len()
+    "$verb ${std.text.join(few, ", ")}${if more > 0 { " and $more more" } else { "" }}$when"
+}

@@ -1,0 +1,175 @@
+/// Compact active pixels rather than issuing an individual GPU call per ray.
+/// Batches never straddle shutter times or split a pixel's sample budget.
+namespace photo
+
+priv const RAY_LIMIT:u64=65536
+
+priv struct FilmPath {
+    pixel:u32=0
+    k:u32=0
+    seed:u32=0
+    eye:math.Vec3=math.Vec3.ZERO
+    dir:math.Vec3=math.Vec3.ZERO
+    surface:Contact=Contact {}
+    bounce_slot:u32=0xffffffff
+    sun_slot:u32=0xffffffff
+}
+
+@inline
+priv fn append_ray(mut data:Vec<f32>,org:math.Vec3,dir:math.Vec3,far:f32) {
+    pack(mut data,org)
+    data.push(0.00002)
+    pack(mut data,dir)
+    data.push(far)
+}
+
+@inline
+priv fn load_hit(data:[f32],index:u64) -> TraceHit {
+    let i=index*8
+    TraceHit { face:data[i].to_bits(), supplied:true,
+        hit:[data[i+1],data[i+2],data[i+3],data[i+4],data[i+5],data[i+6]] }
+}
+
+priv fn dispatch(mut a:RayDevice,faces:u64,queries:Vec<f32>,mut results:Vec<f32>,shadow:bool) -> bool needs { Rays } {
+    if queries.len()==0 { return true }
+    if Rays.vk_trace(a.id,queries,mut results,if shadow { 1 } else { 0 })!=1 { return false }
+    let n=queries.len()/8
+    // Validate external face addresses before indexing the scene or caching.
+    for j in 0..n {
+        let i=j*8
+        let face=results[i].to_bits()
+        if face==0xffffffff { continue }
+        if face.to_u64()>=faces { return false }
+        if !shadow {
+            let z=results[i+1]
+            if !(z>=queries[i+3] && z<=queries[i+7]) { return false }
+            for k in 2..7u64 { if !std.f32.is_finite(results[i+k]) { return false } }
+        }
+    }
+    a.rays+=n
+    if shadow { a.shadows+=n }
+    true
+}
+
+/// Surface shaders, lens samples and light transport run in Blood on either
+/// backend. Only intersections and opaque visibility cross the device ABI.
+priv fn trace_block(mut a:RayDevice,w:World,x:Exposure,c:Film,mut paths:Vec<FilmPath>,mut q:Vec<f32>,mut sun:Vec<f32>,mut h:Vec<f32>,mut occlusion:Vec<f32>) -> bool needs { Rays,std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut paths.view_of_mut(),128,|_,mut chunk:[FilmPath]| -> () {
+        for path in mut chunk {
+            let i=path.pixel
+            let seed=i.wrapping_mul(0x85ebca6bu32)^0x243fa88u32
+            let (eye,dir)=film_ray(c,i,path.k,mut seed)
+            path.eye=eye
+            path.dir=dir
+            path.seed=seed
+        }
+    })
+    q.clear()
+    for path in paths { append_ray(mut q,path.eye,path.dir,1.0e20) }
+    let faces=w.tri.owner.len()
+    if !dispatch(mut a,faces,q,mut h,false) { return false }
+    a.primary+=paths.len()
+    std.tasks.par_for_chunks_mut(mut paths.view_of_mut(),128,|tile:u64,mut chunk:[FilmPath]| -> () {
+        for j in 0..chunk.len() {
+            let hit=load_hit(h,tile*128+j)
+            let seed=chunk[j].seed
+            let surface=camera_contact(w,x,chunk[j].eye,chunk[j].dir,c.view.focal,chunk[j].k,c.samples,mut seed,hit.face,hit.hit)
+            chunk[j].surface=move surface
+        }
+    })
+    // Secondary rays are compacted independently. A glass shadow needs the
+    // original ordered transmission routine, so keep those paths on Embree.
+    let sunlight=w.sun*x.options.sunlight>0.0 && !w.glass
+    let bounce=x.options.ao>0.0 || x.options.bounce>0.0
+    q.clear()
+    sun.clear()
+    for path in mut paths {
+        let face=path.surface.face
+        if face==0xffffffff || path.surface.water { continue }
+        let org=path.eye.add(path.dir.scale(path.surface.z)).add(path.surface.geom.scale(0.00055))
+        if bounce && w.mats[w.tri.owner[face]].ior<=1.0 {
+            path.bounce_slot=(q.len()/8).to_u32()
+            append_ray(mut q,org,path.surface.bounce,1.0e20)
+        }
+        if sunlight && path.surface.finish.normal.dot(w.sky.to)>0.0 {
+            path.sun_slot=(sun.len()/8).to_u32()
+            append_ray(mut sun,org,sun_probe(w,x.options,path.surface.u,path.surface.v),900.0)
+        }
+    }
+    dispatch(mut a,faces,q,mut h,false) && dispatch(mut a,faces,sun,mut occlusion,true)
+}
+
+/// Keep the buffers across shutter intervals, including while seeking. The
+/// longest-lived allocations are bounded by one 65536-path batch per session.
+priv struct DeviceBuffers {
+    offsets:Vec<u32>=[]
+    paths:Vec<FilmPath>=[]
+    rays:Vec<f32>=[]
+    sun:Vec<f32>=[]
+    hits:Vec<f32>=[]
+    shadows:Vec<f32>=[]
+}
+
+@inline
+priv fn resolve_path(w:World,x:Exposure,wake:Trail,c:Film,path:FilmPath,h:[f32],shadows:[f32]) -> Plate needs { Rays } {
+    let hit=if path.bounce_slot!=0xffffffff { load_hit(h,path.bounce_slot.to_u64()) } else { TraceHit {} }
+    let sun=if path.sun_slot==0xffffffff { 0u32 }
+        else if shadows[path.sun_slot*8].to_bits()==0xffffffff { 1u32 } else { 2u32 }
+    shade_contact(w,x,wake,path.eye,path.dir,c.view.focal,path.surface,hit,sun)
+}
+
+priv fn batch_layer(mut a:RayDevice,mut pool:DeviceBuffers,w:World,x:Exposure,wake:Trail,c:Film,slice:u32,total:u32,mut plate:Vec<Plate>,edge:bool,skip:[u8]) -> bool needs { Rays,std.tasks.Tasks } {
+    let first=c.samples*slice/total
+    let last=c.samples*(slice+1)/total
+    let per=last-first
+    let measure=c.noise>0.0 && slice+1<total && c.samples>total
+    let pilot=edge && measure && last<=4
+    let cap=std.num.min(RAY_LIMIT,plate.len()*per.to_u64())
+    if pool.hits.len()<cap*8 {
+        pool=DeviceBuffers { offsets:Vec.with_capacity(cap+1), paths:Vec.with_capacity(cap),
+            rays:Vec.with_capacity(cap*8), sun:Vec.with_capacity(cap*8),
+            hits:Vec.filled(cap*8,0.0f32), shadows:Vec.filled(cap*8,0.0f32) }
+    }
+    let offsets=std.mem.replace(mut pool.offsets,[])
+    let paths=std.mem.replace(mut pool.paths,[])
+    let q=std.mem.replace(mut pool.rays,[])
+    let sun=std.mem.replace(mut pool.sun,[])
+    let h=std.mem.replace(mut pool.hits,[])
+    let shadows=std.mem.replace(mut pool.shadows,[])
+    let start=0u64
+    while start<plate.len() {
+        offsets.clear()
+        paths.clear()
+        let end=start
+        while end<plate.len() && end-start<cap {
+            let budget=if skip.len()>0 && skip[end]!=0 { 0u32 }
+                else if edge { guided_budget(plate[end],c.noise,per) }
+                else { temporal_budget(plate[end],c.noise,per) }
+            if paths.len()+budget.to_u64()>cap { break }
+            offsets.push(paths.len().to_u32())
+            for k in first..first+budget { paths.push(FilmPath { pixel:end.to_u32(),k }) }
+            end+=1
+        }
+        if paths.len()==0 { start=end; continue }
+        offsets.push(paths.len().to_u32())
+        if !trace_block(mut a,w,x,c,mut paths,mut q,mut sun,mut h,mut shadows) { return false }
+        std.tasks.par_for_chunks_mut(mut plate.slice_mut(start,end),128,|tile:u64,mut chunk:[Plate]| -> () {
+            for j in 0..chunk.len() {
+                let i=tile*128+j
+                let lo=offsets[i]
+                let hi=offsets[i+1]
+                if lo==hi { continue }
+                let scale=1.0/((hi-lo)*total).to_f32()
+                let px=chunk[j]
+                for r in lo..hi {
+                    let sample=resolve_path(w,x,wake,c,paths[r],h,shadows)
+                    integrate(mut px,sample,c,paths[r].dir,scale,measure,pilot,slice,total,first,paths[r].k,x.options.aperture_filter)
+                }
+                chunk[j]=px
+            }
+        })
+        start=end
+    }
+    pool=DeviceBuffers { offsets:move offsets,paths:move paths,rays:move q,sun:move sun,hits:move h,shadows:move shadows }
+    true
+}

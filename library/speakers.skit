@@ -1,0 +1,12 @@
+{"part":{"name":"Speakers","kind":"model","about":"Bookshelf speaker pair with oak cabinets, woven cones and bronze tweeters","tags":["audio","desktop","office","stereo","electronics","hi-fi"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.454,0.249,0.1865],"count":9},"skit":1,"name":"Speakers","next":11,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Speakers","kind":"group"},
+{"id":2,"name":"Speakers body","kind":"group","parent":1,"pos":[7.450581e-9,-0.0,-0.013250001]},
+{"id":3,"name":"Speakers wood","kind":"shape","shape":"box","steps":[{"bevel":0.009},{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.128,0],"size":[0.146,0.242,0.16],"color":"#c58c5d","rough":0.48},
+{"id":4,"name":"Speakers baffles","kind":"shape","shape":"box","steps":[{"bevel":0.003},{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.128,0.081],"size":[0.138,0.236,0.009],"color":"#353733","rough":0.5},
+{"id":5,"name":"Speakers pads","kind":"shape","shape":"box","steps":[{"bevel":0.004},{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.005,0],"size":[0.122,0.01,0.137],"color":"#212228"},
+{"id":6,"name":"Speakers drivers","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003},{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.087,0.088],"turn":[90,0,0],"size":[0.114,0.012,0.114],"color":"#191b1c"},
+{"id":7,"name":"Speakers cones","kind":"shape","shape":"lathe","profile":[[0,0],[0.054,0],[0.052,0.01],[0.048,0.012],[0.043,0.011],[0.037,0.01],[0.016,0.006],[0,0.006]],"sides":24,"steps":[{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.087,0.089],"turn":[90,0,0],"size":[0.108,0.012,0.108],"center":[0,0.006,0],"color":"#535858","rough":0.64},
+{"id":8,"name":"Speakers caps","kind":"shape","shape":"ball","steps":[{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.087,0.097],"size":[0.042,0.042,0.019],"color":"#2b2e2d"},
+{"id":9,"name":"Speakers tweeters","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004},{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.192,0.087],"turn":[90,0,0],"size":[0.072,0.014,0.072],"color":"#151b20"},
+{"id":10,"name":"Speakers domes","kind":"shape","shape":"ball","steps":[{"repeat":2,"by":[0.308,0,0]}],"parent":2,"pos":[-0.154,0.192,0.094],"size":[0.034,0.034,0.022],"color":"#b57e46","rough":0.32,"metal":0.73}
+]}

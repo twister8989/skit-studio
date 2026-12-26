@@ -1,0 +1,13 @@
+{"part":{"name":"Monitor","kind":"model","about":"Widescreen monitor on a brushed aluminum pedestal with a slim bezel","tags":["electronics","computer","office","desktop","screen","display","workstation"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.614,0.473,0.193],"count":10},"skit":1,"name":"Monitor","next":12,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Monitor","kind":"group"},
+{"id":2,"name":"Monitor body","kind":"group","parent":1},
+{"id":3,"name":"Monitor foot","kind":"shape","shape":"box","steps":[{"bevel":0.006}],"parent":2,"pos":[0,0.009,0],"size":[0.237,0.018,0.193],"color":"#8b969f","rough":0.28,"metal":0.79},
+{"id":4,"name":"Monitor neck","kind":"shape","shape":"box","steps":[{"bevel":0.009}],"parent":2,"pos":[0,0.154,-0.042],"size":[0.074,0.281,0.035],"color":"#77828a","rough":0.31,"metal":0.76},
+{"id":5,"name":"Monitor pivot","kind":"shape","shape":"cylinder","steps":[{"bevel":0.007}],"parent":2,"pos":[0,0.27,-0.031],"turn":[0,0,90],"size":[0.063,0.091,0.063],"color":"#3d4345","rough":0.4,"metal":0.58},
+{"id":6,"name":"Monitor case","kind":"shape","shape":"box","steps":[{"bevel":0.009}],"parent":2,"pos":[0,0.291,0.015],"size":[0.614,0.364,0.037],"color":"#25292e","rough":0.35},
+{"id":7,"name":"Monitor screen","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[0,0.3,0.034],"size":[0.595,0.329,0.004],"color":"#203d50","rough":0.12,"metal":0.42},
+{"id":8,"name":"Monitor chin","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[0,0.122,0.034],"size":[0.606,0.022,0.003],"color":"#394247","rough":0.39,"metal":0.43},
+{"id":9,"name":"Monitor power","kind":"shape","shape":"ball","parent":2,"pos":[0.273,0.121,0.036],"size":[0.005,0.005,0.002],"color":"#64eed7","rough":0.28,"glow":1},
+{"id":10,"name":"Monitor housing","kind":"shape","shape":"box","steps":[{"bevel":0.015}],"parent":2,"pos":[0,0.285,-0.017],"size":[0.295,0.148,0.039],"color":"#272c31"},
+{"id":11,"name":"Monitor vents","kind":"shape","shape":"box","steps":[{"repeat":19,"by":[0.014,0,0]}],"parent":2,"pos":[-0.126,0.36,-0.019],"size":[0.006,0.003,0.02],"color":"#15171b"}
+]}

@@ -1,0 +1,220 @@
+/// Limbs: bending a leg or an arm so that its end stays where it is pinned.
+namespace studio
+
+/// The euler turn (degrees; y, then x, then z) that matches a rotation.
+pub fn quat_turn(q: math.Quat) -> math.Vec3 {
+    let m = q.to_mat3()
+    let sx = -m.z_axis.y
+    let x = std.f32.asin(std.f32.clamp(sx, -1.0, 1.0))
+    if std.f32.abs(sx) > 0.99995 { return v3(x / RAD, std.f32.atan2(-m.x_axis.z, m.x_axis.x) / RAD, 0.0) }
+    v3(x / RAD, std.f32.atan2(m.z_axis.x, m.z_axis.z) / RAD, std.f32.atan2(m.x_axis.y, m.y_axis.y) / RAD)
+}
+
+/// The same turn, written with whole circles added so it lies closest to another.
+pub fn near_turn(a: math.Vec3, to: math.Vec3) -> math.Vec3 {
+    let wrap = v3(std.f32.round((to.x - a.x) / 360.0), std.f32.round((to.y - a.y) / 360.0), std.f32.round((to.z - a.z) / 360.0))
+    let first = a.add(wrap.scale(360.0))
+    // Every turn can be written a second way; pick whichever moves less.
+    let b = v3(180.0 - a.x, a.y + 180.0, a.z + 180.0)
+    let wrap2 = v3(std.f32.round((to.x - b.x) / 360.0), std.f32.round((to.y - b.y) / 360.0), std.f32.round((to.z - b.z) / 360.0))
+    let second = b.add(wrap2.scale(360.0))
+    if second.distance(to) + 0.01 < first.distance(to) { second } else { first }
+}
+
+/// The rotation in a matrix, whatever its scale.
+pub fn matrix_quat(m: math.Transform) -> math.Quat {
+    let x = unit(m.x_axis)
+    let y = unit(m.y_axis)
+    let z = unit(m.z_axis)
+    let t = x.x + y.y + z.z
+    let q = math.Quat.IDENTITY
+    if t > 0.0 {
+        let s = std.f32.sqrt(t + 1.0) * 2.0
+        q = math.Quat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+        q = math.Quat { x: 0.25 * s, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+        q = math.Quat { x: (y.x + x.y) / s, y: 0.25 * s, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    } else {
+        let s = std.f32.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+        q = math.Quat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    }
+    q.normalize_or_identity()
+}
+
+/// Where an object is once every joint held so far has been turned.
+@inline
+priv fn now_at(i: u64, w: Vec<math.Transform>, k: Work) -> math.Transform {
+    let h = holder(k, i)
+    if h >= 0 { k.moved[h.to_u64()].mul(w[i]) } else { w[i] }
+}
+
+/// Turns a joint and everything inside it about a point in the world.
+priv fn swing(top: u64, about: math.Vec3, q: math.Quat, mut k: Work) {
+    let r = math.Transform.from_rotation_translation(q, about.sub(q.mul_vec3(about)))
+    let h = holder(k, top)
+    k.moved[top] = if h >= 0 { r.mul(k.moved[h.to_u64()]) } else { r }
+    k.held[top] = true
+}
+
+/// Is object number `j` the object `top`, or somewhere inside it?
+priv fn inside(d: Doc, j: u64, top: u32) -> bool {
+    let at = j
+    for _ in 0..64 {
+        if d.objects[at].id == top { return true }
+        if d.objects[at].parent == 0 { return false }
+        let .Some(p) = d.index(d.objects[at].parent) else { return false }
+        at = p
+    }
+    false
+}
+
+/// Arms are told from legs by their names.
+priv fn is_arm(d: Doc, i: u64, low: u64, high: u64) -> bool {
+    for k in [i, low, high] {
+        for w in ["arm", "Arm", "ARM", "hand", "Hand", "wrist", "Wrist", "elbow", "Elbow", "claw", "Claw", "wing", "Wing"] { if d.objects[k].name.contains(w) { return true } }
+    }
+    false
+}
+
+/// The joints of a limb, top first: one (a stiff leg) or two (a thigh and a shin).
+pub fn limb_of(d: Doc, i: u64, want: u32) -> (u32, u32) {
+    let low = d.objects[i].parent
+    let .Some(p) = d.index(low) else { return (0, 0) }
+    if want == low { return (low, 0) }
+    let high = d.objects[p].parent
+    if high == 0 { return (low, 0) }
+    if want == 0 {
+        // A thigh hangs from something. If the next joint up is the whole body, the limb is stiff.
+        let .Some(g) = d.index(high) else { return (low, 0) }
+        if d.objects[g].parent == 0 { return (low, 0) }
+    }
+    (high, low)
+}
+
+/// Where a pinned end should be at time `t`, how it should face, and how firmly it is held.
+pub fn pin_at(o: Object, t: f32, free: math.Transform) -> (math.Vec3, math.Quat, f32) {
+    let last: i64 = -1
+    let next: i64 = -1
+    for k in 0..o.pins.len() {
+        if o.pins[k].from <= t { last = k.to_i64() } else if next < 0 { next = k.to_i64() }
+    }
+    if last >= 0 {
+        let a = o.pins[last.to_u64()]
+        if t <= a.to { return (a.at, a.face, 1.0) }
+        if next >= 0 {
+            let b = o.pins[next.to_u64()]
+            let gap = b.from - a.to
+            if gap <= 2.0001 {
+                // The swing: off quickly, down softly, highest just past the middle.
+                let u = (t - a.to) / gap
+                let e = u * u * (3.0 - 2.0 * u)
+                let p = a.at.lerp(b.at, e)
+                // Whichever pin says how high wins; if neither does, a longer step swings higher.
+                let lift = std.f32.max(a.lift, b.lift)
+                if lift < 0.0 { lift = a.at.distance(b.at) * 0.16 }
+                p.y += lift * std.f32.sin(std.f32.PI * std.f32.pow(u, 0.85))
+                let q = a.face.slerp(b.face, e)
+                // Going forwards, the heel peels off first and the toes come up to land.
+                let way = b.at.sub(a.at)
+                let ahead = q.mul_vec3(v3(0.0, 0.0, 1.0))
+                if a.roll > 0.0 && way.x * ahead.x + way.z * ahead.z > 0.0 {
+                    let peel = std.f32.sin(std.f32.PI * std.f32.min(1.0, u / 0.55)) * a.roll
+                    let tip = std.f32.sin(std.f32.PI * std.f32.clamp((u - 0.55) / 0.45, 0.0, 1.0)) * a.roll * 0.6
+                    q = q.mul(turn_quat(v3(peel - tip, 0.0, 0.0)))
+                }
+                return (p, q, 1.0)
+            }
+        }
+    }
+    // Ease in and out of being held, so nothing snaps.
+    let soft: f32 = 0.1
+    let here = free.translation
+    if last >= 0 {
+        let a = o.pins[last.to_u64()]
+        if t - a.to < soft { return (a.at, a.face, 1.0 - (t - a.to) / soft) }
+    }
+    if next >= 0 {
+        let b = o.pins[next.to_u64()]
+        if b.from - t < soft { return (b.at, b.face, 1.0 - (b.from - t) / soft) }
+    }
+    (here, math.Quat.IDENTITY, 0.0)
+}
+
+priv fn hold_pin(d: Doc, i: u64, t: f32, w: Vec<math.Transform>, mut k: Work) {
+    let me = now_at(i, w, k)
+    // Without a pin, the end goes wherever its goal is.
+    let free = me
+    let chasing = false
+    if d.objects[i].reach != 0 { if d.index(d.objects[i].reach) is .Some(g) { free = now_at(g, w, k); chasing = true } }
+    // How firmly it reaches just now.
+    let span = d.objects[i].while_
+    let grip = if chasing { std.f32.smoothstep(0.0, 1.0, std.f32.min((t - span.x) / std.f32.max(span.z, 0.0001) + 1.0, (span.y - t) / std.f32.max(span.z, 0.0001) + 1.0)) } else { 0.0 }
+    if chasing && grip <= 0.0 { free = me; chasing = false }
+    let (goal, face, firm) = pin_at(d.objects[i], t, free)
+    if chasing {
+        goal = free.translation.lerp(goal, firm)
+        face = matrix_quat(free).slerp(face, firm)
+        firm = std.f32.max(firm, grip)
+    }
+    if firm <= 0.0 { return }
+    let want: u32 = if d.objects[i].pins.len() > 0 { d.objects[i].pins[0].limb } else { 0 }
+    let (top, low) = limb_of(d, i, want)
+    let .Some(ti) = d.index(top) else { return }
+    let turn_me = matrix_quat(me)
+    let target = me.translation.lerp(goal, firm)
+    let turn = turn_me.slerp(face, firm)
+    let a = now_at(ti, w, k).translation
+    if low == 0 {
+        // A stiff limb can only point at the spot.
+        let from = me.translation.sub(a)
+        let to = target.sub(a)
+        if from.length() > 0.00001 && to.length() > 0.00001 { swing(ti, a, math.Quat.from_rotation_arc(unit(from), unit(to)), mut k) }
+    } else {
+        let .Some(li) = d.index(low) else { return }
+        let b = now_at(li, w, k).translation
+        let c = me.translation
+        let la = b.distance(a)
+        let lb = c.distance(b)
+        let to = target.sub(a)
+        if la < 0.00001 || lb < 0.00001 || to.length() < 0.00001 { return }
+        let dir = unit(to)
+        let far = std.f32.clamp(to.length(), std.f32.abs(la - lb) + 0.0001 * la, (la + lb) * 0.9999)
+        // The knee keeps the side it bends to when the limb is let hang, carried round to the new
+        // direction. A straight limb has no side of its own, so knees go forwards and elbows back.
+        let hang = unit(c.sub(a))
+        let pole = b.sub(a).sub(hang.scale(b.sub(a).dot(hang)))
+        let set = d.objects[i].bend
+        if set != math.Vec3.ZERO || pole.length() < la * 0.12 {
+            let up = if k.up[ti] >= 0 { now_at(k.up[ti].to_u64(), w, k) } else { math.Transform.IDENTITY }
+            let front = if set != math.Vec3.ZERO { set } else if is_arm(d, i, li, ti) { v3(0.0, 0.0, -1.0) } else { v3(0.0, 0.0, 1.0) }
+            pole = matrix_quat(up).mul_vec3(front)
+            // Pointing straight along the limb says nothing; lean on the limb's other axis.
+            if unit(pole).cross(dir).length() < 0.05 { pole = matrix_quat(up).mul_vec3(math.Vec3.Y).scale(if dir.dot(pole) > 0.0 { 1.0 } else { -1.0 }) }
+        } else { pole = math.Quat.from_rotation_arc(hang, dir).mul_vec3(pole) }
+        let side = unit(pole.sub(dir.scale(pole.dot(dir))))
+        let ca = std.f32.clamp((la * la + far * far - lb * lb) / (2.0 * la * far), -1.0, 1.0)
+        let knee = a.add(dir.scale(la * ca)).add(side.scale(la * std.f32.sqrt(1.0 - ca * ca)))
+        swing(ti, a, math.Quat.from_rotation_arc(unit(b.sub(a)), unit(knee.sub(a))), mut k)
+        let b2 = now_at(li, w, k).translation
+        let end = a.add(dir.scale(far))
+        swing(li, b2, math.Quat.from_rotation_arc(unit(now_at(i, w, k).translation.sub(b2)), unit(end.sub(b2))), mut k)
+    }
+    // Last, set the foot itself flat again.
+    let last = now_at(i, w, k)
+    let fix = turn.mul(matrix_quat(last).conjugate()).normalize_or_identity()
+    swing(i, last.translation, fix, mut k)
+}
+
+/// How far each held limb falls short of where it should be, because it is not long enough.
+pub fn short_of(d: Doc, i: u64, t: f32, w: Vec<math.Transform>) -> f32 {
+    let o = d.objects[i]
+    let far: f32 = 0.0
+    for p in o.pins { if t >= p.from && t <= p.to { far = p.at.distance(w[i].translation) } }
+    // A foot swinging from one pin to the next isn't meant to be at its goal.
+    let (_, _, firm) = pin_at(o, t, w[i])
+    if firm == 0.0 && o.reach != 0 && t >= o.while_.x && t <= o.while_.y { if d.index(o.reach) is .Some(g) { far = w[g].translation.distance(w[i].translation) } }
+    far
+}

@@ -1,0 +1,31 @@
+/// The parsed edits still have their original rollback record. Validate this
+/// exact candidate before publishing history, labels, revisions or crew news.
+namespace studio
+
+priv fn check_candidate(s: Session, request: std.json.Value) -> Answer fails { Trouble } {
+    let .Some(gate) = request.get_view("verify") else { fail trouble("missing verification") }
+    if gate.get_view("try") is .Some(_) || gate.get_view("who") is .Some(_) || gate.get_view("what") is .Some(_) {
+        fail trouble("verify takes frames and checks on the edited scene, without try, who or what")
+    }
+    let verdict = verify_run(s.doc,gate)?
+    if !verdict.ok { fail trouble("Nothing committed. ${verdict.text}") }
+    let a = say(verdict.text)
+    if request.get_view("look") is .Some(x) {
+        if !x.is_object() || x.get_view("output") is .Some(_) || x.get_view("try") is .Some(_) || x.get_view("branch") is .Some(_) {
+            fail trouble("use an inline look of the verified candidate, without output, try or branch")
+        }
+        let v = clocked(s.doc,x)?
+        let l = read_look(s.doc,v)?
+        // Keep provisional geometry separate from the live viewport's caches.
+        let m = Meshes.new()
+        m.ready(s.doc)
+        let shot = if l.alone is .Some(_) {
+            let d = s.doc.clone()
+            l.isolate(mut d)
+            l.answer(picture(d,m,l,v))
+        } else { l.answer(picture(s.doc,m,l,v)) }
+        a.pic = move shot.pic
+        if shot.text != "" { a.text.push("\n${shot.text}") }
+    }
+    move a
+}

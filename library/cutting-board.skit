@@ -1,0 +1,9 @@
+{"part":{"name":"Cutting board","kind":"model","about":"End-grain serving paddle with walnut stripes and a hanging eye","tags":["kitchen","wood","cheese","chopping","butcher","utensils"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.2286,0.0268,0.44],"count":6},"skit":1,"name":"Cutting board","next":8,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Cutting board","kind":"group"},
+{"id":2,"name":"Cutting board body","kind":"group","parent":1,"pos":[-0.0,-0.01213792,-0.0025287333],"scale":[1.0114943,1.0114943,1.0114943]},
+{"id":3,"name":"Cutting board paddle","kind":"shape","shape":"outline","outline":[[-0.098,-0.215],[0.098,-0.215],[0.113,-0.2],[0.113,0.095],[0.103,0.11],[0.031,0.121],[0.023,0.138],[0.023,0.211],[0.015,0.22],[-0.015,0.22],[-0.023,0.211],[-0.023,0.138],[-0.031,0.121],[-0.103,0.11],[-0.113,0.095],[-0.113,-0.2]],"depth":0.024,"steps":[{"bevel":0.005}],"parent":2,"pos":[0,0.024,0],"turn":[90,0,0],"size":[0.226,0.435,0.024],"center":[0,0.0024999976,0],"color":"#c58e54"},
+{"id":4,"name":"Cutting board walnut","kind":"shape","shape":"box","steps":[{"repeat":2,"by":[0.019,0,0]}],"parent":2,"pos":[0.058,0.036,-0.051],"size":[0.011,0.0015,0.306],"color":"#69412e"},
+{"id":5,"name":"Cutting board maple","kind":"shape","shape":"box","parent":2,"pos":[0.067,0.036,-0.051],"size":[0.003,0.0016,0.306],"color":"#ebb977"},
+{"id":6,"name":"Cutting board rivet","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.036,0.198],"size":[0.021,0.002,0.021],"color":"#b4894a","rough":0.33,"metal":0.88},
+{"id":7,"name":"Cutting board eye","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.0375,0.198],"size":[0.013,0.002,0.013],"color":"#453225"}
+]}

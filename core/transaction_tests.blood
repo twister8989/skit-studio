@@ -1,0 +1,102 @@
+namespace studio
+
+test "malformed branch and verification requests cannot revert a checkpoint or edit the shared scene" {
+    let s = Session.new()
+    assert !ask(mut s,"history",r#"{"action":"checkpoint"}"#).bad
+    assert !ask(mut s,"apply",r#"{"commands":[{"op":"add","name":"Box","shape":"box"}]}"#).bad
+    let stable = s.doc.clone()
+    for action in ["merge","stage","fork","discard","inspect","typo"] {
+        assert ask(mut s,"history","{\"action\":\"$action\"}").bad
+    }
+    assert ask(mut s,"apply",r#"{"commands":[{"op":"delete","object":"Box"}],"look":{"branch":"x"}}"#).bad
+    assert ask(mut s,"apply",r#"{"commands":[{"op":"delete","object":"Box"}],"watch":"safe"}"#).bad
+    assert ask(mut s,"apply",r#"{"commands":[{"op":"delete","object":"Box"}],"checks":[]}"#).bad
+    assert ask(mut s,"measure",r#"{"checks":[]}"#).bad
+    assert s.doc == stable && s.rev == 2 && s.done.len() == 1
+    assert !ask(mut s,"history",r#"{"action":"revert"}"#).bad
+    assert s.doc.objects.len() == 0
+}
+
+test "verified edits keep a single history step, pictured dry runs and bad views never commit" {
+    let s = Session.new()
+    let a = ask(mut s,"apply",r#"{"commands":[{"op":"add","shape":"box","name":"Hull","pos":[0,1,0]}],"verify":{"frames":1,"checks":[{"kind":"min_y","object":"Hull","min":0}]},"look":{"width":96,"height":64},"compact":true}"#)
+    assert !a.bad && a.pic is .Some(_) && a.text.contains(r#""ok":true"#)
+    assert s.done.len() == 1 && s.rev == 2
+    let stable = s.doc.clone()
+    let n = s.news.len()
+    for bad in [
+        r#"{"commands":[{"op":"edit","object":"Hull","pos":[0,-5,0]}],"verify":{"frames":6,"checks":[{"kind":"height","object":"Hull","min":0}]}}"#,
+        r#"{"commands":[{"op":"delete","object":"Hull"}],"verify":{"frames":1,"checks":[{"kind":"height","object":"Hull","min":0}]}}"#,
+        r#"{"commands":[{"op":"add","shape":"box","name":"A"}],"verify":{"frames":1,"checks":[{"kind":"height","object":"Hull","min":0}]},"look":{"focus":"Missing"}}"#,
+        r#"{"commands":[{"op":"add","shape":"box","name":"A"}],"verify":{"frames":1,"checks":[{"kind":"height","object":"Hull","min":0}]},"look":{"output":"leak.png"}}"#,
+        r#"{"commands":[{"op":"edit","object":"Hull","name":"Rename"}],"verify":null}"#,
+        r#"{"commands":[{"op":"edit","object":"Hull","name":"Rename"}],"verify":"missing"}"#,
+        r#"{"commands":[{"op":"delete","object":"Hull"}],"if_revision":1}"#,
+        r#"{"commands":[{"op":"delete","object":"Hull"}],"dry_run":"yes"}"#
+    ] {
+        a = ask(mut s,"apply",bad)
+        assert a.bad && a.pic is .None
+        assert s.doc == stable && s.rev == 2 && s.news.len() == n && s.done.len() == 1 && s.undone.len() == 0
+    }
+    a = ask(mut s,"apply",r#"{"dry_run":true,"if_revision":2,"commands":[{"op":"edit","object":"Hull","name":"Trial"}],"verify":{"frames":2,"checks":[{"kind":"height","object":"Trial","min":0}]},"look":{"focus":"Trial","width":96,"height":64}}"#)
+    assert !a.bad && a.pic is .Some(_) && a.text.contains("Nothing was changed")
+    assert s.doc == stable && s.news.len() == n && s.done.len() == 1 && s.rev == 2
+    assert s.undo()
+    assert s.doc.objects.len() == 0
+    assert s.redo() && s.doc == stable
+}
+
+test "watch definitions shared, changes invalidate results, trial checks neither replace nor cache" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","name":"Box","shape":"box","pos":[0,2,0]}"#,"agent",0,false)?
+    let a = ask(mut s,"measure",r#"{"what":"verify","watch":"top","frames":3,"checks":[{"kind":"height","object":"Box","min":1}]}"#)
+    assert a.json && a.text.contains(r#""ok":true"#) && s.watches.len() == 1
+    let saved = a.text.clone()
+    let q = r#"{"what":"verify","watch":"top","who":"Guest"}"#
+    assert ask(mut s,"measure",q).text == saved
+    assert ask(mut s,"measure",q).text == saved && s.queries.len() == 1
+    a = ask(mut s,"measure",r#"{"what":"verify","watch":"top","try":[{"op":"edit","object":"Box","pos":[0,0,0]}]}"#)
+    assert !a.bad && a.text.contains(r#""ok":false"#) && s.queries.len() == 1
+    assert ask(mut s,"measure",q).text == saved
+    assert ask(mut s,"measure",r#"{"what":"verify","who":"Guest","watch":"top","frames":1,"checks":[{"kind":"height","object":"Box","max":0}]}"#).bad
+    assert ask(mut s,"measure",r#"{"what":"verify","watch":"top","frames":3}"#).bad
+    assert ask(mut s,"apply",r#"{"commands":[{"op":"edit","object":"Box","pos":[0,0,0]}],"verify":"top"}"#).bad
+    assert !ask(mut s,"apply",r#"{"commands":[{"op":"edit","object":"Box","pos":[0,0,0]}]}"#).bad
+    a = ask(mut s,"measure",q)
+    assert !a.bad && a.text.contains(r#""ok":false"#) && s.query_rev == s.rev
+    assert s.undo() && ask(mut s,"measure",q).text == saved
+    assert s.redo() && ask(mut s,"measure",q).text == a.text
+    let _ = ask(mut s,"history",r#"{"action":"fork","branch":"check"}"#)
+    assert !ask(mut s,"file",r#"{"action":"new"}"#).bad
+    assert s.watches.len() == 0 && s.branches.len() == 0 && s.queries.len() == 0
+    assert ask(mut s,"measure",q).bad
+}
+
+test "watch rechecks a draft at merge and rejects a stale measurement even after a cache hit" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"box","name":"A"},{"op":"add","shape":"box","name":"B","pos":[3,0,0]}]"#,"agent",0,false)?
+    assert !ask(mut s,"measure",r#"{"what":"verify","watch":"space","frames":1,"checks":[{"kind":"distance","object":"A","other":"B","min":2}]}"#).bad
+    assert !ask(mut s,"history",r#"{"action":"fork","branch":"raise"}"#).bad
+    assert !ask(mut s,"apply",r#"{"branch":"raise","commands":[{"op":"edit","object":"A","pos":[1,0,0]}],"verify":"space"}"#).bad
+    let q = r#"{"what":"verify","watch":"space","branch":"raise"}"#
+    assert ask(mut s,"measure",q).text.contains(r#""min":2"#)
+    assert !ask(mut s,"apply",r#"{"who":"Other","commands":[{"op":"edit","object":"B","pos":[2,0,0]}]}"#).bad
+    assert ask(mut s,"measure",r#"{"what":"verify","watch":"space"}"#).text.contains(r#""ok":true"#)
+    let a = ask(mut s,"history",r#"{"action":"merge","branch":"raise","verify":"space"}"#)
+    assert a.bad && a.text.contains(r#""ok":false"#) && s.branches.len() == 1 && s.rev == 3
+    assert s.doc.objects[0].pos.x == 0.0 && s.doc.objects[1].pos.x == 2.0
+}
+
+test "query memo is bounded, private trials bypass it, ordinary edits and undo change the answer" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","shape":"box","name":"Box"}"#,"agent",0,false)?
+    for i in 0..20 { let _ = ask(mut s,"scene","{\"summary\":true,\"time\":$i}") }
+    assert s.queries.len() == 12
+    let q = r#"{"what":"pose","field":"position","objects":[1],"times":[0]}"#
+    let first = ask(mut s,"measure",q).text
+    assert first == "[[0,[0,0,0]]]"
+    let _ = s.run_json(r#"{"op":"move","object":"Box","by":[0,2,0]}"#,"agent",0,false)?
+    assert ask(mut s,"measure",q).text == "[[0,[0,2,0]]]" && s.queries.len() == 1
+    assert s.undo()
+    assert ask(mut s,"measure",q).text == first
+}

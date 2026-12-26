@@ -1,0 +1,116 @@
+/// A single landing, expanded into ordinary position keys for undo, replay and the crew.
+namespace studio
+
+/// Vertical clearance above a flat top, using the same world bounds as "on".
+/// Nothing to land on at this time if the object is off the edge.
+priv fn landing_gap(d: Doc, id: u32, base: u32, t: f32) -> Option<f32> {
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    let b = d.bounds_at(id, w)
+    if b.is_empty() { return .None }
+    if base == 0 { return .Some(b.min.y) }
+    let a = d.bounds_at(base, w)
+    if a.is_empty() || b.max.x <= a.min.x || b.min.x >= a.max.x || b.max.z <= a.min.z || b.min.z >= a.max.z { return .None }
+    .Some(b.min.y - a.max.y)
+}
+
+/// Inserting a key in a smooth stretch can change the curve on the far side of a neighbour.
+/// Probe each outside stretch, including the parts split by either new boundary key.
+priv fn unchanged_outside(old: Track, new: Track, from: f32, to: f32, length: f32) -> bool {
+    let a: f32 = 0.0
+    for i in 0..old.keys.len() + 1 {
+        let b = if i < old.keys.len() { old.keys[i].t } else { length }
+        for side in 0..2 {
+            let lo = if side == 0 { a } else { std.f32.max(a, to) }
+            let hi = if side == 0 { std.f32.min(b, from) } else { b }
+            if hi <= lo { continue }
+            for j in 0..5 {
+                let t = lo + (hi - lo) * j.to_f32() * 0.25
+                if std.f32.abs(old.at(t) - new.at(t)) > 0.00001 { return false }
+            }
+        }
+        a = b
+    }
+    true
+}
+
+priv fn read_settle(d: Doc, at: u64, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let o = d.objects[at]
+    let .Some(x) = v.get_view("on") else { fail trouble("settle needs a flat surface with \"on\", such as \"Desk\" or \"ground\"") }
+    let base: u32 = if x.as_str() == .Some("ground") { 0 } else {
+        let id = find(d, x)?
+        let .Some(j) = d.index(id) else { fail missing(id) }
+        if inside(d, j, o.id) || inside(d, at, id) { fail trouble("\"${o.name}\" needs a separate surface to land on") }
+        id
+    }
+    let .Some(lo) = v.get_view("from") else { fail trouble("give settle a stretch around one landing with \"from\" and \"to\"") }
+    let .Some(hi) = v.get_view("to") else { fail trouble("give settle a stretch around one landing with \"from\" and \"to\"") }
+    let from = num(lo, "from")?
+    let to = num(hi, "to")?
+    if from < 0.0 || to > d.length || to - from < 0.002 { fail trouble("settle needs \"from\" and \"to\" inside the scene, at least 0.002 seconds apart") }
+    let guard = true
+    if v.get_view("preserve_outside") is .Some(p) {
+        let .Some(b) = p.as_bool() else { fail trouble("\"preserve_outside\" should be true or false") }
+        guard = b
+    }
+
+    // Start at the middle so a level hover settles there. Search the window, then
+    // refine the best sample locally: the deepest dip is often between keys.
+    let t = (from + to) * 0.5
+    let gap = landing_gap(d, o.id, base, t) ?? 1.0e9
+    let step = (to - from) / 64.0
+    for k in 0..65 {
+        let q = from + step * k.to_f32()
+        if landing_gap(d, o.id, base, q) is .Some(g) { if g < gap { gap = g; t = q } }
+    }
+    if gap >= 1.0e9 { fail trouble("no visible part of \"${o.name}\" passes over that surface in this stretch") }
+    for _ in 0..8 {
+        step *= 0.5
+        for q in [t - step, t + step] {
+            if q < from || q > to { continue }
+            if landing_gap(d, o.id, base, q) is .Some(g) { if g < gap { gap = g; t = q } }
+        }
+    }
+    if std.f32.abs(gap) < 0.00001 { return [] }
+    if guard && (t - from <= 0.0005 || to - t <= 0.0005) { fail trouble("the lowest point is at the edge. Widen the stretch to put it inside, or use preserve_outside:false") }
+
+    // Move vertically in the world, even for a tilted, scaled parent. Only key axes that move.
+    let by = v3(0.0, -gap, 0.0)
+    if d.index(o.parent) is .Some(i) {
+        let w: Vec<math.Transform> = []
+        d.worlds(t, mut w)
+        by = w[i].inverse().transform_vector3(by)
+    }
+    let change: [f32; 3] = [by.x, by.y, by.z]
+    let out: Vec<Cmd> = []
+    let trial = d.clone()
+    let times: Vec<f32> = if guard { [t, from, to] } else { [t] }
+    for c in 0..3 {
+        if std.f32.abs(change[c]) < 0.0000001 { continue }
+        let ch = c.to_u8()
+        let old = Track { ch, keys: [] }
+        for tr in o.tracks { if tr.ch == ch { old = tr.clone() } }
+        for q in times {
+            let p = o.pose(q).pos
+            let value = if c == 0 { p.x } else if c == 1 { p.y } else { p.z }
+            let key = Key { t: q, v: value + (if q == t { change[c] } else { 0.0 }) }
+            let keep = false
+            for k in old.keys {
+                if std.f32.abs(k.t - q) <= 0.0005 { key.ease = k.ease; keep = q != t; break }
+                if k.t < q && q == to { key.ease = k.ease }
+            }
+            if keep { continue }
+            trial.objects[at].set_key(ch, key)
+            out.push(Cmd.Key { id: o.id, ch, key })
+        }
+        if !guard || old.keys.len() == 0 { continue }
+        for new in trial.objects[at].tracks {
+            if new.ch == ch && !unchanged_outside(old, new, from, to, d.length) {
+                fail trouble("that would change \"${o.name}\"'s ${CHANNELS[c]} curve outside the stretch. Widen it to include the neighbouring keys or use preserve_outside:false")
+            }
+        }
+    }
+    let left = landing_gap(trial, o.id, base, t) ?? 1.0e9
+    if !std.f32.is_finite(left) || std.f32.abs(left) > 0.0001 { fail trouble("\"${o.name}\" can't reach that surface with a position key. Check its pins, goals and parent") }
+    out
+}

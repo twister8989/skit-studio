@@ -1,0 +1,226 @@
+/// Movements that go from one character to another. A motion is a scene of bare joints; putting it on
+/// a character matches joints by what they are called, and scales the travel to the character's size.
+namespace studio
+
+/// The plain name for a joint, whatever style it is written in: "Left_Upper_Arm", "arm.L" and
+/// "Arm L" are all "arm l".
+pub fn joint_word(name: str) -> str {
+    let s = std.text.ascii_lower_str(name).replace("_", " ").replace(".", " ").replace("-", " ").replace("(", " ").replace(")", " ")
+    let side: str = ""
+    let upper = false
+    let lower = false
+    let what: str = ""
+    for w in s.split(" ") {
+        if w == "" { continue }
+        if w == "l" || w == "left" { side = " l"; continue }
+        if w == "r" || w == "right" { side = " r"; continue }
+        if w == "upper" || w == "up" { upper = true; continue }
+        if w == "lower" || w == "low" { lower = true; continue }
+        if w == "joint" || w == "bone" || w == "group" || w == "jnt" { continue }
+        let q: str = match w {
+            "pelvis" | "hip" | "waist" => "hips",
+            "torso" | "body" | "ribs" => "chest",
+            "abdomen" | "belly" => "spine",
+            "upperarm" => "arm",
+            "lowerarm" | "forearm" => "forearm",
+            "upperleg" => "thigh",
+            "lowerleg" | "calf" => "shin",
+            "palm" | "claw" | "paw" => "hand",
+            "boot" | "shoe" => "foot",
+            _ => w,
+        }.clone()
+        what = if what == "" { q } else { "$what $q" }
+    }
+    if what == "arm" && lower { what = "forearm" }
+    if what == "leg" { what = if lower { "shin" } else { "thigh" } }
+    if upper && what != "arm" && what != "thigh" { what = "upper $what" }
+    "$what$side"
+}
+
+/// Joints whose turns come from a pin or a reach at some point between two times.
+priv fn driven(d: Doc, from: f32, to: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        let held = o.reach != 0 && o.while_.x <= to && o.while_.y >= from
+        for p in o.pins { if p.from <= to + 1.0 && p.to >= from - 1.0 { held = true } }
+        if !held { continue }
+        let (top, _) = limb_of(d, i, if o.pins.len() > 0 { o.pins[0].limb } else { 0 })
+        let at = i
+        loop {
+            if !out.contains(d.objects[at].id) { out.push(d.objects[at].id) }
+            if d.objects[at].id == top { break }
+            let .Some(up) = d.index(d.objects[at].parent) else { break }
+            at = up
+        }
+    }
+    out
+}
+
+/// Lifts a movement off a character, starting at the origin and facing the front.
+pub fn motion_from(d: Doc, id: u32, from: f32, to: f32) -> Doc fails { Trouble } {
+    let .Some(top) = d.index(id) else { fail missing(id) }
+    if to <= from { fail trouble("\"to_time\" must be later than \"from_time\"") }
+    let ids: Vec<u32> = [id]
+    for x in d.below(id) { if d.index(x) is .Some(i) { if d.objects[i].kind == .Group { ids.push(x) } } }
+    let soft = driven(d, from, to)
+    let start = d.objects[top].pose(from)
+    let m = Doc.new()
+    m.length = to - from
+    let face = math.Quat.from_rotation_y(-start.turn.y * RAD)
+    // What a pin or a goal does to a limb is written down as plain turns, 15 a second, so the motion
+    // needs no goals of its own.
+    let n = std.f32.max(1.0, std.f32.round((to - from) * 15.0)).to_u32()
+    let frames: Vec<Vec<math.Transform>> = []
+    if soft.len() > 0 {
+        for k in 0..n + 1 {
+            let w: Vec<math.Transform> = []
+            d.worlds(from + (to - from) * k.to_f32() / n.to_f32(), mut w)
+            frames.push(move w)
+        }
+    }
+    for i in 0..ids.len() {
+        let .Some(at) = d.index(ids[i]) else { continue }
+        let o = d.objects[at]
+        // A group inside something that isn't a joint hangs from the nearest joint above.
+        let up = o.parent
+        loop { if ids.contains(up) || up == 0 { break }; if d.index(up) is .Some(q) { up = d.objects[q].parent } else { up = 0 } }
+        let j = Object { id: i.to_u32() + 1, name: o.name.clone(), kind: .Group, parent: if i == 0 { 0 } else { moved_id(ids, 1, up) }, pos: if i == 0 { math.Vec3.ZERO } else { o.pos }, turn: if i == 0 { math.Vec3.ZERO } else { o.turn }, tracks: [], pins: [] }
+        if soft.contains(o.id) && d.index(o.parent) is .Some(pi) {
+            let last = o.pose(from).turn
+            for k in 0..n + 1 {
+                let q = matrix_quat(frames[k.to_u64()][pi]).conjugate().mul(matrix_quat(frames[k.to_u64()][at]))
+                last = near_turn(quat_turn(q), last)
+                let t = (to - from) * k.to_f32() / n.to_f32()
+                j.set_key(3, Key { t, v: last.x })
+                j.set_key(4, Key { t, v: last.y })
+                j.set_key(5, Key { t, v: last.z })
+            }
+        }
+        for tr in o.tracks {
+            if tr.ch > 8 || (tr.ch >= 3 && tr.ch < 6 && soft.contains(o.id)) { continue }
+            // Where it is at each end, then every key between.
+            let list: Vec<Key> = [Key { t: 0.0, v: tr.at(from) }]
+            let last = Key { t: to - from, v: tr.at(to) }
+            for q in tr.keys { if q.t > from + 0.0005 && q.t < to - 0.0005 { list.push(Key { t: q.t - from, v: q.v, ease: q.ease, tangent: q.tangent }) } else if q.t <= from + 0.0005 { list[0].ease = q.ease } }
+            for q in tr.keys {
+                if std.f32.abs(q.t - from) <= 0.0005 { list[0].tangent = q.tangent }
+                if std.f32.abs(q.t - to) <= 0.0005 { last.tangent = q.tangent }
+            }
+            list.push(last)
+            for q in list { j.set_key(tr.ch, q) }
+        }
+        if i == 0 {
+            // The path starts at the origin and heads the way the front faces. Its keys may not line up
+            // axis by axis, so sideways travel is written down at every moment any of them has one.
+            let when: Vec<f32> = [0.0]
+            for tr in j.tracks { if tr.ch == 0 || tr.ch == 2 { for q in tr.keys { if !when.contains(q.t) { when.push(q.t) } } } }
+            for a in 1..when.len() { let b = a; while b > 0 && when[b - 1] > when[b] { let x = when[b]; when[b] = when[b - 1]; when[b - 1] = x; b -= 1 } }
+            let keep: Vec<Track> = []
+            for tr in j.tracks { if tr.ch != 0 && tr.ch != 2 { keep.push(tr.clone()) } }
+            j.tracks = move keep
+            for t in when {
+                let p = o.pose(from + t).pos.sub(start.pos)
+                let g = face.mul_vec3(v3(p.x, 0.0, p.z))
+                j.set_key(0, Key { t, v: g.x })
+                j.set_key(2, Key { t, v: g.z })
+            }
+            for tr in mut j.tracks { for q in mut tr.keys { if tr.ch == 1 { q.v -= start.pos.y }; if tr.ch == 4 { q.v -= start.turn.y } } }
+        }
+        m.objects.push(move j)
+    }
+    m.next = ids.len().to_u32() + 1
+    m.ground = false
+    m
+}
+
+/// How tall something stands when nothing moves it.
+pub fn stand_height(d: Doc, id: u32) -> math.Vec3 {
+    let still = d.clone()
+    for o in mut still.objects { o.tracks.clear(); o.pins.clear(); o.reach = 0 }
+    let b = still.bounds(id, 0.0)
+    if b.is_empty() { math.Vec3.ZERO } else { b.max.sub(b.min) }
+}
+
+/// {op: "perform", part: "Stumble", object: "Robot", time: 2, speed: 1, blend: 0.2}
+pub fn Session.perform(mut s: Session, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let d = s.doc
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let ok = false
+            for w in ["op", "part", "object", "id", "time", "speed", "blend", "note"] { if w == keys[i] { ok = true } }
+            if !ok { fail trouble("\"${keys[i]}\" does nothing in \"perform\". It takes part, object, time, speed and blend") }
+        }
+    }
+    let .Some(px) = v.get_view("part") else { fail trouble("say which \"part\": the name of a motion in the library") }
+    let k = s.shelf.part(text(px, "part")?)?
+    let f = s.shelf.parts[k]
+    if f.kind != "motion" { fail trouble("\"${f.name}\" is a model, not a motion. Add it with {\"op\": \"add\", \"part\": \"${f.name}\"}") }
+    let id = subject(d, v)?
+    let .Some(top) = d.index(id) else { fail missing(id) }
+    let at: f32 = if v.get_view("time") is .Some(x) { num(x, "time")? } else { 0.0 }
+    let speed: f32 = if v.get_view("speed") is .Some(x) { num(x, "speed")? } else { 1.0 }
+    if speed <= 0.0 { fail trouble("\"speed\" must be above 0; 2 is twice as fast") }
+    let blend: f32 = if v.get_view("blend") is .Some(x) { std.f32.max(0.0, num(x, "blend")?) } else { 0.0 }
+    let m = read_doc(f.body)?
+    let root = root_of(m)?
+    let tall = stand_height(d, id).y
+    let grow: f32 = if f.size.y > 0.0 && tall > 0.0 { tall / f.size.y } else { 1.0 }
+    let begin = d.objects[top].pose(at)
+    let face = math.Quat.from_rotation_y(begin.turn.y * RAD)
+    let tree = d.below(id)
+    let out: Vec<Cmd> = []
+    let lost: Vec<str> = []
+    let used: Vec<u32> = []
+    let end = at + m.length / speed
+    for j in 0..m.objects.len() {
+        let o = m.objects[j]
+        let to: u64 = top
+        if j != root {
+            let word = joint_word(o.name)
+            let hit = false
+            for x in tree {
+                let .Some(i) = d.index(x) else { continue }
+                // Only joints: a shape called "Head" sits inside the group that turns it.
+                if d.objects[i].kind != .Group || used.contains(x) || joint_word(d.objects[i].name) != word { continue }
+                to = i
+                hit = true
+                break
+            }
+            if !hit { if o.tracks.len() > 0 { lost.push(o.name.clone()) }; continue }
+        }
+        let q = d.objects[to]
+        used.push(q.id)
+        if o.tracks.len() == 0 { continue }
+        let now = q.pose(at)
+        for tr in o.tracks {
+            // The old keys in this stretch make way.
+            for old in q.tracks { if old.ch == tr.ch { for y in old.keys { if y.t >= at - 0.0005 && y.t <= end + 0.0005 { out.push(Cmd.Unkey { id: q.id, ch: tr.ch, t: y.t }) } } } }
+        }
+        let was: [f32; 9] = [o.pos.x, o.pos.y, o.pos.z, o.turn.x, o.turn.y, o.turn.z, 1.0, 1.0, 1.0]
+        let base: [f32; 9] = if j == root { [begin.pos.x, begin.pos.y, begin.pos.z, 0.0, begin.turn.y, 0.0, q.scale.x, q.scale.y, q.scale.z] } else { [q.pos.x, q.pos.y, q.pos.z, q.turn.x, q.turn.y, q.turn.z, q.scale.x, q.scale.y, q.scale.z] }
+        let nows: [f32; 9] = [now.pos.x, now.pos.y, now.pos.z, now.turn.x, now.turn.y, now.turn.z, now.scale.x, now.scale.y, now.scale.z]
+        for tr in o.tracks {
+            let c = tr.ch.to_u64()
+            if blend > 0.0 { out.push(Cmd.Key { id: q.id, ch: tr.ch, key: Key { t: at, v: nows[c] } }) }
+            for y in tr.keys {
+                if blend > 0.0 && y.t / speed < blend - 0.0005 { continue }
+                let val: f32 = if c < 3 {
+                    if j == root && c != 1 {
+                        // Sideways travel turns with the character.
+                        let g = face.mul_vec3(o.pose(y.t).pos)
+                        base[c] + (if c == 0 { g.x } else { g.z }) * grow
+                    } else { base[c] + (y.v - was[c]) * grow }
+                } else if c < 6 { base[c] + y.v - was[c] } else { base[c] * y.v }
+                let factor: f32 = if c < 3 { grow } else if c < 6 { 1.0 } else { base[c] }
+                out.push(Cmd.Key { id: q.id, ch: tr.ch, key: Key { t: at + y.t / speed, v: val, ease: y.ease, tangent: rate_scaled(y, speed * factor) } })
+            }
+        }
+    }
+    if used.len() < 2 && m.objects.len() > 2 {
+        fail trouble("\"${d.objects[top].name}\" has none of the joints this motion moves. Name its groups Hips, Chest, Neck, Head, Arm L, Forearm L, Hand L, Thigh L, Shin L, Foot L and so on. The motion uses ${list_of(lost)}")
+    }
+    if lost.len() > 0 { s.notes.push("\"${f.name}\" also moves ${list_of(lost)}, which \"${d.objects[top].name}\" doesn't have, so that was left out.") }
+    for x in tree { if d.index(x) is .Some(i) { if d.objects[i].reach != 0 || d.objects[i].pins.len() > 0 { let hit = d.objects[i].reach != 0; for p in d.objects[i].pins { if p.from < end && p.to > at { hit = true } }; if hit { s.notes.push("\"${d.objects[i].name}\" is still held by its own ${if d.objects[i].reach != 0 { "goal" } else { "pin" }} during this, which wins over the motion.") } } } }
+    out
+}

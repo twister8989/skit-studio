@@ -1,0 +1,165 @@
+namespace photo
+
+@derive(Copy)
+priv struct Film {
+    view: studio.View
+    width: u32
+    height: u32
+    samples: u32
+    aperture: f32
+    focus: f32
+    noise: f32 = 0.0
+}
+
+/// The RNG and the two subpixel offsets resume at exactly the next sample.
+@derive(Copy)
+priv struct Sample {
+    sum: Pixel = Pixel {}
+    rng: u32 = 0
+    u: f32 = 0.0
+    v: f32 = 0.0
+    count: u32 = 0
+    mean: f32 = 0.0
+    m2: f32 = 0.0
+}
+
+/// A session has immutable geometry, lights, materials, lens settings and
+/// path depth. One accumulation is retained, bounded by the maximum still.
+priv struct Accum {
+    image: Vec<Sample> = []
+    clean: Vec<f32> = []
+    previous: Option<Film> = .None
+    paths: u64 = 0
+    carried: u64 = 0
+}
+
+priv fn reuse_count(a: Accum, c: Film) -> u32 {
+    let .Some(last) = a.previous else { return 0 }
+    if c.noise != last.noise || c.samples < last.samples || last.width != c.width || last.height != c.height ||
+        c.aperture != last.aperture || c.focus != last.focus || c.view.focal != last.view.focal { return 0 }
+    let x = last.view.lens
+    let y = c.view.lens
+    if x.eye.sub(y.eye).length_sq() != 0.0 || x.fwd.sub(y.fwd).length_sq() != 0.0 ||
+        x.right.sub(y.right).length_sq() != 0.0 || x.up.sub(y.up).length_sq() != 0.0 { return 0 }
+    last.samples
+}
+
+/// Estimate the standard error of bounded luminance with Welford's
+/// recurrence. Test at batch boundaries only. Requiring sixteen initial
+/// paths protects edges and poorly sampled highlights from early stopping.
+priv fn converged(n: u32, m2: f32, threshold: f32) -> bool {
+    if threshold <= 0.0 || n < 16 || n % 8 != 0 { return false }
+    m2 <= threshold*threshold*n.to_f32()*(n-1).to_f32()
+}
+
+priv fn sample_pixel(w: World, camera: Film, index: u32, first: u32, previous: Sample) -> Sample needs { Rays } {
+    let px = previous.sum
+    let mean: f32 = if first == 0 { 0.0 } else { previous.mean }
+    let m2: f32 = if first == 0 { 0.0 } else { previous.m2 }
+    let count = first
+    if first > 0 && converged(previous.count,m2,camera.noise) { return previous }
+    let view = camera.view
+    let lens = view.lens
+    let x = (index % camera.width).to_f32() - view.cx
+    let y = view.cy - (index / camera.width).to_f32()
+    let r = previous.rng
+    let u = previous.u
+    let v = previous.v
+    if first == 0 {
+        r = index
+        u = rand(mut r)
+        v = rand(mut r)
+        px = Pixel {}
+    }
+    let aperture_frame = disk_frame(lens.fwd)
+    for i in first..camera.samples {
+        let dir = lens.fwd.add(lens.right.scale((x+u)/view.focal)).add(lens.up.scale((y-v)/view.focal))
+        let o = lens.eye
+        if camera.aperture > 0.0 {
+            let offset = disk_sample(aperture_frame,mut r).scale(camera.aperture*std.f32.sqrt(rand(mut r)))
+            o = o.add(offset)
+            dir = dir.sub(offset.scale(1.0/camera.focus))
+        }
+        let prev = px.radiance
+        trace(w,o,studio.unit(dir),mut r,mut px)
+        count = i+1
+        if camera.noise > 0.0 {
+            let v3 = px.radiance.sub(prev)
+            let l = std.f32.max(0.0, film_luma(v3.x,v3.y,v3.z))
+            let signal = std.f32.sqrt(l/(l+0.12))
+            let delta = signal-mean
+            mean += delta/count.to_f32()
+            m2 += delta*(signal-mean)
+        }
+        u += 0.754877666
+        v += 0.569840296
+        if u >= 1.0 { u -= 1.0 }
+        if v >= 1.0 { v -= 1.0 }
+        if converged(count,m2,camera.noise) { break }
+    }
+    Sample { sum: px, rng: r, u, v, count, mean, m2 }
+}
+
+priv fn pack(mut data: Vec<f32>, v: math.Vec3) {
+    data.push(v.x)
+    data.push(v.y)
+    data.push(v.z)
+}
+
+priv fn accumulate(w: World, c: Film, mut a: Accum) -> u32 needs { Rays, std.tasks.Tasks } {
+    let first = reuse_count(a,c)
+    let count = c.width.to_u64()*c.height.to_u64()
+    if first < c.samples { a.clean = [] }
+    if a.image.len() != count {
+        a.image = []
+        a.image = Vec.filled(count, Sample {})
+    }
+    if first < c.samples {
+        std.tasks.par_for_chunks_mut(mut a.image.view_of_mut(), 64, |tile: u64, mut chunk: [Sample]| -> () {
+            for i in 0..chunk.len() { chunk[i] = sample_pixel(w,c,(tile*64+i).to_u32(),first,chunk[i]) }
+        })
+    }
+    a.carried = if first == 0 { 0 } else { a.paths }
+    if first < c.samples {
+        a.paths = 0
+        for p in a.image { a.paths += p.count.to_u64() }
+    }
+    a.previous = .Some(c)
+    first
+}
+
+/// Preserve all linear samples for progressive refinement.
+priv fn resolve_film(a: Accum, c: Film, settings: std.json.Value) -> Vec<f32> needs { Denoise } {
+    let rgb: Vec<f32> = Vec.with_capacity(3*a.image.len())
+    let alb: Vec<f32> = Vec.with_capacity(3*a.image.len())
+    let norm: Vec<f32> = Vec.with_capacity(3*a.image.len())
+    for p in a.image {
+        let inv = 1.0/p.count.to_f32()
+        pack(mut rgb,p.sum.radiance.scale(inv))
+        pack(mut alb,p.sum.albedo.scale(inv))
+        pack(mut norm,p.sum.normal.scale(inv))
+    }
+    let denoise = if settings.get_view("denoise") is .Some(x) { x.as_bool() ?? true } else { true }
+    clean_rgb(c.width,c.height,move rgb,alb,norm,denoise)
+}
+
+@derive(Copy)
+priv struct Grade {
+    exposure: f32
+    bloom: f32
+    grain: f32
+}
+
+priv fn grade(v: std.json.Value) -> Grade {
+    Grade { exposure: number(v,"exposure",1.0), bloom: number(v,"bloom",0.04), grain: number(v,"grain",0.0025) }
+}
+
+/// Reuse only one linear image. Any additional sampling clears it in accumulate.
+/// One-shot CLI renders do not pay for a retained copy.
+priv fn expose(mut a: Accum, c: Film, v: std.json.Value, g: Grade, retain: bool) -> Vec<u8> needs { Denoise } {
+    let rgb = if retain {
+        if a.clean.len() == 0 { a.clean = resolve_film(a,c,v) }
+        a.clean.clone()
+    } else { resolve_film(a,c,v) }
+    finish_rgb(c.width,c.height,move rgb,g.exposure,g.bloom,g.grain)
+}

@@ -1,0 +1,33 @@
+namespace studio
+
+/// Agent shorthand for sRGB base colour, roughness and metallic fraction.
+/// These become ordinary properties on an editable shape. No registry or
+/// new format is needed to replay, export or open an existing document.
+priv fn finish_preset(name: str) -> (u32,f32,f32) fails { Trouble } {
+    let k = std.text.ascii_lower_str(name.trim()).replace("_"," ").replace("-"," ")
+    if k == "oak"           { return (0xab8056,0.46,0.0) }
+    if k == "walnut"        { return (0x69432c,0.39,0.0) }
+    if k == "maple"         { return (0xdcb887,0.45,0.0) }
+    if k == "ash"           { return (0xc9ad88,0.51,0.0) }
+    if k == "pine"          { return (0xd3a56c,0.56,0.0) }
+    if k == "cherry"        { return (0x9c4e34,0.35,0.0) }
+    if k == "ebony"         { return (0x342421,0.29,0.0) }
+    if k == "steel"         { return (0xb8bcbf,0.25,0.97) }
+    if k == "brushed steel" { return (0xc5c7c6,0.38,0.95) }
+    if k == "warm brass"    { return (0xd59b54,0.31,0.92) }
+    if k == "brass"         { return (0xe0bd79,0.26,0.97) }
+    if k == "copper"        { return (0xe9a27b,0.25,0.98) }
+    if k == "chrome"        { return (0xc5c7cd,0.08,1.0) }
+    if k == "gold"          { return (0xffcf69,0.18,1.0) }
+    if k == "aluminum" || k == "aluminium" { return (0xe1e3e4,0.3,0.96) }
+    if k == "ceramic"       { return (0xe4e3da,0.17,0.0) }
+    if k == "marble"        { return (0xe3dfd7,0.23,0.0) }
+    if k == "slate"         { return (0x51565d,0.67,0.0) }
+    if k == "concrete"      { return (0x999790,0.86,0.0) }
+    if k == "linen"         { return (0xcebfa7,0.88,0.0) }
+    if k == "leather"       { return (0x78432d,0.46,0.0) }
+    if k == "rubber"        { return (0x242424,0.78,0.0) }
+    if k == "painted white" { return (0xf1eee7,0.42,0.0) }
+    if k == "glass"         { return (0xbfd4db,0.06,0.0) }
+    fail trouble("unknown material \"$name\". Try oak, walnut, steel, warm brass, ceramic, slate, rubber or linen")
+}

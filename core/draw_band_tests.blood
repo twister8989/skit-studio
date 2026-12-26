@@ -1,0 +1,24 @@
+namespace studio
+
+test "banded depth testing matches a full frame across uneven cuts and the near plane" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Near","pos":[0.37,0.1,-0.35],"size":[0.3,2,1],"turn":[23,11,15]},
+        {"op":"add","shape":"ball","name":"Far","pos":[0.1,0,-2],"size":[2,2,2]},
+        {"op":"add","shape":"box","name":"Panel","pos":[-0.6,0,-1.1],"size":[0.5,1.8,0.16],"turn":[8,26,28]}
+    ]"#, "agent", 0, false)?
+    let m = Meshes.new()
+    m.ready(s.doc)
+    let lens = Lens.look(math.Vec3.ZERO, v3(0.0, 0.0, -1.0), 76.0)
+    for fine in [1u32, 2u32] {
+        let shot = Shot { w: 131, h: 101, t: 0.0, lens, mode: .Beauty, names: false, fine }
+        let plan = prepare_frame(s.doc, m, shot, SheetShadows {}, true)
+        let pix: Vec<u8> = []
+        for j in 0u32..4 {
+            let strip = plan.band(s.doc, m, j * shot.h / 4, (j + 1) * shot.h / 4)
+            pix.push_bytes(strip.view_of())
+        }
+        let expected = draw(s.doc, m, shot)
+        assert pix == expected
+    }
+}

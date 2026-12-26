@@ -1,0 +1,60 @@
+namespace photo
+
+test "screen tolerance tightens for larger, closer and zoomed-in meshes" {
+    let b = math.Aabb { min:math.Vec3.ONE.scale(-0.5),max:math.Vec3.ONE.scale(0.5) }
+    let view = studio.View.new(studio.Lens.look(math.Vec3.Z.scale(4.0),math.Vec3.ZERO,55.0),640,480)
+    let t = math.Transform.IDENTITY
+    let near = tolerance(b,t,view,1.0)
+    t.translation.z = -12.0
+    let distant = tolerance(b,t,view,1.0)
+    assert distant > near && near > 0.0
+    t.x_axis.x = 8.0
+    assert tolerance(b,t,view,1.0) < distant
+    t.translation.z = 3.6
+    assert tolerance(b,t,view,1.0) == 0.0
+    view.focal *= 4.0
+    assert tolerance(b,math.Transform.IDENTITY,view,1.0) < near
+}
+
+test "shared draft meshes respect a close instance, skip skinning and restore full ray geometry" {
+    provide { MeshOpt, std.tasks.PoolTasks } {
+        let d = studio.read_doc(r#"{"skit":1,"next":3,"objects":[
+            {"id":1,"name":"Far","kind":"shape","shape":"ring","pos":[0,0,-12]},
+            {"id":2,"name":"Near","kind":"shape","shape":"ring","pos":[0,0,1.95]}]}"#)?
+        let settings = std.json.Value.parse(r#"{"camera":{"from":[0,0,2],"look_at":[0,0,0],"fov":45},"width":128,"height":96,"draftError":1}"#)?
+        let scene = prepare(d,settings)?
+        let shot = scene.shot
+        let c = film(shot,settings,"draft",false)?
+        let k = scene.meshes.of(d.objects[0])
+        let saved = 0u64
+        assert select_levels(mut scene,d,c.view,1.0,mut saved).len() == 0
+        assert scene.levels[k].error == 0.0 && saved == 0
+        d.objects[1].hidden = true
+        d.objects[0].skin = [2]
+        assert select_levels(mut scene,d,c.view,1.0,mut saved).len() == 0
+        assert scene.levels[k].error == 0.0
+        d.objects[0].skin = []
+        let full = collect_triangles(d,scene.transforms,scene.meshes)
+        let exact = draft(d,scene.meshes,shot,c)
+        let zero = std.json.Value.parse(r#"{"draftError":0}"#)?
+        assert reduced_draft(mut scene,d,shot,c,zero,mut saved)? == exact
+        let first = reduced_draft(mut scene,d,shot,c,settings,mut saved)?
+        assert scene.levels[k].error != 0.0
+        if scene.levels[k].error > 0.0 {
+            let slot = scene.levels[k].proxy
+            assert saved > 0 && saved*3+scene.meshes.all[slot].ix.len() == full.ix.len()
+            assert scene.meshes.all[slot].p.len() < scene.meshes.all[k].p.len()
+        } else {
+            // Optional library absent or no legal reduction.
+            assert saved == 0 && first == exact
+        }
+        let count = scene.meshes.all.len()
+        let next = 0u64
+        assert reduced_draft(mut scene,d,shot,c,settings,mut next)? == first
+        assert scene.meshes.all.len() == count && next == saved
+        let restored = collect_triangles(d,scene.transforms,scene.meshes)
+        assert restored.p == full.p && restored.ix == full.ix && restored.normal == full.normal
+        let bad = std.json.Value.parse(r#"{"draftError":"2"}"#)?
+        assert (try reduced_draft(mut scene,d,shot,c,bad,mut next)).is_err()
+    }
+}

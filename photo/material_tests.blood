@@ -1,0 +1,48 @@
+namespace photo
+
+test "brushed anisotropy stretches the highlight across the grooves" {
+    let n = math.Vec3.Z
+    let b = BSDF { n, v: n, nv: 1.0, f: math.Vec3.ONE, diffuse: math.Vec3.ZERO, a2: 0.01, reflectance: 1.0 }
+    let x = studio.unit(n.add(math.Vec3.X.scale(0.42)))
+    let y = studio.unit(n.add(math.Vec3.Y.scale(0.42)))
+    assert direct(b,y).x == direct(b,x).x
+    brush(mut b,0.1,0.4)
+    assert std.f32.abs(b.axis.dot(n)) < 0.00001
+    assert direct(b,y).x > direct(b,x).x*3.0
+    assert masking(b,y,y.z) < masking(b,x,x.z)
+}
+
+test "cloth response is reciprocal and includes the indirect fibre contribution" {
+    let n = math.Vec3.Z
+    let a = studio.unit(studio.v3(1.0,0.0,0.08))
+    let l = studio.unit(studio.v3(-0.2,1.0,0.36))
+    let b = BSDF { n, v: a, nv: a.z, f: math.Vec3.ZERO, diffuse: math.Vec3.ONE.scale(0.1),
+        a2: 0.4, reflectance: 0.0, sheen: 0.35 }
+    let front = direct(b,l).x/l.z
+    assert diffuse_weight(b,l).x > b.diffuse.x
+    b.v = l
+    b.nv = l.z
+    assert std.f32.abs(front-direct(b,a).x/a.z) < 0.00001
+    assert sheen_albedo(0.0) > 0.74 && sheen_albedo(1.0) < 0.09
+}
+
+test "brushed and linen presets can be switched off per material" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Finishes","next":3,"objects":[
+        {"id":1,"name":"A","kind":"shape","shape":"box"},
+        {"id":2,"name":"B","kind":"shape","shape":"box"}]}"#)?
+    let v = std.json.Value.parse(r#"{"materials":{"A":{"kind":"brushed"},"B":{"kind":"linen"}}}"#)?
+    let a = materials(d,0.0,v)
+    assert a[0].anisotropy > 0.0 && a[0].sheen == 0.0
+    assert a[1].sheen > 0.0 && a[1].anisotropy == 0.0
+    let z = std.json.Value.parse(r#"{"materials":{"A":{"kind":"brushed","anisotropy":0},"B":{"kind":"linen","sheen":0}}}"#)?
+    let b = materials(d,0.0,z)
+    assert b[0].anisotropy == 0.0 && b[1].sheen == 0.0
+}
+
+test "prefix finishes choose the longest name and exact materials take priority" {
+    let v = std.json.Value.parse(r#"{"prefixes":{"Deck plank":{"kind":"oak"},"Deck":{"kind":"stone"}},"materials":{"Deck plank 1":{"kind":"paint"}}}"#)?
+    assert word(finish_for(v,"Deck plank 1") ?? std.json.Value.Null,"kind") == "paint"
+    assert word(finish_for(v,"Deck plank 2") ?? std.json.Value.Null,"kind") == "oak"
+    assert word(finish_for(v,"Deck trim") ?? std.json.Value.Null,"kind") == "stone"
+    assert finish_for(v,"Other") is .None
+}

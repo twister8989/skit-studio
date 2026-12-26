@@ -1,0 +1,151 @@
+namespace studio
+
+test "verification samples pivots, speed and visible shape heights in one shared world" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Airframe","shape":"group","scale":[2,1,1]},
+        {"op":"add","name":"Left","shape":"box","parent":"Airframe","pos":[-1,1,0]},
+        {"op":"add","name":"Right","shape":"box","parent":"Airframe","pos":[1,1,0]},
+        {"op":"add","name":"Hidden","shape":"box","parent":"Airframe","hidden":true,"pos":[0,-10,0]},
+        {"op":"key","object":"Airframe","time":0,"pos.y":0,"ease":"linear"},
+        {"op":"key","object":"Airframe","time":2,"pos.y":4}
+    ]"#,"animator",0,false)?
+    let original = s.doc.clone()
+    let v = std.json.Value.parse(r#"{"frames":5,"fps":2,"checks":[
+        {"kind":"distance","object":2,"other":"Right","target":3.5,"tolerance":0.5},
+        {"kind":"height","object":"Right","min":1,"max":5},
+        {"kind":"speed","object":"Left","min":2,"max":2},
+        {"kind":"min_y","object":"Airframe","min":0.5}
+    ]}"#)?
+    let report = verify_run(s.doc,v)?
+    assert report.ok
+    assert report.text == r#"{"ok":true,"frames":5,"checks":[{"min":4,"max":4,"failures":0},{"min":1,"max":5,"failures":0},{"min":2,"max":2,"failures":0},{"min":0.5,"max":4.5,"failures":0}]}"#
+    assert s.doc == original
+}
+
+test "verification counts every failure but only returns the first requested absolute frames" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Car","shape":"box"},
+        {"op":"key","object":"Car","time":0,"pos.y":0,"ease":"linear"},
+        {"op":"key","object":"Car","time":4,"pos.y":8}
+    ]"#,"animator",0,false)?
+    let v = std.json.Value.parse(r#"{"frames":6,"start_frame":2,"fps":2,"limit":2,"checks":[
+        {"kind":"height","object":"Car","max":3},
+        {"kind":"speed","object":"Car","min":3}
+    ]}"#)?
+    let report = verify_run(s.doc,v)?
+    assert !report.ok
+    assert report.text == r#"{"ok":false,"frames":6,"checks":[{"min":2,"max":7,"failures":4,"samples":[[4,4],[5,5]]},{"min":2,"max":2,"failures":5,"samples":[[3,2],[4,2]]}]}"#
+    let brief = verify_run(s.doc,std.json.Value.parse(r#"{"frames":5,"fps":1,"limit":0,"checks":[{"kind":"height","object":1,"min":4}]}"#)?)?
+    assert !brief.ok && brief.text == r#"{"ok":false,"frames":5,"checks":[{"min":0,"max":8,"failures":2}]}"#
+}
+
+test "verification gap checks use the closest visible shape pair including negative overlaps" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Cabin"},
+        {"op":"add","shape":"box","name":"Far","parent":"Cabin","pos":[6,0,0]},
+        {"op":"add","shape":"box","name":"Near","parent":"Cabin","pos":[1.5,0,0]},
+        {"op":"add","shape":"box","name":"Ghost","parent":"Cabin","hidden":true},
+        {"op":"add","shape":"box","name":"Train"},
+        {"op":"key","object":"Train","time":0,"pos.x":0,"ease":"linear"},
+        {"op":"key","object":"Train","time":1,"pos.x":1}
+    ]"#,"animator",0,false)?
+    let report = verify_run(s.doc,std.json.Value.parse(r#"{"frames":3,"fps":2,"checks":[{"kind":"gap","object":"Cabin","other":"Train","min":0}]}"#)?)?
+    assert !report.ok
+    assert report.text == r#"{"ok":false,"frames":3,"checks":[{"min":-0.5,"max":0.5,"failures":1,"samples":[[2,-0.5]]}]}"#
+}
+
+test "verification uses original precision even when both rounded pivots coincide" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"L"},{"op":"add","shape":"group","name":"R","pos":[0.00004,0,0]}]"#,"x",0,false)?
+    let input = std.json.Value.parse(r#"{"frames":1,"checks":[{"kind":"distance","object":"L","other":"R","target":0,"tolerance":0.00001}]}"#)?
+    let result = verify_run(s.doc,input)?
+    assert !result.ok && result.text.contains(r#""failures":1"#)
+    assert std.json.Value.parse(result.text)?.is_object()
+}
+
+test "verification rejects invalid ranges, empty constraints and invalid selectors before sampling" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Root"},
+        {"op":"add","shape":"box","name":"Box","parent":"Root"},
+        {"op":"add","shape":"box","name":"Hidden","hidden":true}
+    ]"#,"x",0,false)?
+    for check in [
+        "null", "{}", r#"{"kind":"bogus","object":2,"min":1}"#, r#"{"kind":"height","object":1}"#,
+        r#"{"kind":"height","object":0,"min":0}"#,r#"{"kind":"height","object":"Missing","min":1}"#,
+        r#"{"kind":"gap","object":1,"other":2,"min":0}"#,r#"{"kind":"gap","object":2,"other":3,"min":0}"#,
+        r#"{"kind":"min_y","object":3,"min":0}"#,r#"{"kind":"distance","object":2,"min":0}"#,
+        r#"{"kind":"height","object":2,"min":2,"max":1}"#,r#"{"kind":"height","object":1,"min":0,"target":1}"#,
+        r#"{"kind":"height","object":2,"tolerance":1}"#,r#"{"kind":"height","object":2,"target":0,"tolerance":-1}"#,
+        r#"{"kind":"height","object":2,"min":0,"mx":1}"#,r#"{"kind":"speed","object":2,"max":10}"#
+    ] {
+        let spec = std.json.Value.parse("{\"frames\":1,\"checks\":[$check]}")?
+        assert (try verify_run(s.doc,spec)) is .Err(_)
+    }
+    for opt in [
+        r#""frames":0"#,r#""frames":1.5"#,r#""frames":4097"#,r#""frames":1,"fps":0"#,
+        r#""frames":1,"fps":1001"#,r#""frames":2,"start_frame":-1"#,r#""frames":1,"start_frame":1000000"#,
+        r#""frames":1,"limit":33"#,r#""frames":1,"time":2"#,r#""steps":1"#
+    ] {
+        let spec = std.json.Value.parse("{${opt},\"checks\":[{\"kind\":\"height\",\"object\":2,\"min\":0}]}")?
+        assert (try verify_run(s.doc,spec)) is .Err(_)
+    }
+}
+
+test "verification and position batches share sparse poses identical to the complete hierarchy" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Axis","turn":[0,11,0]},
+        {"op":"add","shape":"box","parent":"Axis","name":"Left","pos":[-0.8,0,0]},
+        {"op":"add","shape":"group","parent":"Axis","name":"Right","pos":[0.8,0,0]},
+        {"op":"add","shape":"box","name":"Unrelated","pos":[1,0,0]},
+        {"op":"add","shape":"group","name":"Late","scale":[1.3,0.9,1.2]},
+        {"op":"edit","object":"Axis","parent":"Late"},
+        {"op":"key","object":"Late","time":0,"pos":[0.5,1.1,2.53],"turn.y":-50},
+        {"op":"key","object":"Late","time":1,"pos":[2.6,4.3,0],"turn.y":120},
+        {"op":"key","object":"Left","time":0,"pos.z":3},
+        {"op":"key","object":"Left","time":1,"pos.z":-7}
+    ]"#,"test",0,false)?
+    let columns: Vec<u64> = [1,2,1,0]
+    let plan = pivot_plan(s.doc,columns)
+    assert plan.len() == 4
+    let selected: Vec<math.Transform> = []
+    let full: Vec<math.Transform> = []
+    let work = Work.new()
+    for i in 0..33 {
+        let t = i.to_f32()/32.0
+        pivot_sample(s.doc,plan,t,mut selected,mut work)
+        s.doc.worlds(t,mut full)
+        for k in columns {
+            assert selected[k].translation == full[k].translation
+            assert selected[k].x_axis == full[k].x_axis
+            assert selected[k].y_axis == full[k].y_axis
+            assert selected[k].z_axis == full[k].z_axis
+        }
+    }
+}
+
+test "verification falls back for pins, goals and skin dependencies" {
+    let s = Session.new()
+    let _ = s.run_json(HERO,"test",0,false)?
+    let columns: Vec<u64> = [0]
+    let i = pose_name(s.doc,"Foot L") ?? 0
+    s.doc.objects[i].pins.push(Pin { from:0.0,to:0.25,at:math.Vec3.ZERO,face:math.Quat.IDENTITY,lift:0.0,limb:0 })
+    assert pivot_plan(s.doc,columns).len() == 0
+    s.doc.objects[i].pins.clear()
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"Goal","pos":[-0.12,0.06,0]},{"op":"edit","object":"Foot L","reach":"Goal"}]"#,"test",0,false)?
+    let plan = pivot_plan(s.doc,columns)
+    assert plan.len() == 0
+    let selected: Vec<math.Transform> = []
+    let full: Vec<math.Transform> = []
+    let work = Work.new()
+    pivot_sample(s.doc,plan,0.5,mut selected,mut work)
+    s.doc.worlds(0.5,mut full)
+    assert selected[i].translation == full[i].translation
+    let other = Session.new()
+    let _ = other.run_json(SOFT,"test",0,false)?
+    assert pivot_plan(other.doc,columns).len() == 0
+}

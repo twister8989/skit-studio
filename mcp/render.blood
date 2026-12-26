@@ -1,0 +1,134 @@
+/// Capture the requested moment under the scene lock. The expensive mesh preparation,
+/// rasterization, PNG compression and base64 encoding run outside it.
+namespace skit
+
+priv const LIMIT: u64 = 4
+
+/// The crew is append-only. Each reply acknowledges just the news in its snapshot.
+@derive(Copy)
+pub struct Receipt { pub hand: u64, pub seen: u64, pub read: u64 }
+
+priv fn acknowledge(mut s: studio.Session, r: Receipt) {
+    // A newer reply may already have arrived.
+    s.crew[r.hand].seen = std.num.max(s.crew[r.hand].seen, r.seen)
+    s.crew[r.hand].read = std.num.max(s.crew[r.hand].read, r.read)
+}
+
+pub struct Render {
+    pub id: jsonrpc.Id
+    pub ticket: u64
+    pub wire: bool
+    pub scene: studio.Session
+    pub args: std.json.Value
+    pub prefix: str
+    pub applied: bool
+    pub receipt: Receipt
+}
+
+/// HTTP replies stay here only until the client reads them or closes its connection.
+pub struct Print { pub ticket: u64, pub receipt: Receipt, pub text: str = "", pub pos: u64 = 0 }
+
+priv fn signature(args: std.json.Value, from: str) -> str {
+    if args.get_view("who") is .Some(x) {
+        let w = (x.as_str() ?? "").trim().clone()
+        if w != "" && w != "you" { return w }
+    }
+    from.clone()
+}
+
+pub fn Desk.enqueue(mut d: Desk, jobs: std.sync.Channel<Render>, id: jsonrpc.Id, args: std.json.Value, applied: bool, wire: bool) -> (u64, str) needs { std.sys.Fs } {
+    // The desk is the only producer. Reserve space before committing a combined apply + look.
+    if jobs.len() >= LIMIT || (!wire && d.prints.len() >= LIMIT + 2) || jobs.is_closed() {
+        return (0, pack(studio.Answer { text: "Render queue is full. Nothing changed. Retry shortly.", bad: true, pic: .None }))
+    }
+    let prefix: str = ""
+    let look = std.json.Value.Null
+    // Do not register a newcomer before apply checks for conflicts.
+    let who = signature(args, d.from)
+    let seen: u64 = 0
+    let read: u64 = 0
+    for h in d.session.crew { if h.name == who { seen = h.seen; read = h.read; break } }
+    if applied {
+        let edit = std.json.object()
+        if args is .Object { keys, .. } {
+            for j in 0..keys.len() { let k = keys[j]; if k != "look" { if args.get_view(k) is .Some(v) { edit.push(k.clone(), v.to_owned()) } } }
+        }
+        let options = edit.finish()
+        if d.stocked.len() == 0 && uses_parts("apply", options) { d.stock() }
+        let errand = studio.Errand.None
+        let answer = d.session.tool(mut d.meshes, "apply", options, d.from, mut errand)
+        if answer.bad { return (0, pack(move answer)) }
+        prefix = move answer.text
+        if args.get_view("look") is .Some(v) { if v.is_object() { look = v.to_owned() } }
+    } else {
+        prefix = d.session.catch_up(who)
+        look = args.clone()
+    }
+    // Both tool and catch_up mark news read synchronously. Preserve the guard
+    // against pipelined edits until the client can read this asynchronous reply.
+    let hand = d.session.hand(who)
+    let receipt = Receipt { hand, seen: d.session.crew[hand].seen, read: d.session.crew[hand].read }
+    d.session.crew[hand].seen = seen
+    d.session.crew[hand].read = read
+    let scene = studio.Session.new()
+    scene.doc = d.session.doc.clone()
+    if uses_parts("look", look) {
+        if d.stocked.len() == 0 { d.stock() }
+        scene.shelf = d.session.shelf.clone()
+    }
+    d.tickets += 1
+    let t = d.tickets
+    if !wire { d.prints.push(Print { ticket: t, receipt }) }
+    let job = Render { id: id.clone(), ticket: t, wire, scene: move scene, args: move look, prefix: move prefix, applied, receipt }
+    assert jobs.try_send(move job).is_ok()
+    (t, "")
+}
+
+priv fn render_worker() needs { Studio, std.tasks.Tasks } {
+    // Workers sleep on the queue. Allocate a mesh cache only after the first job.
+    let .Some(first) = Studio.next_frame() else { return }
+    let m = studio.Meshes.new()
+    paint(move first, mut m)
+    while Studio.next_frame() is .Some(job) { paint(move job, mut m) }
+}
+
+/// File output keeps the whole PNG on the server, including for contact
+/// sheets. Return a normal look error so a successful apply stays committed.
+priv fn frame_answer(mut scene: studio.Session, mut m: studio.Meshes, args: std.json.Value) -> studio.Answer needs { Studio, std.tasks.Tasks } {
+    let .Some(output) = args.get_view("output") else { return render_look(mut scene, mut m, args) }
+    let path = output.as_str() ?? ""
+    if !path.ends_with(".png") || path.contains("\x00") || path.contains("\n") || path.contains("\r") {
+        return studio.Answer { text: "output must be a .png path on the server.", bad: true, pic: .None }
+    }
+    let a = render_look(mut scene, mut m, args)
+    if a.bad { return move a }
+    if move a.pic is .Some(p) {
+        let size = "${p.w}x${p.h}"
+        let bytes = png(move p)
+        if bytes.len() == 0 {
+            return studio.Answer { text: "Could not encode the PNG.", bad: true, pic: .None }
+        }
+        if Studio.save_frame(path, bytes) is .Some(full) {
+            let note = if a.text == "" { "" } else { "${a.text} " }
+            return studio.Answer { text: "${note}Saved $size $full", pic: .None }
+        }
+    }
+    studio.Answer { text: "Could not write $path.", bad: true, pic: .None }
+}
+
+priv fn paint(move job: Render, mut m: studio.Meshes) needs { Studio, std.tasks.Tasks } {
+    let a = frame_answer(mut job.scene, mut m, job.args)
+    if job.applied {
+        if a.bad { a.text = "But the look didn't work: ${a.text}"; a.bad = false }
+        if a.text != "" { a.text.push("\n") }
+    }
+    if job.prefix != "" { a.text = "${job.prefix}${a.text}" }
+    let out = std.bytes.Bytes.new()
+    try { jsonrpc.encode_result_raw_into(job.id, pack(move a), mut out)? } catch {
+        jsonrpc.Error { message, code, .. } => jsonrpc.encode_error_into(job.id, jsonrpc.RpcError.new(code, message.clone()), mut out)
+    }
+    if job.wire {
+        out.push_byte(10u8)
+        Studio.print(std.bytes.Bytes.into_str(move out) ?? "", .Some(job.receipt))
+    } else { Studio.finish_frame(job.ticket, std.bytes.Bytes.into_str(move out) ?? "") }
+}

@@ -1,0 +1,111 @@
+namespace photo
+
+priv struct Material {
+    surface: Finish
+    pattern: Pattern = Pattern {}
+    emission: f32
+    ior: f32 = 0.0
+    fixture: bool = false
+    anisotropy: f32 = 0.0
+    sheen: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Lamp {
+    at: math.Vec3
+    tint: math.Vec3
+    power: f32
+    radius: f32
+    down: f32
+}
+
+priv struct World {
+    tri: Triangles
+    id: u64
+    mats: Vec<Material>
+    coats: Vec<Patina> = []
+    glow_keys: Vec<u64> = []
+    finish_keys: Vec<(u64,std.json.Value)> = []
+    bank: Maps
+    lights: Fixtures
+    sky: studio.Sky
+    solar: DiskFrame = DiskFrame { x:math.Vec3.X, y:math.Vec3.Y }
+    hdri: Panorama = Panorama {}
+    ambient: f32
+    sun: f32
+    depth: u32
+    glass: bool
+    guide_id: u64 = 0
+}
+
+priv fn number(v: std.json.Value, name: str, default_: f32) -> f32 {
+    if v.get_view(name) is .Some(x) { if x.as_f64() is .Some(f) { return f.to_f32() } }
+    default_
+}
+
+priv fn word(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn color(v: std.json.Value, fallback: u32) -> math.Vec3 {
+    if v.get_view("color") is .Some(c) {
+        let hex = try { studio.read_color(c)? } catch { _ => fallback }
+        return studio.linear(hex)
+    }
+    studio.linear(fallback)
+}
+
+/// Resolve exact overrides first. Longest prefix wins regardless of file order.
+priv fn finish_for(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v.get_view("materials") is .Some(all) {
+        if all.get_view(name) is .Some(x) { return .Some(x.to_owned()) }
+    }
+    if v.get_view("prefixes") is .Some(prefixes) {
+        if prefixes is .Object { keys,values } {
+            let best: u64 = 0
+            let at: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i].len() > best && name.starts_with(keys[i]) { best = keys[i].len(); at = i }
+            }
+            if best > 0 { return .Some(values[at].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn materials(d: studio.Doc, t: f32, v: std.json.Value) -> Vec<Material> {
+    let mats: Vec<Material> = []
+    for o in d.objects {
+        let m = Material { surface: Finish { base: studio.linear(o.color), normal: math.Vec3.ZERO, rough: o.rough, metal: o.metal }, emission: o.glow_at(t) }
+        if finish_for(v,o.name) is .Some(x) {
+            if x.get_view("fixture") is .Some(q) { m.fixture = q.as_bool() ?? false }
+            m.ior = std.f32.clamp(number(x,"ior",0.0),0.0,4.0)
+            m.pattern = pattern(word(x, "kind"),o.id)
+            m.anisotropy = std.f32.clamp(number(x,"anisotropy",if m.pattern.kind == .Brushed { 0.4 } else { 0.0 }),0.0,1.0)
+            m.sheen = std.f32.clamp(number(x,"sheen",if m.pattern.kind == .Linen { 0.3 } else { 0.0 }),0.0,1.0)
+            m.surface.base = color(x, o.color)
+            m.surface.rough = std.f32.clamp(number(x, "rough", o.rough), 0.01, 1.0)
+            m.surface.metal = std.f32.clamp(number(x, "metal", o.metal), 0.0, 1.0)
+            m.emission = std.f32.max(0.0, number(x, "emission", m.emission))
+        }
+        mats.push(move m)
+    }
+    move mats
+}
+
+priv fn lights(v: std.json.Value, sky: studio.Sky) -> Fixtures {
+    let lamps: Vec<Lamp> = []
+    if v.get_view("lights") is .Some(xs) {
+        for i in 0..xs.len() {
+            if lamps.len() >= 64 { break }
+            if xs.at_view(i) is .Some(x) {
+                let at = studio.v3(number(x,"x",0.0), number(x,"y",0.0), number(x,"z",0.0))
+                lamps.push(Lamp { at, tint: color(x, 0xffffff), power: std.f32.max(0.0, number(x,"power",1.0)), radius: std.f32.max(0.0, number(x,"radius",0.05)), down: std.f32.clamp(number(x,"down",0.0),0.0,1.0) })
+            }
+        }
+    } else {
+        for l in sky.lamps { lamps.push(Lamp { at: l.at, tint: l.color, power: 1.0, radius: 0.06, down: 0.0 }) }
+    }
+    fixtures(move lamps)
+}

@@ -1,0 +1,27 @@
+namespace studio
+
+test "wide Schlick products match the reference fifth power" {
+    for i in 0..4097 {
+        let x = 1.0 - i.to_f32() / 4096.0
+        assert schlick5(x).to_bits() == std.f32.pow(x, 5.0).to_bits()
+    }
+}
+
+test "packed lamps match the scalar shader across reaches and partial groups" {
+    let light = Sky.of(Session.new().doc, 0.0, [])
+    let m = surface(v3(0.72,0.14,0.34), 0.35, 0.8, 0.02)
+    for i in 0..8 {
+        let q = i.to_f32()
+        light.lamps.push(Glow { at: v3(q - 3.0, q * 0.3, 1.5), color: v3(1.0, q, q * q), reach: 1.5 + q })
+        let lamps = pack_lamps(light)
+        for j in 0..33 {
+            let p = v3(j.to_f32() * 0.2 - 3.0, 0.0, 1.5)
+            let v = unit(v3(p.x, 0.7, -0.5))
+            for n in [math.Vec3.Y, math.Vec3.X, v, v.neg()] {
+                let a = shade_surface(light, p, m, n, v, 0.4, [])
+                let b = shade_surface(light, p, m, n, v, 0.4, lamps)
+                assert a == b
+            }
+        }
+    }
+}

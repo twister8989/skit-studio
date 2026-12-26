@@ -1,0 +1,135 @@
+/// A dimensional cut list for mixed stock shapes. Everything below is input
+/// sugar. The command log, undo and drawings only see ordinary Add commands.
+namespace studio
+
+priv struct PartFinish {
+    color: u32 = 0xb9c0cc
+    rough: f32 = 0.6
+    metal: f32 = 0.0
+    glow: f32 = 0.0
+}
+
+priv fn part_palette(v: std.json.Value) -> Vec<PartFinish> fails { Trouble } {
+    let result: Vec<PartFinish> = []
+    let .Some(src) = v.get_view("palette") else { return result }
+    if !src.is_array() || src.len()>512 { fail trouble("palette must contain at most 512 finishes") }
+    for i in 0..src.len() {
+        let row = src.at_view(i) ?? fail trouble("missing palette entry $i")
+        if !row.is_array() || row.len()<1 || row.len()>4 { fail trouble("palette entry $i needs [color,rough?,metal?,glow?]") }
+        let f = PartFinish { color: read_color(row.at_view(0) ?? fail trouble("missing color"))? }
+        if row.at_view(1) is .Some(x) { f.rough = num(x,"rough")? }
+        if row.at_view(2) is .Some(x) { f.metal = num(x,"metal")? }
+        if row.at_view(3) is .Some(x) { f.glow = num(x,"glow")? }
+        if f.rough<0.0 || f.rough>1.0 || f.metal<0.0 || f.metal>1.0 || f.glow<0.0 || f.glow>3.0 {
+            fail trouble("palette entry $i needs rough and metal in 0–1 and glow in 0–3")
+        }
+        result.push(f)
+    }
+    move result
+}
+
+priv fn part_finish(row: std.json.Value, palette: Vec<PartFinish>) -> PartFinish fails { Trouble } {
+    let .Some(x) = row.at_view(8) else { return PartFinish {} }
+    if x.is_null() { return PartFinish {} }
+    if x.as_u64() is .Some(k) {
+        if k>=palette.len() { fail trouble("no palette entry $k (first index is 0)") }
+        return palette[k].clone()
+    }
+    let label = text(x,"finish")?
+    if label.starts_with("#") { return PartFinish { color:read_color(x)? } }
+    let (color,rough,metal) = finish_preset(label)?
+    PartFinish { color,rough,metal }
+}
+
+// Convert once at the end, so a millimetre row and a decimal metre add agree.
+// Advancing by a rounded f32 spacing would accumulate error on long runs.
+priv fn part_value(v: std.json.Value, name: str) -> f64 fails { Trouble } {
+    let n = v.as_f64() ?? fail trouble("$name must be a number")
+    if !std.f32.is_finite(n.to_f32()) { fail trouble("$name is too large") }
+    n
+}
+
+priv fn part_row(mut out: Vec<Cmd>, row: std.json.Value, palette: Vec<PartFinish>, parent: u32, unit: f64) fails { Trouble } {
+    if !row.is_array() || row.len()<8 || row.len()>12 {
+        fail trouble("expected [name,shape,x,y,z,width,height,depth,finish?,bevel?,turn?,repeat?]")
+    }
+    let name = text(row.at_view(0) ?? fail trouble("missing name"),"name")?
+    if name.trim()=="" || name.len()>1024 { fail trouble("choose a name of 1–1024 bytes") }
+    let shape = read_shape(text(row.at_view(1) ?? fail trouble("missing shape"),"shape")?)?
+    let a: [f64;6] = [0.0;6]
+    for j in 0..6 {
+        a[j] = part_value(row.at_view(j+2) ?? fail trouble("missing dimension"),"position or size")?
+        if j>=3 && (a[j]/unit).to_f32()<=0.0 { fail trouble("dimensions must be positive") }
+    }
+    let f = part_finish(row,palette)?
+    let base = Object { id:0, name:name.clone(), parent, shape, color:f.color, rough:f.rough, metal:f.metal, glow:f.glow,
+        size:v3((a[3]/unit).to_f32(),(a[4]/unit).to_f32(),(a[5]/unit).to_f32()), tracks:[], pins:[] }
+    if row.at_view(9) is .Some(x) && !x.is_null() {
+        let bevel = part_value(x,"bevel")?/unit
+        if bevel<0.0 { fail trouble("bevel must be nonnegative") }
+        if bevel>0.0 { base.made = "{\"steps\":[{\"bevel\":${std.json.encode(bevel)}}]}" }
+    }
+    if row.at_view(10) is .Some(t) && !t.is_null() {
+        if !t.is_array() { fail trouble("turn must be three angles, in degrees") }
+        base.turn = vec(t,"turn")?
+    }
+    let count = 1u64
+    let start = 0u64
+    let numbered = false
+    let delta: [f64;3] = [0.0;3]
+    if row.at_view(11) is .Some(run) && !run.is_null() {
+        let .Object { keys, .. } = run else { fail trouble("repeat needs count and by") }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k!="count" && k!="by" && k!="start" { fail trouble("unsupported repeat field $k") }
+        }
+        let n = run.get_view("count") ?? fail trouble("missing repeat count")
+        count = n.as_u64() ?? 0
+        if run.get_view("start") is .Some(x) {
+            start = x.as_u64() ?? fail trouble("start must be a nonnegative integer")
+            if start>4294967295 { fail trouble("start is too large") }
+        }
+        let step = run.get_view("by") ?? fail trouble("missing repeat spacing by")
+        if !step.is_array() || step.len()!=3 { fail trouble("by needs three numbers") }
+        for j in 0..3 {
+            delta[j] = part_value(step.at_view(j) ?? fail trouble("missing spacing"),"by")?
+        }
+        numbered = true
+    }
+    if count==0 || count>512 || out.len()+count>512 { fail trouble("use 1–512 objects per parts command including repeats") }
+    for i in 0..count {
+        let o = base.clone()
+        if numbered { o.name = "$name ${start+i}" }
+        let p: [f32;3] = [0.0;3]
+        for j in 0..3 {
+            p[j] = ((a[j]+delta[j]*i.to_f64())/unit).to_f32()
+            if !std.f32.is_finite(p[j]) { fail trouble("position is too large") }
+        }
+        o.pos = v3(p[0],p[1],p[2])
+        out.push(Cmd.Add(move o))
+    }
+}
+
+priv fn make_parts(d: Doc, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    if v is .Object { keys, .. } {
+        for j in 0..keys.len() {
+            let k = keys[j]
+            if k!="op" && k!="parent" && k!="units" && k!="palette" && k!="rows" { fail trouble("unsupported parts field $k") }
+        }
+    }
+    let unit = if v.get_view("units") is .Some(x) { text(x,"units")? } else { "m" }
+    if unit!="m" && unit!="mm" { fail trouble("parts units must be m or mm") }
+    let factor: f64 = if unit=="mm" { 1000.0 } else { 1.0 }
+    let parent = if v.get_view("parent") is .Some(p) { find(d,p)? } else { 0u32 }
+    let palette = part_palette(v)?
+    let rows = v.get_view("rows") ?? fail trouble("parts needs rows")
+    if !rows.is_array() || rows.len()==0 || rows.len()>512 { fail trouble("parts needs 1–512 rows") }
+    let out: Vec<Cmd> = []
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail trouble("missing row")
+        try { part_row(mut out,row,palette,parent,factor)? } catch {
+            Trouble { msg } => fail trouble("parts row ${i+1}: $msg")
+        }
+    }
+    move out
+}

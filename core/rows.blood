@@ -1,0 +1,231 @@
+/// A projection of the current scene. One header describes every row. Page
+/// by stable id, even when the author has moved children under a later id.
+namespace studio
+
+priv const ROW_FIELDS: [str;20] = [
+    "name","parent","shape","modelled","pos","turn","scale","world","size","center",
+    "bounds","color","rough","metal","glow","fov","hidden","decor","channels","pins"
+]
+
+priv fn row_fields(v: std.json.Value) -> Vec<str> fails { Trouble } {
+    let .Some(cols) = v.get_view("fields") else { return ["name","parent","shape"] }
+    if !cols.is_array() || cols.len() == 0 { fail trouble("fields needs a list of column names") }
+    let fields: Vec<str> = []
+    for i in 0..cols.len() {
+        let .Some(value) = cols.at_view(i) else { fail trouble("missing field name") }
+        let name = text(value,"field")?
+        let known = for word in ROW_FIELDS { if word == name { break true } } else { false }
+        if !known { fail trouble("id is automatic. Choose fields from ${list_of(ROW_FIELDS)}") }
+        if fields.contains(name) { fail trouble("duplicate field $name") }
+        fields.push(name.clone())
+    }
+    move fields
+}
+
+priv fn row_in_tree(d: Doc, i: u64, root: u32, depth: u32) -> bool {
+    let j = i
+    for _ in 0..depth+1 {
+        let o = d.objects[j]
+        if root == 0 { if o.parent == 0 { return true } }
+        else if o.id == root { return true }
+        let .Some(up) = d.index(o.parent) else { return false }
+        j = up
+    }
+    false
+}
+
+/// Exact names and ids select individual objects. As with measure pose,
+/// prefer a literal name ending in '*' over a prefix, except for '*' itself.
+priv fn row_indices(d: Doc, v: std.json.Value, root: u32, depth: u32, after: u32) -> Vec<u32> fails { Trouble } {
+    let all = true
+    let exact = Set.new<u32>()
+    let prefixes: Vec<str> = []
+    if v.get_view("objects") is .Some(list) {
+        all = false
+        if !list.is_array() || list.len() == 0 || list.len() > 64 { fail trouble("objects needs 1 to 64 names, ids or prefixes ending in *") }
+        for j in 0..list.len() {
+            let .Some(x) = list.at_view(j) else { fail trouble("missing object selector") }
+            if x.as_str() is .Some(name) {
+                if name.ends_with("*") && (name == "*" || pose_name(d,name) is .None) {
+                    prefixes.push(name[0..name.len()-1].clone())
+                    continue
+                }
+            }
+            let _ = exact.insert(d.objects[pose_exact(d,x)?].id)
+        }
+    }
+    let rows: Vec<u32> = []
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.id <= after { continue }
+        if !all && !exact.contains(o.id) {
+            let matched = for prefix in prefixes { if o.name.starts_with(prefix) { break true } } else { false }
+            if !matched { continue }
+        }
+        if (root == 0 && depth == 61) || row_in_tree(d,i,root,depth) { rows.push(o.id) }
+    }
+    move rows
+}
+
+priv fn row_number(mut out: str, value: f32) {
+    if std.f32.is_finite(value) { put_num(mut out,value) } else { out.push("null") }
+}
+
+priv fn scene_row(mut out: str, d: Doc, i: u64, w: Vec<math.Transform>, t: f32, fields: Vec<str>) {
+    let o = d.objects[i]
+    let p = o.pose(t)
+    out.push("[${o.id}")
+    for col in fields {
+        out.push(",")
+        match col {
+            "name" => put_text(mut out,o.name),
+            "parent" => out.push("${o.parent}"),
+            "shape" => match o.kind {
+                .Shape => put_text(mut out,shape_name(o.shape)),
+                .Group => out.push("\"group\""),
+                .Lamp => out.push("\"lamp\""),
+                .Camera => out.push("\"camera\"")
+            },
+            "modelled" => out.push(if o.made == "" { "false" } else { "true" }),
+            "pos" => summary_vec(mut out,p.pos),
+            "turn" => summary_vec(mut out,p.turn),
+            "scale" => summary_vec(mut out,p.scale),
+            "world" => summary_vec(mut out,w[i].translation),
+            "size" => if o.kind == .Shape { summary_vec(mut out,o.size) } else { out.push("null") },
+            "center" => if o.kind == .Shape { summary_vec(mut out,o.center) } else { out.push("null") },
+            "bounds" => {
+                let b = d.bounds_at(o.id,w)
+                if b.is_empty() { out.push("null") } else {
+                    out.push("[")
+                    summary_vec(mut out,b.min)
+                    out.push(",")
+                    summary_vec(mut out,b.max)
+                    out.push("]")
+                }
+            },
+            "color" => if o.kind == .Shape || o.kind == .Lamp { put_color(mut out,o.color) } else { out.push("null") },
+            "rough" => if o.kind == .Shape { row_number(mut out,o.rough) } else { out.push("null") },
+            "metal" => if o.kind == .Shape { row_number(mut out,o.metal) } else { out.push("null") },
+            "glow" => if o.kind == .Shape || o.kind == .Lamp { row_number(mut out,std.f32.max(0.0,p.glow)) } else { out.push("null") },
+            "fov" => if o.kind == .Camera { row_number(mut out,p.fov) } else { out.push("null") },
+            "hidden" => out.push("${o.hidden}"),
+            "decor" => out.push("${o.decor}"),
+            "channels" => {
+                out.push("{")
+                for j in 0..o.tracks.len() {
+                    if j > 0 { out.push(",") }
+                    let k = o.tracks[j]
+                    out.push("\"${CHANNELS[k.ch]}\":${k.keys.len()}")
+                }
+                out.push("}")
+            },
+            "pins" => out.push("${o.pins.len()}"),
+            _ => assert false
+        }
+    }
+    out.push("]")
+}
+
+priv fn scene_rows(s: Session, v: std.json.Value) -> str fails { Trouble } {
+    if v is .Object { keys, .. } {
+        for index in 0..keys.len() {
+            let k = keys[index]
+            if k != "fields" && k != "objects" && k != "object" && k != "depth" && k != "time" && k != "who" && k != "since" && k != "limit" && k != "after" {
+                fail trouble("omit $k when asking for scene rows")
+            }
+        }
+    }
+    let d = s.doc
+    let t = view_num(v,"time",0.0)?
+    if t < 0.0 || !std.f32.is_finite(t) { fail trouble("use a nonnegative time for scene rows") }
+    let limit = if v.get_view("limit") is .Some(x) { x.as_u64() ?? 0 } else { 64u64 }
+    if limit == 0 || limit > 512 { fail trouble("limit should be from 1 to 512") }
+    let after = if v.get_view("after") is .Some(x) { x.as_u64() ?? 4294967296u64 } else { 0u64 }
+    if after > 4294967295 { fail trouble("after should be zero or the last id on the previous page") }
+    let fields = row_fields(v)?
+    let out = "{\"revision\":${s.rev},\"time\":"
+    put_num(mut out,t)
+    let rows: Vec<u32> = []
+    if v.get_view("since") is .Some(x) {
+        if v.get_view("object") is .Some(_) || v.get_view("objects") is .Some(_) || v.get_view("depth") is .Some(_) {
+            fail trouble("omit object, objects and depth with since. A deleted object has only an id")
+        }
+        let since = x.as_u64() ?? 0
+        if since == 0 || since > s.rev { fail trouble("use a revision from 1 to ${s.rev} in this session") }
+        let .Some(changed) = s.changes(since) else { return "$out,\"reset\":true}" }
+        for id in changed { if id.to_u64() > after { rows.push(id) } }
+        rows.sort()
+        // A field query projects objects. Send settings only when changed.
+        let j = s.news.len()
+        while j > 0 && s.news[j-1].rev > since && after == 0 {
+            j -= 1
+            if !s.news[j].settings { continue }
+            out.push(",\"settings\":{\"name\":")
+            put_text(mut out,d.name)
+            out.push(",\"length\":")
+            put_num(mut out,d.length)
+            out.push(",\"ground\":${d.ground},\"light\":")
+            put_light(mut out,d.light)
+            out.push(",\"clips\":")
+            put_clips(mut out,d)
+            out.push(",\"beats\":")
+            put_beats(mut out,d)
+            out.push("}")
+            break
+        }
+    } else {
+        let root: u32 = if v.get_view("object") is .Some(x) { d.objects[pose_exact(d,x)?].id } else { 0 }
+        let depth = if v.get_view("depth") is .Some(x) { x.as_u64() ?? 62 } else { 61u64 }
+        if depth > 61 { fail trouble("depth should be a whole number from 0 to 61") }
+        rows = row_indices(d,v,root,depth.to_u32(),after.to_u32())?
+    }
+    let w: Vec<math.Transform> = []
+    if fields.contains("world") || fields.contains("bounds") { d.worlds(t,mut w) }
+    out.push(",\"fields\":[\"id\"")
+    for f in fields { out.push(","); put_text(mut out,f) }
+    out.push("],\"rows\":[")
+    let deleted: Vec<u32> = []
+    let first = true
+    for j in 0..std.num.min(limit,rows.len()) {
+        let .Some(i) = d.index(rows[j]) else { deleted.push(rows[j]); continue }
+        if !first { out.push(",") }
+        first = false
+        scene_row(mut out,d,i,w,t,fields)
+    }
+    out.push("]")
+    if deleted.len() > 0 { out.push(",\"deleted\":"); put_ids(mut out,deleted) }
+    if rows.len() > limit { out.push(",\"next\":${rows[limit-1]}") }
+    out.push("}")
+    move out
+}
+
+/// A local file has no change journal. Default to bounds and root counts,
+/// or allow focused reads using the same columns and pagination as MCP.
+priv fn file_projection(s: Session, v: std.json.Value) -> str fails { Trouble } {
+    if !v.is_object() { fail trouble("expected a summary or scene field query") }
+    for k in ["since","who"] {
+        if v.get_view(k) is .Some(_) { fail trouble("$k needs a live session") }
+    }
+    if v.get_view("summary") is .Some(x) {
+        if !(x.as_bool() ?? false) { fail trouble("use summary:true or specify fields") }
+        return scene_summary(s,v)?
+    }
+    if v.len()==0 || (v.len()==1 && v.get_view("time") is .Some(_)) { return scene_summary(s,v)? }
+    scene_rows(s,v)?
+}
+
+pub fn inspect_file(move d: Doc, v: std.json.Value) -> str fails { Trouble } {
+    let s=Session.new()
+    s.doc=move d
+    if !v.is_array() { return file_projection(s,v)? }
+    if v.len()==0 || v.len()>16 { fail trouble("supply 1 to 16 queries") }
+    let out="["
+    for i in 0..v.len() {
+        let job=v.at_view(i) ?? fail trouble("expected a query")
+        let item=file_projection(s,job)?
+        if i>0 { out.push(",") }
+        out.push(item)
+    }
+    out.push("]")
+    move out
+}

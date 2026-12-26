@@ -1,0 +1,77 @@
+namespace studio
+
+test "sheet shadows match independent frames as a child moves within and beyond the set" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Floor","size":[6,0.2,5],"pos":[0,-0.1,0]},
+        {"op":"add","shape":"box","name":"Wall","size":[6,4,0.2],"pos":[0,2,-2.4]},
+        {"op":"add","shape":"box","name":"Post","size":[0.7,2,0.7],"pos":[1,1,-1]},
+        {"op":"add","shape":"group","name":"Carrier"},
+        {"op":"add","shape":"box","name":"Load","parent":"Carrier","pos":[0,0.8,0.5]},
+        {"op":"key","object":"Carrier","time":0,"pos.x":-1.5},
+        {"op":"key","object":"Carrier","time":1,"pos.x":1.5},
+        {"op":"key","object":"Carrier","time":2,"pos.x":-1.5}
+    ]"#, "agent", 0, false)?
+    let v = std.json.Value.parse(r#"{"times":[0,0.25,0.5,0.75,1,1.25,1.5,2],"width":81,"height":73,"columns":3,"draft":true}"#)?
+    let m = Meshes.new()
+    for beyond in [false, true] {
+        // The second path changes the sun's projection only between the endpoints.
+        if beyond { let _ = s.run_json(r#"{"op":"key","object":"Carrier","time":1,"pos.x":4}"#, "agent", 0, false)? }
+        assert (s.doc.extent(1.0).max.x > s.doc.extent(0.0).max.x) == beyond
+        m.ready(s.doc)
+        let l = read_look(s.doc, v)?
+        if !beyond {
+            let sh = l.shadows(s.doc, m)
+            assert sh.fixed.len() == 5 && sh.fixed[0] && sh.fixed[1] && sh.fixed[2] && !sh.fixed[4]
+        }
+        let expected = l.sheet()
+        let cam = sheet_camera(s.doc, v)
+        for i in 0..l.times.len() { l.paste(mut expected, l.frame(s.doc, m, cam, i), i) }
+        let actual = picture(s.doc, m, l, v)
+        assert actual.px == expected.px
+    }
+}
+
+test "sheet paste clips rows at both edges and keeps opaque gutters" {
+    let p = Picture.new(5, 3, v3(24.0, 26.0, 32.0))
+    let q = Picture.new(3, 3, v3(7.0, 8.0, 9.0))
+    q.px[12] = 42
+    copy_region(mut p, q, 3, 1, true)
+    copy_region(mut p, q, 5, 0, true)
+    copy_region(mut p, q, 0, 3, true)
+    for i in 0..15 {
+        let a = i * 4
+        assert p.px[a + 3] == 255
+        if i >= 5 && i % 5 >= 3 {
+            assert p.px[a] == (if i == 13 { 42u8 } else { 7u8 }) && p.px[a + 1] == 8 && p.px[a + 2] == 9
+        } else { assert p.px[a] == 24 && p.px[a + 1] == 26 && p.px[a + 2] == 32 }
+    }
+    p.px[3] = 19
+    q.px[3] = 128
+    p.paste(q, 0, 0)
+    assert p.px[0] == 7 && p.px[3] == 19
+}
+
+test "uneven shading bands preserve pixel order, labels and trails" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"ball","name":"Ball","pos":[0,1,0]},
+        {"op":"key","object":"Ball","time":0,"pos.x":-1},
+        {"op":"key","object":"Ball","time":1,"pos.x":1}
+    ]"#, "agent", 0, false)?
+    let m = Meshes.new()
+    m.ready(s.doc)
+    for mode in ["beauty", "ids", "depth", "wire"] {
+        let args = std.json.Value.parse("{\"mode\":\"$mode\",\"width\":97,\"height\":79,\"trail\":[\"Ball\"],\"names\":true,\"times\":[0,0.4,1]}")?
+        let l = read_look(s.doc, args)?
+        let shot = l.shot_at(s.doc, .None, 1)
+        let r = rasterize(s.doc, m, shot, SheetShadows {})
+        let rgba: Vec<u8> = []
+        for j in 0u32..8 {
+            let band = r.pixels(j * shot.h / 8, (j + 1) * shot.h / 8)
+            rgba.push_bytes(band.view_of())
+        }
+        let pic = l.annotate(s.doc, shot, r.finish_frame(s.doc, m, move rgba))
+        assert pic.px == l.frame(s.doc, m, .None, 1).px
+    }
+}

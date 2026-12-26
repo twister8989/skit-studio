@@ -1,0 +1,108 @@
+/// Optional stage lighting for the motion renderer.
+namespace photo
+
+@derive(Copy)
+priv struct Spot {
+    p: math.Vec3=math.Vec3.ZERO
+    axis: math.Vec3=math.Vec3.Y
+    tint: math.Vec3=math.Vec3.ZERO
+    radius: f32=0.0
+    inner: f32=1.0
+    outer: f32=0.9
+    energy: f32=0.0
+    volume: f32=0.0
+}
+
+priv fn spotlight(v:std.json.Value,t:f32) -> Spot {
+    let a=v.get_view("spot") ?? return Spot {}
+    let p=studio.v3(dial(a,"x",t,0.0),dial(a,"y",t,6.0),dial(a,"z",t,0.0))
+    let target=studio.v3(dial(a,"aimX",t,0.0),dial(a,"aimY",t,0.0),dial(a,"aimZ",t,0.0))
+    if p.sub(target).length_sq()<0.0001 { return Spot {} }
+    let angle=std.f32.clamp(dial(a,"angle",t,24.0),0.5,88.0)*0.017453293
+    let fall=std.f32.clamp(number(a,"penumbra",0.45),0.03,1.0)
+    Spot { p,axis:studio.unit(target.sub(p)),tint:color(a,0xffffff),
+        radius:std.f32.clamp(number(a,"radius",0.3),0.01,8.0),
+        inner:std.f32.cos(angle*(1.0-fall)),outer:std.f32.cos(angle),
+        energy:std.f32.clamp(dial(a,"power",t,32.0),0.0,100000.0),
+        volume:std.f32.clamp(dial(a,"volume",t,0.0),0.0,10.0) }
+}
+
+/// The volume and visible surface share a cone, occluders, finite radius
+/// and falloff. Sample a stratified distance along each view ray.
+priv fn spot_light(w:World,y:Spot,p:math.Vec3,u:f32,v:f32,normal:math.Vec3) -> (math.Vec3,math.Vec3,f32) needs { Rays } {
+    let offset=y.p.sub(p)
+    let far=offset.length_sq()
+    let inv=1.0/std.f32.sqrt(far+0.000001)
+    let dir=offset.scale(inv)
+    let alignment=-dir.dot(y.axis)
+    if alignment<y.outer || normal.dot(dir)<0.0 { return (math.Vec3.ZERO,dir,0.0) }
+    let aperture=y.radius*inv
+    let frame=disk_frame(dir)
+    let light=studio.unit(dir.add(frame.x.scale(u*aperture)).add(frame.y.scale(v*aperture)))
+    let power=y.energy*std.f32.smoothstep(y.outer,y.inner,alignment)/(far+y.radius*y.radius)
+    let visible=visibility(w,p,light,std.f32.max(0.001,1.0/inv-0.018))
+    (y.tint.mul(visible).scale(power),dir,aperture)
+}
+
+priv fn spot_fog(w:World,y:Spot,eye:math.Vec3,d:math.Vec3,z:f32,u:f32,v:f32,phase:f32) -> math.Vec3 needs { Rays } {
+    let end=std.f32.min(z,36.0)
+    let p=eye.add(d.scale(end*phase))
+    let (incident,dir,_)=spot_light(w,y,p,u,v,math.Vec3.ZERO)
+    let phase_angle=1.1225-0.7*d.dot(dir)
+    incident.scale(y.volume*0.0698*end/(phase_angle*std.f32.sqrt(phase_angle)))
+}
+
+/// Follow both sides of a solid dielectric. Stop on opaque inclusions or
+/// after the second internal reflection. Absorption follows optical depth.
+priv fn glass_exit(w:World,o:Optics,p:math.Vec3,r:math.Vec3,obj:u32,u:f32,v:f32,mut touched:u64) -> math.Vec3 needs { Rays } {
+    let mat=w.mats[obj]
+    let tint=math.Vec3.ONE
+    let org=p
+    let d=r
+    for _ in 0..3 {
+        let hit:[f32;6]=[0.0;6]
+        let face=world_hit(w,org,d,mut hit)
+        if face==0xffffffff { return firmament(w,o,d).mul(tint) }
+        if w.tri.owner[face]!=obj { return reflected(w,o,org,d,u,v,mut touched).mul(tint) }
+        tint=tint.mul(attenuation(mat.surface.base,hit[0]))
+        let (g,n)=hit_normal(w,face,hit,d)
+        let (next,exited)=interface_ray(d,n,mat.ior,1.0)
+        org=org.add(d.scale(hit[0]))
+        if exited { return reflected(w,o,org.sub(g.scale(0.00015)),next,u,v,mut touched).mul(tint) }
+        org=org.add(g.scale(0.00015))
+        d=next
+    }
+    math.Vec3.ZERO
+}
+
+@derive(Copy)
+priv struct Veil {
+    center: math.Vec3=math.Vec3.ZERO
+    half: math.Vec3=math.Vec3.ONE
+    tint: math.Vec3=math.Vec3.ZERO
+    density: f32=0.0
+}
+
+priv fn veil(v:std.json.Value,t:f32) -> Veil {
+    let a=v.get_view("fogBox") ?? return Veil {}
+    Veil { center:studio.v3(number(a,"x",0.0),number(a,"y",0.0),number(a,"z",0.0)),
+           half:studio.v3(number(a,"width",1.0),number(a,"height",1.0),number(a,"depth",1.0)).scale(0.5),
+           tint:color(a,0x5060a3),density:std.f32.max(0.0,dial(a,"density",t,0.0)) }
+}
+
+@inline
+priv fn signed_inv(x:f32) -> f32 {
+    if std.f32.abs(x)<0.000001 { if x<0.0 { -1000000.0 } else { 1000000.0 } } else { 1.0/x }
+}
+
+priv fn inside_box(b:Veil,eye:math.Vec3,d:math.Vec3,last:f32) -> f32 {
+    let v=b.center.sub(eye)
+    let inv=studio.v3(signed_inv(d.x),signed_inv(d.y),signed_inv(d.z))
+    let a=v.sub(b.half).mul(inv)
+    let z=v.add(b.half).mul(inv)
+    let lo=a.min(z)
+    let hi=a.max(z)
+    let near=std.f32.max(0.0,std.f32.max(lo.x,std.f32.max(lo.y,lo.z)))
+    let far=std.f32.min(last,std.f32.min(hi.x,std.f32.min(hi.y,hi.z)))
+    std.f32.max(0.0,far-near)
+}

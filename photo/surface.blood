@@ -1,0 +1,195 @@
+/// Finish over a material, in world metres. All colours are linear RGB.
+namespace photo
+
+@derive(Copy)
+pub struct Finish {
+    pub base: math.Vec3
+    pub normal: math.Vec3
+    pub rough: f32
+    pub metal: f32
+}
+
+/// A single optional 1024-square tile, with 8-bit luma, roughness, normal X and Y.
+pub struct Maps { priv oak: std.bytes.Bytes }
+
+pub fn maps(path: str) -> Maps needs { std.sys.Fs } {
+    if path != "" {
+        let oak = try { std.sys.Fs.read_regular_bounded("$path/oak.rgba", 4194304)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+        if oak.len() == 4194304 { return Maps { oak } }
+    }
+    Maps { oak: std.bytes.Bytes.new() }
+}
+
+@overflow(wrap)
+priv fn fleck(i: u32, j: u32) -> f32 {
+    let h = (i * 0x8da6b343) ^ (j * 0xd8163841) ^ 0x4a93bb7f
+    h = (h ^ (h >> 16)) * 0x7feb352d
+    h = (h ^ (h >> 15)) * 0x846ca68b
+    (h >> 8).to_f32() * (2.0 / 16777216.0) - 1.0
+}
+
+priv fn ease_texture(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+/// Cubic interpolation over a hashed lattice. No tables or trigonometry per octave.
+@overflow(wrap)
+priv fn mottling(x: f32, y: f32) -> f32 {
+    let xx = std.f32.floor(x)
+    let yy = std.f32.floor(y)
+    let a = ease_texture(x - xx)
+    let b = ease_texture(y - yy)
+    let i = xx.to_i32_sat().to_u32()
+    let j = yy.to_i32_sat().to_u32()
+    let l = fleck(i, j) * (1.0 - a) + fleck(i + 1, j) * a
+    let r = fleck(i, j + 1) * (1.0 - a) + fleck(i + 1, j + 1) * a
+    l * (1.0 - b) + r * b
+}
+
+priv fn texel(data: [u8], x: u64, y: u64) -> math.Vec4 {
+    let i = (((y & 1023) << 10) + (x & 1023)) << 2
+    math.Vec4.new(data[i].to_f32(), data[i + 1].to_f32(), data[i + 2].to_f32(), data[i + 3].to_f32())
+}
+
+priv fn sample_oak(data: [u8], u: f32, v: f32) -> math.Vec4 {
+    let x = (u - std.f32.floor(u)) * 1024.0
+    let y = (v - std.f32.floor(v)) * 1024.0
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let a = x - i.to_f32()
+    let l = texel(data, i, j).lerp(texel(data, i + 1, j), a)
+    let r = texel(data, i, j + 1).lerp(texel(data, i + 1, j + 1), a)
+    l.lerp(r, y - j.to_f32())
+}
+
+@derive(Copy)
+priv struct Grain {
+    gain: f32 = 1.0
+    rough: f32 = 0.0
+    du: f32 = 0.0
+    dv: f32 = 0.0
+    vein: f32 = 0.0
+}
+
+priv fn board(bank: Maps, u: f32, v: f32) -> Grain {
+    if bank.oak.len() != 0 {
+        let m = sample_oak(bank.oak.view_of(), u / 0.83, v / 1.35)
+        // Preserve the tint and polish of each plank around the tile's mean levels.
+        let l = std.f32.clamp(1.0 + (m.x - 124.0) * 0.0105, 0.5, 1.5)
+        return Grain { gain: l * l, rough: (m.y - 187.0) * 0.004, du: (m.z - 127.0) * 0.008, dv: (127.0 - m.w) * 0.006 }
+    }
+    let x = u + 0.012 * mottling(u * 6.0, v * 3.0) + 0.002 * mottling(u * 26.0, v * 6.0)
+    // Bend fibres around occasional dark knots, with a smooth falloff at cell edges.
+    let i = std.f32.floor(u / 0.42)
+    let j = std.f32.floor(v / 1.23)
+    let scatter = fleck(i.to_bits(), j.to_bits())
+    let dx = (u - 0.42 * (i + 0.5) - 0.11 * scatter) * 60.0
+    let dy = (v - 1.23 * (j + 0.5) - 0.32 * fleck(j.to_bits(), i.to_bits())) * 36.0
+    let d2 = dx * dx + dy * dy
+    let bend = std.f32.max(0.0, 1.0 - d2 * 0.045)
+    let knot = std.f32.max(0.0, 1.0 - d2) * (0.52 + 0.18 * scatter)
+    x -= dx * 0.013 * bend * bend
+    let ribbon = mottling(x * 41.0, v * 2.0)
+    let fibre = mottling(x * 410.0, v * 18.0)
+    let ring = std.f32.sin(x * 540.0 + 4.0 * ribbon)
+    Grain { gain: (1.0 - knot) * (1.0 + 0.16 * ribbon + 0.11 * fibre + 0.07 * ring), rough: 0.055 * knot - 0.05 * fibre, du: 0.037 * fibre, dv: 0.01 * ring }
+}
+
+/// Veins follow folded strata. Keep the same coordinates across adjacent pieces of slab.
+priv fn soapstone(p: math.Vec3) -> Grain {
+    let u = p.x + 0.43 * p.y
+    let v = p.z - 0.76 * p.y
+    let fold = mottling(1.8 * u + v, 1.6 * v - u)
+    let cloud = mottling(7.3 * u, 6.5 * v)
+    let grit = mottling(159.0 * u, 184.0 * v)
+    let vein = 1.48 * u + 0.91 * v + 0.48 * fold + 0.081 * cloud + 0.019 * mottling(u * 27.0, v * 24.0) + 0.004 * grit
+    let d = std.f32.abs(vein - std.f32.floor(vein + 0.5))
+    let line = std.f32.max(0.0, 1.0 - d * 127.0)
+    let halo = std.f32.max(0.0, 1.0 - d * 26.0)
+    let mineral = (0.087 * line + 0.021 * halo * halo) * (0.72 + 0.49 * cloud + 0.18 * grit)
+    Grain { gain: 1.0 + 0.12 * fold + 0.13 * cloud + 0.14 * grit, vein: mineral,
+        rough: 0.017 * cloud + 0.022 * grit, du: 0.004 * grit, dv: 0.003 * mottling(v * 122.0, u * 159.0) }
+}
+
+/// Resolve names and per-object grain offsets once when loading materials.
+@derive(Copy, Eq)
+priv enum SurfaceKind { Plain, Stone, Wood, Brushed, Paint, Plaster, Tile, Linen, Leather, Food, Fruit }
+
+@derive(Copy)
+priv struct Pattern {
+    kind: SurfaceKind = .Plain
+    u: f32 = 0.0
+    v: f32 = 0.0
+}
+
+priv fn pattern(name: str, seed: u32) -> Pattern {
+    let kind: SurfaceKind = match name {
+        "stone" => .Stone,
+        "oak" | "wood" => .Wood,
+        "brushed" => .Brushed,
+        "paint" => .Paint,
+        "plaster" => .Plaster,
+        "tile" => .Tile,
+        "linen" => .Linen,
+        "leather" => .Leather,
+        "food" => .Food,
+        "fruit" => .Fruit,
+        _ => return Pattern {}
+    }
+    Pattern { kind, u: fleck(seed,73), v: fleck(seed,37) }
+}
+
+priv fn finish_grain(bank: Maps, kind: SurfaceKind, p: math.Vec3, u: f32, v: f32) -> Grain {
+    if kind == .Stone { return soapstone(p) }
+    if kind == .Wood { return board(bank, u, v) }
+    if kind == .Brushed {
+        // Long horizontal polishing marks and broad areas where handling dulls the shine.
+        let hair = mottling(u * 10.0, v * 870.0)
+        let wipe = mottling(u * 3.4, v * 8.0)
+        return Grain { gain: 1.0 + 0.065 * hair + 0.026 * wipe, rough: 0.047 * hair + 0.039 * wipe,
+            du: 0.003 * wipe, dv: 0.052 * hair }
+    }
+    let a = mottling(u * 345.0, v * 321.0)
+    let b = mottling(v * 441.0, u * 404.0)
+    if kind == .Paint { return Grain { gain: 1.0 + 0.019 * a, rough: 0.022 * b, du: 0.012 * a, dv: 0.012 * b } }
+    if kind == .Plaster { return Grain { gain: 1.0 + 0.036 * a + 0.024 * mottling(u * 5.0, v * 4.0), rough: 0.04 * b, du: 0.037 * a, dv: 0.037 * b } }
+    if kind == .Tile {
+        let warp = mottling(u * 15.0, v * 18.0)
+        let bow = mottling(v * 17.0, u * 21.0)
+        return Grain { gain: 1.0 + 0.039 * warp + 0.017 * a, rough: 0.024 * b,
+            du: 0.021 * warp + 0.004 * a, dv: 0.021 * bow + 0.004 * b }
+    }
+    if kind == .Linen {
+        let yarn = mottling(u * 510.0, v * 11.0) + mottling(v * 510.0, u * 11.0)
+        return Grain { gain: 1.0 + 0.121 * yarn + 0.13 * a, rough: 0.067 * b, du: 0.16 * a, dv: 0.16 * b }
+    }
+    if kind == .Leather { return Grain { gain: 1.0 + 0.125 * a, rough: 0.081 * a, du: 0.071 * a, dv: 0.071 * b } }
+    if kind == .Food || kind == .Fruit {
+        let toast = mottling(u * 37.0, v * 32.0)
+        let scale: f32 = if kind == .Food { 1.0 } else { 0.45 }
+        return Grain { gain: 1.0 + scale * (0.33 * toast + 0.22 * a), rough: 0.059 * b,
+            du: 0.131 * a * scale, dv: 0.131 * b * scale }
+    }
+    Grain {}
+}
+
+pub fn texture(bank: Maps, kind: str, seed: u32, p: math.Vec3, s: Finish) -> Finish {
+    shade_texture(bank,pattern(kind,seed),p,s)
+}
+
+priv fn shade_texture(bank: Maps, t: Pattern, p: math.Vec3, s: Finish) -> Finish {
+    if t.kind == .Plain { return s }
+    let n = s.normal
+    let nx = std.f32.abs(n.x)
+    let ny = std.f32.abs(n.y)
+    let nz = std.f32.abs(n.z)
+    // Grain along Z on tops, upright on faces. Use the same projection for normal slopes.
+    let top = ny > nx && ny > nz
+    let side = !top && nx > nz
+    let u = if side { p.z } else { p.x }
+    let v = if top { p.z } else { p.y }
+    let g = finish_grain(bank, t.kind, p, u + t.u, v + t.v)
+    let bump = if top { math.Vec3.new(g.du, 0.0, g.dv) }
+        else if side { math.Vec3.new(0.0, g.dv, g.du) }
+        else { math.Vec3.new(g.du, g.dv, 0.0) }
+    let base = s.base.scale(g.gain).add(math.Vec3.ONE.scale(g.vein)).clamp(math.Vec3.ZERO, math.Vec3.ONE)
+    Finish { base, normal: n.add(bump).normalize_or_zero(), rough: std.f32.clamp(s.rough + g.rough, 0.03, 1.0), metal: s.metal }
+}

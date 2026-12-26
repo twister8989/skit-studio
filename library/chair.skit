@@ -1,0 +1,4 @@
+{"part":{"name":"Chair","kind":"model","about":"Plain chair","tags":["seat","furniture","house"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.4478,0.9,0.4478],"count":1},"skit":1,"name":"Chair","next":3,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Chair","kind":"group"},
+{"id":2,"name":"Chair shape","kind":"shape","shape":"box","steps":[{"inset":"bottom","by":0.02},{"join":"box","size":[0.06,0.45,0.06],"pos":[0.2,-0.24,0.2]},{"join":"box","size":[0.06,0.45,0.06],"pos":[-0.2,-0.24,0.2]},{"join":"box","size":[0.06,1.0,0.06],"pos":[0.2,0.04,-0.2]},{"join":"box","size":[0.06,1.0,0.06],"pos":[-0.2,0.04,-0.2]},{"join":"box","size":[0.5,0.16,0.04],"pos":[0,0.45,-0.2]},{"bevel":0.008}],"parent":1,"pos":[-0.0,0.41641787,-0.0],"scale":[0.89552236,0.89552236,0.89552236],"size":[0.5,0.06,0.5],"color":"#8a5a3b"}
+]}

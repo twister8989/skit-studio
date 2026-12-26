@@ -1,0 +1,59 @@
+namespace studio
+
+test "burst uses the emitter at birth and bakes exact ballistics in world space" {
+    let s=Session.new()
+    let _=s.run_json(r#"[{"op":"add","name":"Nozzle","shape":"group","pos":[12,4,0]},
+      {"op":"key","object":"Nozzle","time":0,"pos.x":12},{"op":"key","object":"Nozzle","time":2,"pos.x":14}]"#,"maker",0,false)?
+    let cmd=r#"{"op":"burst","emitter":"Nozzle","count":3,"from":1,"plane":0,"velocity":[0,2,0],"spread":0,"life":1,"acceleration":[0,-10,0]}"#
+    let before=s.doc.clone()
+    let _=s.run_json(cmd,"maker",0,true)?
+    assert before==s.doc
+    let made=s.run_json(cmd,"maker",0,false)?
+    assert made.len()==4
+    let after=s.doc.clone()
+    let particle=after.objects[2]
+    assert particle.decor && particle.parent==after.objects[1].id
+    assert particle.pose(1.0).pos==v3(13.0,0.0,0.0)
+    assert std.f32.abs(particle.pose(1.2).pos.y-0.2)<0.0001
+    assert particle.pose(1.2).pos.x==13.0
+    assert std.f32.abs(particle.pose(1.4).pos.y)<0.0001
+    assert particle.pose(0.0).scale.x<0.001 && particle.pose(1.5).scale.x<0.001
+    let saved=""
+    put_doc(mut saved,after)
+    assert read_doc(saved)?==after
+    assert s.undo() && s.doc==before && s.redo() && s.doc==after
+    assert s.undo()
+    let log="["
+    for i in 0..made.len() {
+        if i>0 { log.push(",") }
+        put_cmd(mut log,made[i])
+    }
+    log.push("]")
+    let _=s.run_json(log,"maker",0,false)?
+    assert after==s.doc
+}
+
+test "burst drag asymptote and deterministic seeds" {
+    let (q,u)=parabola(math.Vec3.ZERO,math.Vec3.X,math.Vec3.ZERO,1.0,1.0)
+    assert std.f32.abs(q.x-0.63212055)<0.000001
+    assert std.f32.abs(u.x-0.36787945)<0.000001
+    let s=Session.new()
+    let cmd=r#"{"op":"burst","count":9,"seed":4294967295,"from":0.2,"to":1.2,"drag":1.44,"radius":0.2}"#
+    let _=s.run_json(cmd,"maker",0,false)?
+    let first=s.doc.clone()
+    assert first.objects[1].pos!=first.objects[2].pos
+    assert s.undo()
+    let _=s.run_json(cmd,"maker",0,false)?
+    assert first==s.doc
+}
+
+test "bad bursts are atomic" {
+    let s=Session.new()
+    for bad in [r#"{"op":"burst","count":513}"#,r#"{"op":"burst","count":0}"#,
+        r#"{"op":"burst","emitter":"missing"}"#,r#"{"op":"burst","radial":-2}"#,
+        r#"{"op":"burst","from":2,"to":1}"#,r#"{"op":"burst","plane":0,"velocity":[0,-1,0]}"#,
+        r#"{"op":"burst","spreadX":3}"#,r#"{"op":"burst","life":-2}"#] {
+        let ok=try { let _=s.run_json(bad,"maker",0,false)?; true } catch { _ => false }
+        assert !ok && s.doc.objects.len()==0
+    }
+}

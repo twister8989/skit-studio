@@ -1,0 +1,70 @@
+/// Compact comparison for replaying a change over the same frame range.
+/// A signal is identified by its rule and frame, not its rank or group peak.
+namespace review
+
+priv fn findings(o: Options, rows: Vec<Row>, items: Vec<Issue>) -> str {
+    let text = "["
+    for i in 0..std.num.min(o.top,items.len()) {
+        if i != 0 { text.push(",") }
+        text.push(detail(o,rows,items[i]))
+    }
+    text.push("]")
+    text
+}
+
+priv fn compare_report(o: Options, a: Scan, b: Scan, mut picks: Vec<Issue>) -> (str,u8) {
+    let r = "{\"start\":${o.start},\"frames\":${o.count},\"valid\":[${a.valid},${b.valid}],\"sizes\":[[${a.w},${a.h}],[${b.w},${b.h}]],\"fps\":${std.json.encode(o.fps)},\"cuts\":${std.json.encode(o.cuts)}"
+    // An unreadable neighbor suppresses two-sided tests. Never claim those
+    // disappeared signals as fixes, even for otherwise matching frames.
+    if a.valid != o.count || b.valid != o.count {
+        let counts_a = [0u64;12]
+        let counts_b = [0u64;12]
+        let old = ranked(a.rows,mut counts_a)
+        let new_ = ranked(b.rows,mut counts_b)
+        r.push(",\"error\":\"incomplete input\",\"before\":${findings(o,a.rows,old)},\"after\":${findings(o,b.rows,new_)}}")
+        return (r,1u8)
+    }
+    let removed = [0u64;12]
+    let added = [0u64;12]
+    let repeated = [0u64;12]
+    let ignored = [0u64;12]
+    let gone = changes(b.rows,a.rows,mut removed,mut repeated)
+    let fresh = changes(a.rows,b.rows,mut added,mut ignored)
+    choose(o,fresh,mut picks)
+    let code = if o.reject_new && fresh.len() > 0 { 3u8 } else { 0u8 }
+    let keep: u64 = 0
+    let sep = ""
+    r.push(",\"counts\":{")
+    for k in 4..KINDS.len() {
+        let both = repeated[k]
+        if removed[k]+added[k]+both == 0 { continue }
+        r.push("$sep\"${KINDS[k]}\":[${both+removed[k]},${both+added[k]}]")
+        sep = ","
+        keep += both
+    }
+    if o.brief {
+        return ("{\"frames\":${o.count},\"retained\":$keep,\"new_runs\":${fresh.len()},\"gone_runs\":${gone.len()},\"new\":${findings(o,b.rows,fresh)}}",code)
+    }
+    let bright_a: f64 = 0.0
+    let bright_b: f64 = 0.0
+    let peak_a: f64 = 0.0
+    let peak_b: f64 = 0.0
+    for i in 0..o.count {
+        bright_a = std.num.max(bright_a,a.rows[i].white)
+        bright_b = std.num.max(bright_b,b.rows[i].white)
+        peak_a = std.num.max(peak_a,std.f64.abs(a.rows[i].pulse))
+        peak_b = std.num.max(peak_b,std.f64.abs(b.rows[i].pulse))
+    }
+    r.push("},\"white_pct\":[${fmt(bright_a)},${fmt(bright_b)}],\"pulse_abs\":[${fmt(peak_a)},${fmt(peak_b)}],\"retained\":$keep")
+    r.push(",\"new_runs\":${fresh.len()},\"gone_runs\":${gone.len()},\"new\":${findings(o,b.rows,fresh)},\"gone\":${findings(o,a.rows,gone)}")
+    if o.trace {
+        r.push(",\"trace\":[")
+        for i in 0..o.count {
+            if i > 0 { r.push(",") }
+            r.push("[${fmt(a.rows[i].change)},${fmt(b.rows[i].change)}]")
+        }
+        r.push("]")
+    }
+    r.push("}")
+    (r,code)
+}

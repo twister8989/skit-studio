@@ -1,0 +1,119 @@
+/// Local batch client for the same typed command layer as the editor.
+namespace builder
+
+priv fn load_library(mut s: studio.Session, dir: str) needs { std.sys.Fs } fails { studio.Trouble } {
+    let files = std.sys.Fs.list(dir) ?? fail studio.Trouble {msg:"cannot list library $dir"}
+    for f in files {
+        if !f.name.ends_with(".skit") { continue }
+        let path = "$dir/${f.name}"
+        let body = std.sys.Fs.read_text(path) ?? fail studio.Trouble {msg:"cannot read $path"}
+        try { s.shelf.stock(body)? } catch {
+            studio.Trouble {msg} => fail studio.Trouble {msg:"$path: $msg"}
+        }
+    }
+}
+
+priv fn write(path: str, body: str) needs { std.sys.Fs } fails { studio.Trouble } {
+    try { std.sys.Fs.write_atomic(path,std.bytes.of_str(body))? } catch {
+        std.sys.IoError { .. } => fail studio.Trouble { msg:"cannot write $path" }
+    }
+}
+
+priv fn motion_scene(path: str) -> studio.Doc needs { std.sys.Fs } fails { studio.Trouble } {
+    let data = std.sys.Fs.read_regular_bounded(path,67108864) ?? fail studio.Trouble { msg:"cannot read $path (64 MiB limit)" }
+    let scene = std.bytes.Bytes.into_str(move data) ?? fail studio.Trouble { msg:"invalid UTF-8 in $path" }
+    studio.read_doc(scene)?
+}
+
+priv fn build(args: Vec<str>) -> str needs { std.sys.Fs } fails { studio.Trouble } {
+    let usage = studio.Trouble { msg:"usage: skit-build input.jsonl output.skit [--library DIR] [--expand batches.jsonl]\n       skit-build --pack input.jsonl packet.jsonl\n       skit-build --inspect input.skit [query_json]\n       skit-build --motion input.skit '{\"object\":\"Hero\",\"camera\":\"Lens\",\"fps\":24}' [--next following.skit]\n       skit-build --clearance input.skit '{\"object\":\"Hero\",\"probes\":[[\"Hero\",0.3],[\"Lens\",0.05]]}'" }
+    if args.len() > 0 && args[0] == "--pack" {
+        if args.len()!=3 || !args[1].ends_with(".jsonl") || !args[2].ends_with(".jsonl") { fail usage }
+        return pack_file(args[1],args[2])?
+    }
+    if args.len() > 0 && args[0] == "--inspect" {
+        if args.len()!=2 && args.len()!=3 { fail usage }
+        let query=if args.len()==2 { std.json.object().finish() } else {
+            std.json.Value.parse(args[2]) ?? fail studio.Trouble { msg:"invalid scene query JSON" }
+        }
+        return studio.inspect_file(motion_scene(args[1])?,query)?
+    }
+    if args.len() > 0 && args[0] == "--clearance" {
+        if args.len() != 3 { fail usage }
+        let job = std.json.Value.parse(args[2]) ?? fail studio.Trouble { msg:"invalid clearance settings JSON" }
+        return studio.clearance_report(motion_scene(args[1])?,job)?
+    }
+    if args.len() > 0 && args[0] == "--motion" {
+        if args.len() != 3 && !(args.len() == 5 && args[3] == "--next") { fail usage }
+        let job = std.json.Value.parse(args[2]) ?? fail studio.Trouble { msg:"invalid motion settings JSON" }
+        let d = motion_scene(args[1])?
+        let next: Option<studio.Doc> = if args.len() == 5 { .Some(motion_scene(args[4])?) } else { .None }
+        return studio.motion_report(d,job,next)?
+    }
+    if args.len() < 2 || !args[1].ends_with(".skit") || !args[0].ends_with(".jsonl") { fail usage }
+    let library: str = ""
+    let expanded: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if i+1 >= args.len() || args[i+1] == "" { fail usage }
+        if args[i] == "--library" && library == "" { library = args[i+1].clone() }
+        else if args[i] == "--expand" && expanded == "" && args[i+1].ends_with(".jsonl") {
+            expanded = args[i+1].clone()
+        } else { fail usage }
+        i += 2
+    }
+    if expanded != "" {
+        let input_path = std.sys.Fs.resolve(args[0]) ?? args[0].clone()
+        let log_path = std.sys.Fs.resolve(expanded) ?? expanded.clone()
+        if log_path == input_path { fail studio.Trouble {msg:"choose a separate path for the expansion"} }
+    }
+    let data = std.sys.Fs.read_regular_bounded(args[0],67108864) ?? fail studio.Trouble { msg:"cannot read input (64 MiB limit)" }
+    let lines = std.bytes.Bytes.into_str(move data) ?? fail studio.Trouble { msg:"invalid UTF-8" }
+    let s = studio.Session.new()
+    if library != "" { load_library(mut s,library)? }
+    let count: u64 = 0
+    let n: u64 = 0
+    let total: u64 = 0
+    let log = ""
+    for line in lines.split("\n") {
+        n += 1
+        if line.trim() == "" { continue }
+        let row = std.json.Value.parse(line) ?? fail studio.Trouble { msg:"invalid JSON on line $n" }
+        if row.get_view("dry_run") is .Some(_) || row.get_view("again") is .Some(_) {
+            fail studio.Trouble { msg:"line $n: only committed commands are supported" }
+        }
+        let commands = row.get_view("commands") ?? row
+        let made = try { s.run_value(commands,"builder",0,false)? } catch {
+            studio.Trouble { msg } => fail studio.Trouble { msg:"line $n: $msg" }
+        }
+        total += made.len()
+        if expanded != "" {
+            log.push("{\"commands\":[")
+            for j in 0..made.len() {
+                if j > 0 { log.push(",") }
+                studio.put_cmd(mut log,made[j])
+            }
+            log.push("],\"compact\":true}\n")
+        }
+        count += 1
+    }
+    if count == 0 { fail studio.Trouble { msg:"empty build" } }
+    let out = ""
+    studio.put_doc(mut out,s.doc)
+    if expanded != "" { write(expanded,log)? }
+    write(args[1],out)?
+    "{\"output\":${std.json.encode(args[1])},\"objects\":${s.doc.objects.len()},\"batches\":$count,\"changes\":$total}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let result = build(std.os.args())?
+            std.sys.Stdio.write_out("$result\n")?
+            0u8
+        } catch {
+            studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); 1u8 },
+            std.sys.IoError { .. } => 1u8
+        }
+    }
+}

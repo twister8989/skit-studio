@@ -1,0 +1,32 @@
+namespace studio
+
+test "arrays create editable objects in one transaction" {
+    let s = Session.new()
+    let src = r#"[{"op":"add","shape":"group","name":"Deck"},{"op":"array","parent":"Deck","items":[{"name":"Leg","shape":"cylinder","pos":[0,1,0]},{"name":"Foot","shape":"box"}],"at":[[1,0,2],[3,0,4]]}]"#
+    let cmds = s.run_json(src,"a",0,true)?
+    assert cmds.len() == 5 && s.doc.objects.len() == 0
+    let _ = s.run_json(src,"a",0,false)?
+    assert s.doc.objects.len() == 5 && s.doc.objects[3].name == "Leg 2"
+    assert s.doc.objects[3].parent == s.doc.objects[0].id
+    assert s.doc.objects[3].pos == v3(3.0,1.0,4.0)
+    let built = s.doc.clone()
+    assert s.undo() && s.doc.objects.len() == 0
+    assert s.redo() && s.doc == built
+    let _ = s.run_json(r#"{"op":"edit","object":"Foot 2","color":"red"}"#,"a",0,false)?
+    assert s.doc.objects[4].color != s.doc.objects[2].color
+}
+
+test "invalid array rolls back the whole batch" {
+    let s = Session.new()
+    assert (try s.run_json(r#"[{"op":"add","shape":"box"},{"op":"array","items":[{"shape":"cylinder"}],"at":[[0,0,0],"oops"]}]"#,"a",0,false)).is_err()
+    assert s.doc.objects.len() == 0
+}
+
+test "blocks and rows use presets and become regular geometry" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"blocks","material":"oak","rows":[["Slab",0,0,0,1,0.2,1,null,0.01]]},{"op":"array","count":4,"pos":[-0.3,0,0],"by":[0.2,0,0],"items":[{"shape":"cylinder","size":[0.1,0.3,0.1],"material":"steel"}]}]"#,"a",0,false)?
+    assert s.doc.objects.len() == 5 && s.doc.objects[0].made != ""
+    assert s.doc.objects[1].metal > 0.5 && s.doc.objects[4].pos.x > 0.29
+    assert (try s.run_json(r#"{"op":"blocks","rows":[["Part",0,0]]}"#,"a",0,false)).is_err()
+    assert (try s.run_json(r#"{"op":"array","items":[{}],"count":513,"by":[1,0,0]}"#,"a",0,false)).is_err()
+}

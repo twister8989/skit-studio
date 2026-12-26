@@ -1,0 +1,7 @@
+/// Scene, commands, animation, geometry, measuring and drawing. No I/O and no unsafe code.
+Package {
+    name: "studio"
+    src: "."
+    caps: []
+    deps: [Dep { name: "math", source: .Blood, caps: [] }]
+}

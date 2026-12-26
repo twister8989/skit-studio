@@ -1,0 +1,14 @@
+{"part":{"name":"Toaster","kind":"model","about":"Two-slot enamel toaster with a sliding lever and browning dial","tags":["kitchen","appliance","breakfast","bread","retro"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.282,0.1905,0.1995],"count":11},"skit":1,"name":"Toaster","next":13,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Toaster","kind":"group"},
+{"id":2,"name":"Toaster body","kind":"group","parent":1,"pos":[-0.0,-0.0,-0.013749998]},
+{"id":3,"name":"Toaster shell","kind":"shape","shape":"box","steps":[{"bevel":0.026}],"parent":2,"pos":[0,0.098,0],"size":[0.282,0.174,0.172],"color":"#c34c38","rough":0.24,"metal":0.19},
+{"id":4,"name":"Toaster trim","kind":"shape","shape":"box","steps":[{"bevel":0.009}],"parent":2,"pos":[0,0.019,0],"size":[0.28,0.021,0.169],"color":"#9caba8","rough":0.28,"metal":0.79},
+{"id":5,"name":"Toaster sole","kind":"shape","shape":"box","steps":[{"bevel":0.006}],"parent":2,"pos":[0,0.008,0],"size":[0.241,0.016,0.132],"color":"#222725","rough":0.47},
+{"id":6,"name":"Toaster deck","kind":"shape","shape":"box","steps":[{"bevel":0.005}],"parent":2,"pos":[0,0.184,0],"size":[0.247,0.01,0.131],"color":"#bec7c5","rough":0.25,"metal":0.76},
+{"id":7,"name":"Toaster slots","kind":"shape","shape":"box","steps":[{"bevel":0.001},{"repeat":2,"by":[0,0,0.056]}],"parent":2,"pos":[0,0.189,-0.028],"size":[0.205,0.003,0.036],"color":"#131617"},
+{"id":8,"name":"Toaster guide","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[-0.08,0.108,0.086],"size":[0.008,0.077,0.003],"color":"#38252a"},
+{"id":9,"name":"Toaster slider","kind":"shape","shape":"box","steps":[{"bevel":0.005}],"parent":2,"pos":[-0.08,0.143,0.098],"size":[0.041,0.015,0.031],"color":"#222629","rough":0.31},
+{"id":10,"name":"Toaster dial","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004}],"parent":2,"pos":[0.071,0.11,0.091],"turn":[90,0,0],"size":[0.048,0.016,0.048],"color":"#3d3836","rough":0.2},
+{"id":11,"name":"Toaster line","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[0.071,0.123,0.1],"size":[0.003,0.014,0.003],"color":"#ffe6bd"},
+{"id":12,"name":"Toaster indicator","kind":"shape","shape":"cylinder","parent":2,"pos":[0,0.079,0.086],"turn":[90,0,0],"size":[0.009,0.004,0.009],"color":"#ffc34b","rough":0.29,"metal":0.2,"glow":0.75}
+]}

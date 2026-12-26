@@ -1,0 +1,8 @@
+{"part":{"name":"Scissors","kind":"model","about":"Pair of scissors","tags":["cut","craft","office"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0832,0.0095,0.17],"count":5},"skit":1,"name":"Scissors","next":7,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Scissors","kind":"group"},
+{"id":2,"name":"Scissors body","kind":"group","parent":1,"pos":[-0.0,3.6969022e-10,0.0010895451],"scale":[1.5878074,1.5878074,1.5878074]},
+{"id":3,"name":"Scissor loop -1","kind":"shape","shape":"ring","parent":2,"pos":[-0.013,0.003,0.036],"turn":[90,-12,0],"size":[0.026,0.034,0.006],"color":"#d86f45"},
+{"id":4,"name":"Scissor blade -1","kind":"shape","shape":"wedge","parent":2,"pos":[0.003,0.0022,-0.018],"turn":[0,-7,0],"size":[0.008,0.003,0.072],"color":"#b9bec4","metal":0.8},
+{"id":5,"name":"Scissor loop 1","kind":"shape","shape":"ring","parent":2,"pos":[0.013,0.003,0.036],"turn":[90,12,0],"size":[0.026,0.034,0.006],"color":"#d86f45"},
+{"id":6,"name":"Scissor blade 1","kind":"shape","shape":"wedge","parent":2,"pos":[-0.003,0.0038,-0.018],"turn":[0,7,0],"size":[0.008,0.003,0.072],"color":"#b9bec4","metal":0.8}
+]}

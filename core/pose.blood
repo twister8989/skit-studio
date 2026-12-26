@@ -1,0 +1,93 @@
+/// Batched world-space measurements. Resolve the targets once, then share one
+/// evaluated pose and one measurement per selected shape across all columns.
+namespace studio
+
+priv fn pose_number(mut out: str, n: f32) fails { Trouble } {
+    let x = short(n)
+    if !std.f32.is_finite(x) { fail trouble("pose coordinate out of range") }
+    put_num(mut out, x)
+}
+
+priv fn pose_xyz(mut out: str, p: math.Vec3) fails { Trouble } {
+    pose_number(mut out, p.x)?
+    out.push(",")
+    pose_number(mut out, p.y)?
+    out.push(",")
+    pose_number(mut out, p.z)?
+}
+
+/// For rigid geometry we need only the downward support point, not the other
+/// five extrema of its box. Skins use the same deformed bounds as scene.
+priv fn pose_low(d: Doc, i: u64, w: Vec<math.Transform>) -> f32 {
+    let o = d.objects[i]
+    if o.skin.len() > 0 { return box_of(d, i, w).min.y }
+    w[i].transform_point3(o.center).y - reach(o, w[i], math.Vec3.Y.neg())
+}
+
+priv fn pose_rows(d: Doc, v: std.json.Value) -> str fails { Trouble } {
+    let field = if v.get_view("field") is .Some(x) { text(x, "field")? } else { "min_y" }
+    if field != "min_y" && field != "bounds" && field != "position" {
+        fail trouble("choose a pose field from min_y, bounds or position")
+    }
+    for k in ["time", "from_time", "to_time", "steps"] {
+        if v.get_view(k) is .Some(_) { fail trouble("for pose give times as a list instead of $k") }
+    }
+    let .Some(ts) = v.get_view("times") else { fail trouble("give pose times as a list of seconds or beats") }
+    if !ts.is_array() || ts.len() == 0 || ts.len() > 241 {
+        fail trouble("give 1 to 241 pose times as a list of seconds or beats")
+    }
+    let times: Vec<f32> = []
+    for j in 0..ts.len() {
+        if ts.at_view(j) is .Some(x) {
+            let t = num(x, "times")?
+            if t < 0.0 { fail trouble("pose times must be 0 or later") }
+            times.push(t)
+        }
+    }
+    let plan = pose_set(d, v, field == "position")?
+    // Only position sets have pivot roots. Geometry requires a full pose.
+    let steps = pivot_plan(d,plan.roots)
+    let w: Vec<math.Transform> = []
+    let work = Work.new()
+    let lows: Vec<f32> = []
+    let boxes: Vec<math.Aabb> = []
+    let out: str = "["
+    for t in times {
+        pivot_sample(d,steps,t,mut w,mut work)
+        if out.len() > 1 { out.push(",") }
+        out.push("[")
+        put_num(mut out, t)
+        if field == "min_y" {
+            lows.clear()
+            for i in plan.shapes { lows.push(pose_low(d, i, w)) }
+            for col in plan.columns {
+                let y = std.f32.INFINITY
+                for i in col { y = std.f32.min(y, lows[i]) }
+                out.push(",")
+                pose_number(mut out, y)?
+            }
+        } else if field == "bounds" {
+            boxes.clear()
+            for i in plan.shapes { boxes.push(box_of(d, i, w)) }
+            for col in plan.columns {
+                let b = math.Aabb.EMPTY
+                for i in col { b = join(b, boxes[i]) }
+                if b.is_empty() { fail trouble("no visible bounds at ${t}s") }
+                out.push(",[")
+                pose_xyz(mut out, b.min)?
+                out.push(",")
+                pose_xyz(mut out, b.max)?
+                out.push("]")
+            }
+        } else {
+            for i in plan.roots {
+                out.push(",[")
+                pose_xyz(mut out, w[i].translation)?
+                out.push("]")
+            }
+        }
+        out.push("]")
+    }
+    out.push("]")
+    out
+}

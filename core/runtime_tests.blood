@@ -1,0 +1,131 @@
+namespace studio
+
+test "loading a scene replaces beats, and new, revert, undo and replay preserve the right times" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"beat","name":"old","time":2}"#, "agent", 0, false)?
+    let body = r#"{"skit":1,"length":5,"beats":[["fall",1],["impact",2],["sound",2]],"objects":[{"kind":"shape","id":1,"shape":"ball","name":"Ball","tracks":{"pos.y":[[2,3,"smooth"]]}}]}"#
+    let loaded = s.load(body, "agent")
+    assert !loaded.bad && s.doc.beats.len() == 3 && s.doc == read_doc(body)?
+    let wanted = s.doc.clone()
+    let a = ask(mut s, "scene", r#"{"time":"impact"}"#)
+    assert !a.bad && a.text.contains("impact 2s")
+    s.mark("shot")
+    let _ = s.run_json(r#"{"op":"beat","name":"extra","time":4}"#, "agent", 0, false)?
+    a = ask(mut s, "history", r#"{"action":"revert","name":"shot"}"#)
+    assert !a.bad && s.doc == wanted
+    a = ask(mut s, "file", r#"{"action":"new"}"#)
+    assert !a.bad && s.doc.beats.len() == 0
+    assert s.undo() && s.doc == wanted
+    let replay = Session.new()
+    for step in s.done {
+        for c in step.cmds {
+            let line: str = ""
+            put_cmd(mut line, c)
+            let _ = replay.run_json(line, "agent", 0, false)?
+        }
+    }
+    assert replay.doc == wanted
+}
+
+test "checks reuse bounds without losing supports, descendants, moving bodies or filters" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Set"},
+        {"op":"add","shape":"box","name":"Floor","parent":"Set","pos":[0,0.5,0],"decor":true},
+        {"op":"add","shape":"box","name":"Cup","pos":[0,1.5,0]},
+        {"op":"add","shape":"box","name":"Falling","pos":[2,0,0]},
+        {"op":"key","object":"Falling","time":0,"pos.y":3,"ease":"linear"},
+        {"op":"key","object":"Falling","time":1,"pos.y":1},
+        {"op":"add","shape":"group","name":"Pair","pos":[5,0,0]},
+        {"op":"add","shape":"box","name":"A","parent":"Pair","pos":[0,0.5,0]},
+        {"op":"add","shape":"box","name":"B","parent":"Pair","pos":[0,0.5,0]}
+    ]"#, "agent", 0, false)?
+    assert problems_over(s.doc, [0.5], [], 0, []).len() == 0
+    let _ = s.run_json(r#"[{"op":"move","object":"Cup","by":[0,0.1,0]},{"op":"add","shape":"box","name":"New","pos":[5,0.5,0]}]"#, "agent", 0, false)?
+    let p = problems_over(s.doc, [0.5], [], 0, [])
+    assert p.len() == 3 && p[0].contains("New") && p[2].contains("Cup")
+    assert problems_over(s.doc, [0.5], [], 0, [5]).len() == 2
+    assert problems_over(s.doc, [0.5], [3], 0, [3]).len() == 0
+}
+
+test "a held batch rolls back geometry, ids and keys, then retry applies exactly once" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"A","commands":[{"op":"add","shape":"box","name":"Box"}]}"#)
+    a = ask(mut s, "apply", r#"{"who":"B","commands":[{"op":"move","object":"Box","by":[0,1,0]}]}"#)
+    assert !a.bad
+    let was = s.doc.clone()
+    let rev = s.rev
+    a = ask(mut s, "apply", r#"{"who":"A","commands":[{"op":"add","name":"New","shape":"ball"},{"op":"key","object":"Box","time":10,"pos.y":2}]}"#)
+    assert a.bad && s.doc == was && s.rev == rev && s.done.len() == 2
+    a = ask(mut s, "apply", r#"{"who":"A","again":true}"#)
+    assert !a.bad && s.done.len() == 3 && s.doc.objects.len() == 2 && s.doc.length == 10.0
+    assert s.undo() && s.doc == was
+}
+
+test "manual topics and draft contact sheets stay available through the tools" {
+    let s = Session.new()
+    for topic in ["build", "animate", "model", "place", "team"] {
+        let a = ask(mut s, "scene", "{\"help\":\"$topic\"}")
+        assert !a.bad && !a.text.contains("Scene \"") && a.text.len() > 100
+    }
+    let a = ask(mut s, "scene", r#"{"help":"animate"}"#)
+    assert a.text.contains("settle")
+    let _ = s.run_json(r#"{"op":"add","shape":"ball"}"#, "agent", 0, false)?
+    let l = read_look(s.doc, std.json.Value.parse(r#"{"draft":true,"times":2,"width":96}"#)?)?
+    assert l.shot.fine == 1 && l.times.len() == 2
+    let still = read_look(s.doc, std.json.Value.parse("{}")?)?
+    assert still.shot.fine == 1
+    let fine = read_look(s.doc, std.json.Value.parse(r#"{"draft":false}"#)?)?
+    assert fine.shot.fine == 2
+}
+
+test "compact gap checks report actual sampling and the same closest result" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Desk"},
+        {"op":"add","shape":"box","name":"Book","pos":[0,1.1,0]},
+        {"op":"beat","name":"end","time":1}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "measure", r#"{"what":"between","object":"Desk","other":"Book","from_time":0,"to_time":"end","steps":401,"compact":true}"#)
+    let b = ask(mut s, "measure", r#"{"what":"between","object":"Desk","other":"Book","from_time":0,"to_time":1,"steps":12}"#)
+    assert !a.bad && !b.bad && a.text.starts_with("241 moments checked.") && a.text.len() < 90
+    for text in [a.text, b.text] { assert text.ends_with("Closest at 0s: the gap is 0.1m.") }
+    let c = ask(mut s, "measure", r#"{"what":"between","object":"Desk","other":"Book","time":"end"}"#)
+    assert !c.bad && c.text.starts_with("At 1s")
+}
+
+test "compact edits keep validation, conflict notices, renames and undo" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"A","compact":true,"commands":[{"op":"add","name":"Box","shape":"box"},{"op":"add","name":"Box","shape":"box"}]}"#)
+    assert !a.bad && a.text.contains("Box 2") && !a.text.contains("Worth checking")
+    let was = s.doc.clone()
+    a = ask(mut s, "apply", r#"{"who":"A","compact":true,"commands":[{"op":"move","object":"Box","by":[0,1,0]},{"op":"delete","object":"missing"}]}"#)
+    assert a.bad && s.doc == was
+    a = ask(mut s, "apply", r#"{"who":"B","compact":true,"commands":[{"op":"move","object":"Box","by":[0,1,0]}]}"#)
+    assert !a.bad && a.text.starts_with("Done, revision") && a.text.len() < 30
+    a = ask(mut s, "apply", r#"{"who":"A","compact":true,"commands":[{"op":"move","object":"Box","by":[0,1,0]}]}"#)
+    assert a.bad && a.text.contains("since you last looked")
+    assert s.undo() && s.doc == was
+}
+
+test "bounded separation preserves exact sampled gaps for rotated and overlapping shapes" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"A","turn":[15,28,3]},
+        {"op":"add","shape":"ball","name":"B","size":[1,2,1]},
+        {"op":"add","shape":"cone","name":"C","pos":[0.4,0.8,0]},
+        {"op":"key","object":"B","time":0,"pos.x":-3},
+        {"op":"key","object":"B","time":2,"pos.x":3}
+    ]"#, "agent", 0, false)?
+    let w: Vec<math.Transform> = []
+    for k in 0..21 {
+        s.doc.worlds(k.to_f32() * 0.1, mut w)
+        for i in [0u64, 2u64] {
+            let g = gap_of(s.doc, i, 1, w)
+            let limits: [f32; 6] = [-1.0, 0.0, 1.0, g, g + 0.000001, g - 0.000001]
+            for limit in limits {
+                assert capped_gap(s.doc, i, 1, w, limit) == std.f32.min(g, limit)
+            }
+        }
+    }
+}

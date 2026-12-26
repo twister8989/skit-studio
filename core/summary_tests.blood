@@ -1,0 +1,53 @@
+namespace studio
+
+test "summary respects hidden ancestors, pose time, and visible group bounds" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Rig"},
+        {"op":"add","shape":"group","name":"Branch","parent":"Rig"},
+        {"op":"add","shape":"box","name":"Child","parent":"Branch","size":[2,4,6]},
+        {"op":"add","shape":"lamp","name":"Light","parent":"Rig"},
+        {"op":"add","shape":"camera","name":"Cam"},
+        {"op":"add","shape":"group","name":"Secret","hidden":true},
+        {"op":"add","shape":"box","name":"Hidden","parent":"Secret","pos":[99,0,0]},
+        {"op":"beat","name":"cue","time":2},
+        {"op":"key","object":"Rig","time":0,"pos":[0,0,0]},
+        {"op":"key","object":"Rig","time":2,"pos":[3,2,1]}
+    ]"#,"agent",0,false)?
+    let a = ask(mut s,"scene",r#"{"summary":true,"time":"cue"}"#)
+    assert !a.bad && a.json
+    let parsed = std.json.Value.parse(a.text)?
+    assert parsed.is_object()
+    assert a.text.contains("\"revision\":${s.rev},\"time\":2")
+    assert a.text.contains(r#""objects":5,"shapes":1,"groups":2,"cameras":1,"lamps":1"#)
+    assert a.text.contains(r#""bounds":[[2,0,-2],[4,4,4]]"#)
+    assert a.text.contains(r#""rootGroups":[[1,"Rig",3,[2,4,6]]]"#)
+    assert !a.text.contains("Secret") && !a.text.contains("Child")
+}
+
+test "summary is bounded, UTF-8 safe and leaves crew notices unread" {
+    let s = Session.new()
+    let _ = ask(mut s,"scene",r#"{"who":"Ben"}"#)
+    let a = ask(mut s,"scene",r#"{"summary":true}"#)
+    assert a.text.contains(r#""bounds":null,"rootGroups":[],"omitted":0"#)
+    for i in 0..40 {
+        let _ = s.run_json("{\"op\":\"add\",\"shape\":\"group\",\"name\":\"$i 空空空空空空空空空空空空空空空\"}","Ana",0,false)?
+    }
+    let _ = ask(mut s,"board",r#"{"who":"Ana","action":"post","to":"Ben","text":"New plan"}"#)
+    a = ask(mut s,"scene",r#"{"summary":true,"who":"Ben"}"#)
+    assert !a.bad && a.json && a.text.len() <= 2048
+    assert std.json.Value.parse(a.text)?.is_object()
+    assert a.text.contains("…") && a.text.contains(r#""groups":40"#) && a.text.contains(r#""omitted":28"#)
+    assert s.has_mail("Ben")
+    a = ask(mut s,"scene",r#"{"summary":false,"who":"Ben"}"#)
+    assert !a.bad && !a.json && a.text.contains("New plan")
+}
+
+test "summary rejects mixed selectors and invalid types" {
+    let s = Session.new()
+    for other in ["since","depth","object","compact","help","detail","to_time","from_time"] {
+        assert ask(mut s,"scene","{\"summary\":true,\"$other\":1}").bad
+    }
+    assert ask(mut s,"scene",r#"{"summary":1}"#).bad
+    assert ask(mut s,"scene",r#"{"summary":true,"time":-1}"#).bad
+}

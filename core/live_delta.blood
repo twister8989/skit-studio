@@ -1,0 +1,49 @@
+/// Live views share the same change log as incremental scene reads.
+namespace studio
+
+/// An empty body means the viewer is up to date. Full snapshots are cheaper
+/// than merging when a command replaces most of the scene.
+pub fn Session.live_state(r: Session, epoch: u64, since: u64) -> str {
+    if since == r.rev { return "" }
+    let .Some(ids) = r.changes(since) else { return r.full_state(epoch) }
+    if ids.len() > 96 || ids.len() > 8 && ids.len() * 2 > r.doc.objects.len() { return r.full_state(epoch) }
+    let s = r.panel_json()
+    s.push(",\"epoch\":\"$epoch\",\"base\":$since,\"objects\":[")
+    let gone: Vec<u32> = []
+    let first = true
+    for id in ids {
+        let .Some(i) = r.doc.index(id) else { gone.push(id); continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("{")
+        put_object(mut s, r.doc.objects[i])
+        s.push("}")
+    }
+    s.push("],\"gone\":")
+    put_ids(mut s, gone)
+    s.push("}")
+    s
+}
+
+/// The viewer has already checked the server epoch and base revision. Read
+/// every replacement before editing the local mirror, so bad input cannot
+/// leave a half-applied patch. The authoritative undo history stays on the server.
+pub fn Doc.mirror(mut d: Doc, src: [u8]) -> bool fails { Trouble } {
+    let v = try { std.json.Value.parse_bytes(src)? } catch { std.json.Bad { .. } => fail trouble("invalid live state") }
+    let changed = read_snapshot(v)?
+    if v.get_view("base") is .None {
+        for o in changed.objects { if o.parent != 0 && changed.index(o.parent) is .None { fail missing(o.parent) } }
+        d = move changed
+        return true
+    }
+    let .Some(list) = v.get_view("gone") else { fail trouble("missing live deletions") }
+    let gone: Vec<u32> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(id) { gone.push((id.as_u64() ?? 0).to_u32()) } }
+    let facts = changed.facts()
+    if changed.objects.len() == 0 && gone.len() == 0 && d.facts() == facts { return false }
+    let b = Before { facts: d.facts(), objects: [] }
+    let patch = Cmd.Restore { next: facts.next, put: move changed.objects, gone: move gone }
+    apply(mut d, patch, mut b)?
+    d.set_facts(facts)
+    true
+}

@@ -1,0 +1,122 @@
+/// Persistent feature sessions. Reuse shape recipes, texture assignments,
+/// loaded panoramas and the denoiser. Cross-time lighting reuse requires a matching exposure signature.
+namespace photo
+
+/// Always evaluate against the original material so random access and
+/// repeated samples at the same instant cannot accumulate gain.
+priv fn animate_finishes(mut w:World,d:studio.Doc,t:f32) {
+    for key in w.finish_keys {
+        let i=key.0
+        let power=number(key.1,"emission",d.objects[i].glow_at(t))
+        w.mats[i].emission=std.f32.max(0.0,power*dial(key.1,"emissionGain",t,1.0))
+        w.coats[i].amount=std.f32.clamp(dial(key.1,"amount",t,1.0),0.0,2.0)
+    }
+}
+
+/// Resolve finish rules at most once in a session, including longest-prefix
+/// and exact overrides. Only refresh animated emission and inverse frames.
+priv fn refresh_appearance(mut w:World,d:studio.Doc,trans:Vec<math.Transform>,t:f32,v:std.json.Value) {
+    if w.coats.len()!=d.objects.len() {
+        w.mats=materials(d,t,v)
+        w.coats=patinas(d,trans,v)
+        w.glass=for m in w.mats { if m.ior>=1.0 { break true } } else { false }
+        w.glow_keys.clear()
+        w.finish_keys.clear()
+        for i in 0..d.objects.len() {
+            let o=d.objects[i]
+            if finish_for(v,o.name) is .Some(rule) {
+                let keyed=false
+                if rule.get_view("amount") is .Some(amount) { keyed=amount.is_array() }
+                if keyed || rule.get_view("emissionGain") is .Some(_) {
+                    w.finish_keys.push((i,rule))
+                    continue
+                }
+            }
+            for tr in o.tracks {
+                if tr.ch!=10 { continue }
+                if finish_for(v,o.name) is .Some(rule) {
+                    if rule.get_view("emission") is .Some(x) { if x.as_f64() is .Some(_) { continue } }
+                }
+                w.glow_keys.push(i)
+            }
+        }
+        animate_finishes(mut w,d,t)
+        return
+    }
+    animate_finishes(mut w,d,t)
+    for i in w.glow_keys { w.mats[i].emission=d.objects[i].glow_at(t) }
+    for i in 0..w.coats.len() {
+        if w.coats[i].kind==.Bare || w.coats[i].extent==math.Vec3.ZERO { continue }
+        let pose=trans[i]
+        let inv=pose.try_inverse() ?? continue
+        let axes=w.coats[i].basis
+        let f=math.Transform.from_scale(axes).mul(inv)
+        f.translation=f.translation.sub(d.objects[i].center.mul(axes))
+        w.coats[i].frame=f
+        w.coats[i].density=std.f32.sqrt(std.f32.max(f.x_axis.length_sq(),std.f32.max(f.y_axis.length_sq(),f.z_axis.length_sq())))
+    }
+}
+
+priv fn grade_at(v:std.json.Value,t:f32) -> Grade {
+    let g=grade(v)
+    if !flag(v,"feature") { return g }
+    Grade { exposure:dial(v,"exposure",t,g.exposure),bloom:dial(v,"bloom",t,g.bloom),grain:dial(v,"grain",t,g.grain) }
+}
+
+priv fn retime_shot(d:studio.Doc,v:std.json.Value,base:studio.Shot,t:f32) -> studio.Shot fails { studio.Trouble } {
+    if !flag(v,"feature") { fail studio.Trouble { msg:"use feature:true in settings for moving scenes" } }
+    if !std.f32.is_finite(t) || t<0.0 || t>d.length { fail studio.Trouble { msg:"time must be within the clip" } }
+    let s=base
+    s.t=t
+    reframe(d,s,v)?
+}
+
+priv fn frame_path(output:str,index:u64) -> str {
+    let zeros=if index<10 { "000" } else if index<100 { "00" } else if index<1000 { "0" } else { "" }
+    output.replace("{frame}","${zeros}${index}")
+}
+
+/// One short receipt per range. Each successful frame is written atomically
+/// so a failed run can be resumed from the first missing frame.
+priv fn sequence(mut scene:Studio,d:studio.Doc,v:std.json.Value,msg:std.json.Value,frames:std.json.Value,quality:str) -> str
+    needs { std.sys.Fs,Rays,Denoise,MeshOpt,std.tasks.Tasks,std.sys.Clock } fails { studio.Trouble } {
+    let output=word(msg,"output")
+    let grid=msg.get_view("columns") is .Some(_)
+    if !flag(v,"feature") || !frames.is_array() || frames.len()!=2 || !output.ends_with(".png") ||
+       output.contains("\x00") || output.contains("\n") || output.contains("\r") {
+        fail studio.Trouble { msg:"use feature:true, frames:[first,stop] and an output like view-{frame}.png" }
+    }
+    if grid == output.contains("{frame}") {
+        fail studio.Trouble { msg:"use one sheet.png for columns or use frame-{frame}.png for separate frames" }
+    }
+    if !grid && msg.get_view("edge") is .Some(_) { fail studio.Trouble { msg:"edge needs a sheet with columns" } }
+    let stride=film_option(msg,"stride",1,2400,1)?
+    for k in ["time","camera","cameras","exposure","bloom","grain"] {
+        if msg.get_view(k) is .Some(_) { fail studio.Trouble { msg:"set $k in the shot instead of the frames request" } }
+    }
+    let error=studio.Trouble { msg:"frames must be two nonnegative integers" }
+    let one=frames.at_view(0) ?? fail error
+    let two=frames.at_view(1) ?? fail error
+    let start=one.as_u64() ?? fail error
+    let stop=two.as_u64() ?? fail error
+    let fps=std.f32.clamp(number(v,"fps",24.0),1.0,1000.0)
+    if start>=stop || stop-start>2400 || (stop-1).to_f32()/fps>d.length {
+        fail studio.Trouble { msg:"request 1–2400 frames inside the scene, excluding stop" }
+    }
+    let full=flag(msg,"fullSize") || flag(v,"fullSize")
+    if grid { return contact_sheet(mut scene,d,v,msg,quality,full,start,stop,stride,fps,output)? }
+    let clock=std.sys.Clock.now()
+    let counts=snapshot(scene.accel)
+    let rays:u64=0
+    let reused:u64=0
+    for j in 0..((stop-start+stride-1)/stride) {
+        let i=start+j*stride
+        let shot=retime_shot(d,v,scene.shot,i.to_f32()/fps)?
+        let _=draw(mut scene,d,v,shot,quality,full,frame_path(output,i),grade_at(v,shot.t))?
+        if quality!="draft" { rays+=scene.sampled; reused+=scene.accum.carried }
+    }
+    let carry=if reused>0 { ",\"reusedPaths\":$reused" } else { "" }
+    let ms=(std.sys.Clock.now()-clock)/1000000
+    let step=if stride>1 { ",\"stride\":$stride" } else { "" }
+    "{\"quality\":${std.json.encode(quality)},\"frames\":[${start},${stop}]${step},\"output\":${std.json.encode(output)},\"paths\":${rays}${carry},\"ms\":$ms${device_receipt(v,quality)}${ray_receipt(scene.accel,quality,counts)}}"
+}

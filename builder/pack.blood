@@ -1,0 +1,276 @@
+/// Lossless local recipe compaction. Only turn plain adds into dimensional
+/// rows. The normal command interpreter is the authority for both inputs.
+namespace builder
+
+priv struct Piece {
+    name: str
+    shape: str
+    pos: [f64;3]
+    dims: str
+    finish: str
+    bevel: str
+    turn: str
+}
+
+priv struct Packet {
+    pending: Vec<Piece> = []
+    body: str = ""
+    commands: u64 = 0
+    parts: u64 = 0
+    rows: u64 = 0
+    repeats: u64 = 0
+}
+
+priv fn number_text(x:f64) -> str {
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 9.0e15 && x.to_bits() != 0x8000_0000_0000_0000 { return "${x.to_i64()}" }
+    std.json.encode(x)
+}
+
+/// Avoid printing binary roundoff from converting e.g. 1.2298 m to mm.
+/// Require exact recovery of the decimal input in metres and check the
+/// runtime's final f32 result before admitting each numeric coordinate.
+priv fn millimetres(x:f64) -> f64 {
+    let mm = x * 1000.0
+    let nanos = std.f64.round(x * 1000000000.0)
+    if nanos / 1000000000.0 == x { return nanos / 1000000.0 }
+    mm
+}
+
+priv fn triple(v:std.json.Value,key:str,initial:f64,scale:bool) -> Option<[f64;3]> {
+    let a:[f64;3] = [initial;3]
+    if v.get_view(key) is .Some(list) {
+        if !list.is_array() || list.len()!=3 { return .None }
+        for i in 0..3 {
+            let .Some(n) = list.at_view(i) else { return .None }
+            let .Some(x) = n.as_f64() else { return .None }
+            a[i] = if scale { millimetres(x) } else { x }
+            if scale && (!std.f32.is_finite(a[i].to_f32()) || (a[i]/1000.0).to_f32().to_bits()!=x.to_f32().to_bits()) { return .None }
+        }
+    }
+    .Some(a)
+}
+
+priv fn coords(a:[f64;3]) -> str {
+    "${number_text(a[0])},${number_text(a[1])},${number_text(a[2])}"
+}
+
+priv fn finish_key(v:std.json.Value) -> Option<str> {
+    let color = if v.get_view("color") is .Some(x) { x.as_str() ?? "" } else { "#b9c0cc" }
+    if !color.starts_with("#") { return .None }
+    let values:[f64;3]=[0.6,0.0,0.0]
+    let keys=["rough","metal","glow"]
+    let n:u64=0
+    for i in 0..3 {
+        if v.get_view(keys[i]) is .Some(k) {
+            let .Some(x) = k.as_f64() else { return .None }
+            if x<0.0 || x>3.0 || (i!=2 && x>1.0) { return .None }
+            if x.to_bits()!=values[i].to_bits() { n=i+1 }
+            values[i]=x
+        }
+    }
+    if n==0 && color=="#b9c0cc" { return .Some("null") }
+    let s = std.json.encode(color)
+    for i in 0..n { s.push(",${number_text(values[i])}") }
+    .Some(move s)
+}
+
+/// Ineligible adds are ordinary pass-through commands, including parents,
+/// placements, library parts, custom geometry and noncanonical bevel recipes.
+priv fn piece(v:std.json.Value) -> Option<Piece> {
+    let .Object { keys, .. } = v else { return .None }
+    let .Some(op) = v.get_view("op") else { return .None }
+    if op.as_str() != .Some("add") { return .None }
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if k!="op" && k!="name" && k!="shape" && k!="pos" && k!="size" && k!="turn" &&
+           k!="color" && k!="rough" && k!="metal" && k!="glow" && k!="steps" { return .None }
+    }
+    let .Some(label)=v.get_view("name") else { return .None }
+    let name=label.as_str() ?? ""
+    if name.len()>1024 || name.trim()=="" { return .None }
+    let shape=if v.get_view("shape") is .Some(x) { x.as_str() ?? "" } else { "box" }
+    let stock=false
+    for allowed in studio.SHAPES { if shape==allowed { stock=true; break } }
+    if !stock { return .None }
+    let .Some(pos)=triple(v,"pos",0.0,true) else { return .None }
+    let .Some(size)=triple(v,"size",1000.0,true) else { return .None }
+    let .Some(angles)=triple(v,"turn",0.0,false) else { return .None }
+    let turn=if angles[0].to_bits()==0 && angles[1].to_bits()==0 && angles[2].to_bits()==0 { "null" } else { "[${coords(angles)}]" }
+    let .Some(finish)=finish_key(v) else { return .None }
+    let bevel="null"
+    if v.get_view("steps") is .Some(steps) {
+        if !steps.is_array() || steps.len()!=1 { return .None }
+        let .Some(step)=steps.at_view(0) else { return .None }
+        if !step.is_object() || step.len()!=1 { return .None }
+        let .Some(r)=step.get_view("bevel") else { return .None }
+        let .Some(x)=r.as_f64() else { return .None }
+        let mm=millimetres(x)
+        if mm<=0.0 || !std.f32.is_finite(mm.to_f32()) || std.json.encode(mm/1000.0)!=r.to_owned().encode() { return .None }
+        bevel=number_text(mm)
+    }
+    .Some(Piece { name, shape, pos, dims:coords(size), finish, bevel, turn })
+}
+
+/// Only decimal names with one canonical trailing number can use repeat.
+/// Never rewrite leading zeroes, embedded digits or a team's custom suffix.
+priv fn numbered(s:str) -> Option<(str,u64)> {
+    let i=s.len()
+    while i>0 && s.byte(i-1)>='0' && s.byte(i-1)<='9' { i-=1 }
+    if i<2 || i==s.len() || s.byte(i-1)!=' ' { return .None }
+    let n=std.num.parse_u64(s[i..s.len()]) ?? return .None
+    if n>4294967295 || "$n"!=s[i..s.len()] { return .None }
+    let prefix=s[0..i-1]
+    if prefix.trim()=="" || prefix.trim()!=prefix { return .None }
+    .Some((prefix.clone(),n))
+}
+
+priv fn repeated(rows:[Piece],i:u64) -> (u64,str,str) {
+    let p=rows[i]
+    let single=(1u64,p.name.clone(),"")
+    if i+1>=rows.len() { return single }
+    let .Some((prefix,start))=numbered(p.name) else { return single }
+    let by:[f64;3]=[0.0;3]
+    for j in 0..3 {
+        let raw=rows[i+1].pos[j]-p.pos[j]
+        if !std.f32.is_finite(raw.to_f32()) { return single }
+        let rounded=std.f64.round(raw*1000000.0)/1000000.0
+        by[j]=if ((p.pos[j]+rounded)/1000.0).to_f32().to_bits()==(rows[i+1].pos[j]/1000.0).to_f32().to_bits() {
+            rounded
+        } else { raw }
+    }
+    let count:u64=1
+    while i+count<rows.len() {
+        let q=rows[i+count]
+        if q.name!="$prefix ${start+count}" || q.shape!=p.shape || q.dims!=p.dims ||
+           q.finish!=p.finish || q.turn!=p.turn || q.bevel!=p.bevel { break }
+        let same=true
+        for j in 0..3 {
+            let v=(p.pos[j]+by[j]*count.to_f64())/1000.0
+            if v.to_f32().to_bits()!=(q.pos[j]/1000.0).to_f32().to_bits() { same=false; break }
+        }
+        if !same { break }
+        count+=1
+    }
+    if count<2 { return single }
+    let extra=if start==0 { "" } else { ",\"start\":$start" }
+    (count,prefix,"{\"count\":$count,\"by\":[${coords(by)}]$extra}")
+}
+
+priv fn Packet.emit(mut p:Packet,command:str) {
+    if p.commands>0 { p.body.push(",") }
+    p.body.push(command)
+    p.commands+=1
+}
+
+priv fn Packet.flush(mut p:Packet) {
+    if p.pending.len()==0 { return }
+    let rows=""
+    let palette:Vec<str>=[]
+    let i:u64=0
+    while i<p.pending.len() {
+        let a=p.pending[i]
+        let (count,name,repeat)=repeated(p.pending,i)
+        let finish=a.finish.clone()
+        if finish!="null" {
+            let slot:u64=0
+            while slot<palette.len() && palette[slot]!=finish { slot+=1 }
+            if slot==palette.len() { palette.push(finish.clone()) }
+            finish="$slot"
+        }
+        if i>0 { rows.push(",") }
+        rows.push("[${std.json.encode(name)},${std.json.encode(a.shape)},${coords(a.pos)},${a.dims}")
+        if finish!="null" || a.bevel!="null" || a.turn!="null" || count>1 { rows.push(",$finish") }
+        if a.bevel!="null" || a.turn!="null" || count>1 { rows.push(",${a.bevel}") }
+        if a.turn!="null" || count>1 { rows.push(",${a.turn}") }
+        if count>1 { rows.push(",$repeat"); p.repeats+=1 }
+        rows.push("]")
+        p.rows+=1
+        i+=count
+    }
+    let header="{\"op\":\"parts\",\"units\":\"mm\""
+    if palette.len()>0 {
+        header.push(",\"palette\":[")
+        for j in 0..palette.len() {
+            if j>0 { header.push(",") }
+            header.push("[${palette[j]}]")
+        }
+        header.push("]")
+    }
+    header.push(",\"rows\":[$rows]}")
+    p.emit(header)
+    p.parts+=p.pending.len()
+    p.pending.clear()
+}
+
+priv fn Packet.accept(mut p:Packet,v:std.json.Value) fails { studio.Trouble } {
+    if !v.is_object() { fail studio.Trouble { msg:"expected a command object" } }
+    for key in ["commands","compact","dry_run","again","verify","branch","if_revision","look","output","who","action","try","watch","checks"] {
+        if v.get_view(key) is .Some(_) { fail studio.Trouble {msg:"$key cannot be packed inside a command"} }
+    }
+    if piece(v) is .Some(a) {
+        p.pending.push(move a)
+        if p.pending.len()==512 { p.flush() }
+    } else {
+        p.flush()
+        p.emit(v.encode())
+    }
+}
+
+priv fn Packet.line(mut p:Packet,mut s:studio.Session,row:std.json.Value) fails { studio.Trouble } {
+    if row.get_view("commands") is .Some(_) && row is .Object {keys,..} {
+        for i in 0..keys.len() {
+            if keys[i]!="commands" && keys[i]!="compact" { fail studio.Trouble {msg:"unsupported apply field ${keys[i]}"} }
+        }
+        if row.get_view("compact") is .Some(b) && !b.is_bool() { fail studio.Trouble {msg:"compact must be a boolean"} }
+    }
+    let commands=row.get_view("commands") ?? row
+    if commands.is_array() {
+        for i in 0..commands.len() {
+            if commands.at_view(i) is .Some(c) { p.accept(c)? }
+        }
+    } else { p.accept(commands)? }
+    let _=s.run_value(commands,"builder",0,false)?
+}
+
+priv fn same_file(a:str,b:str) -> bool needs { std.sys.Fs } {
+    if a==b { return true }
+    let x=std.sys.Fs.stat(a) ?? return false
+    let y=std.sys.Fs.stat(b) ?? return false
+    x.dev==y.dev && x.inode==y.inode && x.inode_hi==y.inode_hi
+}
+
+priv fn pack_file(source:str,target:str) -> str needs { std.sys.Fs } fails { studio.Trouble } {
+    let input=std.sys.Fs.resolve(source) ?? source.clone()
+    let output=std.sys.Fs.resolve(target) ?? target.clone()
+    if same_file(input,output) { fail studio.Trouble {msg:"choose separate input and output files"} }
+    let data=std.sys.Fs.read_regular_bounded(source,67108864) ?? fail studio.Trouble {msg:"cannot read input (64 MiB limit)"}
+    let lines=std.bytes.Bytes.into_str(move data) ?? fail studio.Trouble {msg:"invalid UTF-8"}
+    let original=studio.Session.new()
+    let p=Packet {}
+    let n:u64=0
+    for line in lines.split("\n") {
+        n+=1
+        if line.trim()=="" { continue }
+        let row=std.json.Value.parse(line) ?? fail studio.Trouble {msg:"invalid JSON on line $n"}
+        try { p.line(mut original,row)? } catch {
+            studio.Trouble {msg} => fail studio.Trouble {msg:"line $n: $msg"}
+        }
+    }
+    p.flush()
+    if p.commands==0 { fail studio.Trouble {msg:"empty build"} }
+    let text="{\"commands\":[${p.body}],\"compact\":true}\n"
+    if text.len()>67108864 { fail studio.Trouble {msg:"packed result exceeds the 64 MiB builder input limit"} }
+    let reloaded=std.json.Value.parse(text) ?? fail studio.Trouble {msg:"invalid generated packet"}
+    let commands=reloaded.get_view("commands") ?? fail studio.Trouble {msg:"missing generated commands"}
+    let replay=studio.Session.new()
+    try { let _=replay.run_value(commands,"builder",0,false)? } catch {
+        studio.Trouble {msg} => fail studio.Trouble {msg:"packed replay failed: $msg"}
+    }
+    let before=""
+    let after=""
+    studio.put_doc(mut before,original.doc)
+    studio.put_doc(mut after,replay.doc)
+    if before!=after { fail studio.Trouble {msg:"packed replay changed the saved scene, output left untouched"} }
+    write(target,text)?
+    "{\"output\":${std.json.encode(target)},\"objects\":${original.doc.objects.len()},\"commands\":${p.commands},\"parts\":${p.parts},\"rows\":${p.rows},\"repeats\":${p.repeats},\"input_bytes\":${lines.len()},\"output_bytes\":${text.len()}}"
+}

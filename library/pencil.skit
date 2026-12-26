@@ -1,0 +1,10 @@
+{"part":{"name":"Pencil","kind":"model","about":"Sharpened yellow pencil with a rubber end","tags":["pen","writing","school","desk"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0133,0.0115,0.19],"count":7},"skit":1,"name":"Pencil","next":9,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Pencil","kind":"group"},
+{"id":2,"name":"Pencil body","kind":"group","parent":1,"pos":[-0.0,0.0057382546,0.00063758326],"scale":[0.12751678,0.12751678,0.12751678]},
+{"id":3,"name":"Pencil roll","kind":"group","parent":2},
+{"id":4,"name":"Pencil body","kind":"shape","shape":"outline","outline":[[0.05196,0.0],[0.02598,0.045],[-0.02598,0.045],[-0.05196,0.0],[-0.02598,-0.045],[0.02598,-0.045]],"depth":1.051,"steps":[{"keep":"cone","size":[0.678,1.5,0.678],"pos":[0,0,-0.0255],"turn":[90,0,0]}],"parent":3,"pos":[0,0,0.0255],"size":[0.10392,0.09,1.051],"color":"#f2b51d","rough":0.35},
+{"id":5,"name":"Pencil lead","kind":"shape","shape":"lathe","profile":[[0,0],[0.0128,0],[0.0025,0.052],[0,0.054]],"parent":3,"pos":[0,0,0.686],"turn":[90,0,0],"size":[0.0256,0.054,0.0256],"center":[0,0.027,0],"color":"#2b2b30","rough":0.5},
+{"id":6,"name":"Pencil ferrule","kind":"shape","shape":"lathe","profile":[[0,0],[0.045,0],[0.045,0.03],[0.0415,0.035],[0.045,0.04],[0.045,0.075],[0.0415,0.08],[0.045,0.085],[0.045,0.12],[0,0.12]],"parent":3,"pos":[0,0,-0.62],"turn":[90,0,0],"size":[0.09,0.12,0.09],"center":[0,0.06,0],"color":"#c9ccd0","rough":0.3,"metal":0.9},
+{"id":7,"name":"Pencil eraser","kind":"shape","shape":"lathe","profile":[[0,0],[0.03,0],[0.039,0.012],[0.0425,0.03],[0.0425,0.135],[0,0.135]],"parent":3,"pos":[0,0,-0.75],"turn":[90,0,0],"size":[0.085,0.135,0.085],"center":[0,0.0675,0],"color":"#e58a8a","rough":0.9},
+{"id":8,"name":"Pencil wood","kind":"shape","shape":"outline","outline":[[0.05162,0.0],[0.02581,0.0447],[-0.02581,0.0447],[-0.05162,0.0],[-0.02581,-0.0447],[0.02581,-0.0447]],"depth":0.198,"steps":[{"keep":"cone","size":[0.678,1.5,0.678],"pos":[0,0,-0.593],"turn":[90,0,0]}],"parent":3,"pos":[0,0,0.599],"size":[0.10324,0.0894,0.198],"color":"#e3b984","rough":0.8}
+]}

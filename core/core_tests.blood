@@ -1,0 +1,598 @@
+namespace studio
+
+/// A random batch in the JSON an agent would send. Some of it is wrong on purpose.
+priv fn random_batch(d: Doc, mut r: std.Tape) -> str {
+    let s: str = "["
+    let n = r.pick(4) + 1
+    for i in 0..n {
+        if i > 0 { s.push(",") }
+        let some = d.objects.len()
+        let id: u32 = if some == 0 { 0 } else { d.objects[r.pick(some)].id }
+        let a = (r.pick(4000).to_f32() - 2000.0) / 37.0
+        let b = r.pick(1000).to_f32() / 7.0
+        let c = (r.pick(4000).to_f32() - 2000.0) / 1301.0
+        let e = EASES[r.pick(5)].clone()
+        match r.pick(if some == 0 { 2 } else { 25 }) {
+            0 | 1 => s.push("{\"op\":\"add\",\"shape\":\"${SHAPES[r.pick(13)]}\",\"pos\":[$a,$b,$c],\"turn\":[$c,$a,0],\"size\":[${b + 0.1},1,${b * 0.3 + 0.2}],\"color\":\"red\",\"parent\":${if r.pick(2) == 0 { 0u32 } else { id }}}"),
+            2 | 3 => s.push("{\"op\":\"edit\",\"id\":$id,\"pos\":[$a,$b,$c],\"rough\":$b}"),
+            4 | 5 | 6 => s.push("{\"op\":\"key\",\"id\":$id,\"time\":$b,\"pos\":[$c,$a,$b],\"ease\":\"$e\"}"),
+            7 => s.push("{\"op\":\"key\",\"id\":$id,\"time\":$b,\"channel\":\"turn.y\",\"value\":$a}"),
+            8 => s.push("{\"op\":\"delete\",\"id\":$id}"),
+            9 => s.push("{\"op\":\"edit\",\"id\":$id,\"parent\":${d.objects[r.pick(some)].id}}"),
+            10 => s.push("{\"op\":\"copy\",\"id\":$id,\"by\":[$a,0,1]}"),
+            11 => s.push("{\"op\":\"unkey\",\"id\":$id,\"channel\":\"pos\"}"),
+            12 => s.push("{\"op\":\"edit\",\"id\":$id,\"on\":$id,\"name\":\"Thing \\\"$b\\\"\"}"),
+            13 => s.push("{\"op\":\"clip\",\"name\":\"c${r.pick(3)}\",\"from\":1,\"to\":$b}"),
+            14 => s.push("{\"op\":\"repeat\",\"id\":$id,\"from\":0,\"to\":${b + 0.5},\"times\":3,\"by\":[0.1,0,0]}"),
+            15 => s.push("{\"op\":\"shift\",\"id\":$id,\"later\":${c + 0.7},\"stretch\":${b * 0.01 + 0.5}}"),
+            16 | 17 => s.push("{\"op\":\"pin\",\"id\":$id,\"from\":$b,\"to\":${b + 1.3},\"at\":[$c,null,0.25],\"lift\":0.1}"),
+            18 => s.push("{\"op\":\"mirror\",\"id\":$id,\"other\":${d.objects[r.pick(some)].id}}"),
+            19 | 20 => s.push("{\"op\":\"model\",\"id\":$id,\"steps\":[${(["{\"bevel\":0.02}", "{\"extrude\":\"front\",\"by\":0.1}", "{\"smooth\":1}", "{\"cut\":\"ball\",\"size\":0.4,\"pos\":[0,0,0.4]}"])[r.pick(4)]}]}"),
+            21 => s.push("{\"op\":\"edit\",\"id\":$id,\"reach\":${d.objects[r.pick(some)].id},\"bend\":\"back\"}"),
+            22 => s.push("{\"op\":\"add\",\"shape\":\"lamp\",\"pos\":[$a,2,$c],\"glow\":${b + 0.5}}"),
+            23 => s.push("{\"op\":\"scene\",\"light\":{\"mood\":\"sunset\",\"turn\":${c * 10.0},\"sky\":\"#1${r.pick(9)}3355\"}}"),
+            _ => s.push("{\"op\":\"scene\",\"length\":${b + 1.0},\"name\":\"Sc\\u00e8ne $a\"}"),
+        }
+    }
+    s.push("]")
+    s
+}
+
+priv fn try_batch(mut s: Session, src: str, group: u32) -> bool {
+    try {
+        let _ = s.run_json(src, "test", group, false)?
+        true
+    } catch { Trouble { .. } => false }
+}
+
+test "undo and redo give back the exact scene" (seed: u64) {
+    let r = std.tape.fresh(seed)
+    let s = Session.new()
+    let past: Vec<Doc> = [s.doc.clone()]
+    let went: u64 = 0
+    for i in 0..60 {
+        let before = s.doc.clone()
+        let steps = s.done.len()
+        // A batch that changes nothing, such as clearing keys that aren't there, is no step.
+        if try_batch(mut s, random_batch(s.doc, mut r), 0) && s.done.len() > steps {
+            past.push(s.doc.clone())
+            went += 1
+        } else { assert s.doc == before }
+    }
+    assert went > 10
+    let i = past.len()
+    while i > 1 {
+        i -= 1
+        assert s.doc == past[i]
+        assert s.undo()
+    }
+    assert s.doc == past[0]
+    assert !s.undo()
+    for k in 1..past.len() {
+        assert s.redo()
+        assert s.doc == past[k]
+    }
+}
+
+test "saving and loading gives the same scene" (seed: u64) {
+    let r = std.tape.fresh(seed + 100)
+    let s = Session.new()
+    for i in 0..60 { let _ = try_batch(mut s, random_batch(s.doc, mut r), 0) }
+    let out: str = ""
+    put_doc(mut out, s.doc)
+    let back = read_doc(out)?
+    assert back == s.doc
+    let again: str = ""
+    put_doc(mut again, back)
+    assert again == out
+}
+
+test "replaying the command log rebuilds the same scene" (seed: u64) {
+    let r = std.tape.fresh(seed + 200)
+    let s = Session.new()
+    for i in 0..60 {
+        let _ = try_batch(mut s, random_batch(s.doc, mut r), if r.pick(3) == 0 { 7 } else { 0 })
+        if r.pick(6) == 0 { let _ = s.undo() }
+    }
+    let t = Session.new()
+    for step in s.done {
+        let log: str = "["
+        for i in 0..step.cmds.len() {
+            if i > 0 { log.push(",") }
+            put_cmd(mut log, step.cmds[i])
+        }
+        log.push("]")
+        let why: str = try { let _ = t.run_json(log, "test", 0, false)?; "" } catch { Trouble { msg } => "$msg" }
+        assert why == ""
+    }
+    assert t.doc == s.doc
+}
+
+test "a dry run and a failed batch change nothing" {
+    let s = Session.new()
+    let _ = s.run_json("[{\"op\":\"add\",\"shape\":\"box\",\"name\":\"Table\",\"size\":[2,1,1],\"on\":\"ground\"},{\"op\":\"add\",\"shape\":\"cylinder\",\"name\":\"Cup\",\"size\":0.2,\"on\":\"Table\"}]", "test", 0, false)?
+    assert s.doc.objects[0].pos == v3(0.0, 0.5, 0.0)
+    assert std.f32.abs(s.doc.objects[1].pos.y - 1.1) < 0.0001
+    let was = s.doc.clone()
+    let _ = s.run_json("{\"op\":\"delete\",\"object\":\"Table\"}", "test", 0, true)?
+    assert s.doc == was && s.done.len() == 1
+    let msg = try {
+        let _ = s.run_json("[{\"op\":\"edit\",\"object\":\"Cup\",\"color\":\"red\"},{\"op\":\"edit\",\"object\":\"Tabel\",\"color\":\"red\"}]", "test", 0, false)?
+        ""
+    } catch { Trouble { msg } => msg.clone() }
+    assert msg == "command 2 of 2 (edit): there is no object called \"Tabel\". Did you mean \"Table\"?. Nothing was changed"
+    assert s.doc == was
+}
+
+test "a drag is one undo" {
+    let s = Session.new()
+    let _ = s.run_json("{\"op\":\"add\",\"shape\":\"box\"}", "test", 0, false)?
+    let was = s.doc.clone()
+    for i in 1..20 { let _ = s.run_json("{\"op\":\"move\",\"object\":\"Box\",\"by\":[$i,0,0]}", "test", 5, false)? }
+    assert s.done.len() == 2
+    assert s.doc.objects[0].pos.x == 19.0
+    let _ = s.undo()
+    assert s.doc == was
+}
+
+test "going back to a checkpoint can itself be undone" (seed: u64) {
+    let r = std.tape.fresh(seed + 300)
+    let s = Session.new()
+    for i in 0..20 { let _ = try_batch(mut s, random_batch(s.doc, mut r), 0) }
+    s.mark("a")
+    for i in 0..20 { let _ = try_batch(mut s, random_batch(s.doc, mut r), 0) }
+    let later = s.doc.clone()
+    s.run(between(s.doc, s.marks[0].doc), "back", "test", 0, false)?
+    assert s.doc.objects == s.marks[0].doc.objects
+    assert s.doc.name == s.marks[0].doc.name && s.doc.length == s.marks[0].doc.length && s.doc.clips.len() == s.marks[0].doc.clips.len()
+    let _ = s.undo()
+    assert s.doc == later
+}
+
+test "every shape is closed, fits its box and faces outwards" {
+    for i in 0..SHAPES.len() {
+        let m = make_mesh(i.to_u32())
+        let vol: f32 = 0.0
+        let t: u64 = 0
+        while t < m.ix.len() {
+            let a = m.p[m.ix[t].to_u64()]
+            let b = m.p[m.ix[t + 1].to_u64()]
+            let c = m.p[m.ix[t + 2].to_u64()]
+            vol += a.dot(b.cross(c)) / 6.0
+            // Each face agrees with its own normals.
+            let n = b.sub(a).cross(c.sub(a))
+            if n.length() > 0.00001 { assert n.dot(m.n[m.ix[t].to_u64()]) > 0.0 }
+            t += 3
+        }
+        assert vol > 0.05 && vol <= 1.0001
+        for p in m.p { assert p.x.abs() <= 0.5001 && p.y.abs() <= 0.5001 && p.z.abs() <= 0.5001 }
+    }
+}
+
+test "an exported file has the right header and length" {
+    let s = Session.new()
+    let _ = s.run_json("[{\"op\":\"add\",\"shape\":\"ball\",\"name\":\"A\"},{\"op\":\"key\",\"object\":\"A\",\"time\":0,\"turn\":[0,0,0]},{\"op\":\"key\",\"object\":\"A\",\"time\":2,\"turn\":[0,720,0]}]", "test", 0, false)?
+    let b = glb(s.doc, Meshes.new(), 0)
+    assert b[0] == 'g' && b[1] == 'l' && b[2] == 'T' && b[3] == 'F'
+    assert b[8].to_u64() + b[9].to_u64() * 256 + b[10].to_u64() * 65536 == b.len()
+}
+
+priv const HERO: str = r#"[
+{"op":"add","shape":"group","name":"Hero"},
+{"op":"add","shape":"group","name":"Hips","parent":"Hero","pos":[0,0.9,0]},
+{"op":"add","shape":"group","name":"Thigh L","parent":"Hips","pos":[-0.12,0,0]},
+{"op":"add","shape":"group","name":"Shin L","parent":"Thigh L","pos":[0,-0.42,0]},
+{"op":"add","shape":"group","name":"Foot L","parent":"Shin L","pos":[0,-0.42,0]},
+{"op":"add","shape":"box","name":"Shoe L","parent":"Foot L","size":[0.1,0.06,0.24],"pos":[0,-0.03,0.05]},
+{"op":"copy","object":"Thigh L","name":"Thigh R","pos":[0.12,0,0]},
+{"op":"key","object":"Hero","time":0,"pos":[0,0,0],"ease":"linear"},
+{"op":"key","object":"Hero","time":4,"pos":[0,0,4]}
+]"#
+
+test "pinned feet stay put while the body walks on" {
+    let s = Session.new()
+    let _ = s.run_json(HERO, "test", 0, false)?
+    let _ = s.run_json(r#"{"op":"walk","object":"Hero","feet":["Foot L","Foot L 2"],"from":0,"to":4}"#, "test", 0, false)?
+    let w: Vec<math.Transform> = []
+    let held: u32 = 0
+    let said = "".clone()
+    for o in s.doc.objects {
+        let .Some(i) = s.doc.index(o.id) else { continue }
+        for p in o.pins {
+            for k in 0..11 {
+                s.doc.worlds(p.from + (p.to - p.from) * k.to_f32() / 10.0, mut w)
+                let off = w[i].translation.distance(p.at)
+                if off > 0.002 { said.push("${o.name} ${p.from}..${p.to} k$k off $off at ${w[i].translation.x} ${w[i].translation.y} ${w[i].translation.z} want ${p.at.y} ${p.at.z}"); said.push(" | ") }
+
+                held += 1
+            }
+        }
+    }
+    assert held > 60
+    // Knees stay in front of the line from hip to foot, and never jump from one frame to the next.
+    for shin in ["Shin L", "Shin L 2"] {
+        let at: u64 = 0
+        for i in 0..s.doc.objects.len() { if s.doc.objects[i].name == shin { at = i } }
+        let foot: u64 = 0
+        for i in 0..s.doc.objects.len() { if s.doc.objects[i].parent == s.doc.objects[at].id && s.doc.objects[i].kind == .Group { foot = i } }
+        let .Some(hip) = s.doc.index(s.doc.objects[at].parent) else { continue }
+        for k in 0..240 {
+            s.doc.worlds(k.to_f32() / 60.0, mut w)
+            let a = w[hip].translation
+            let c = w[foot].translation
+            let u = (w[at].translation.y - a.y) / (c.y - a.y)
+            assert w[at].translation.z - (a.z + (c.z - a.z) * u) > -0.004
+        }
+    }
+    assert said == ""
+    // Undo takes the whole walk back in one go.
+    let _ = s.undo()
+    for o in s.doc.objects { assert o.pins.len() == 0 }
+}
+
+test "a turn survives the trip through a rotation" (seed: u64) {
+    let r = std.tape.fresh(seed + 400)
+    for _ in 0..50 {
+        let a = v3(r.pick(3600).to_f32() / 10.0 - 180.0, r.pick(3600).to_f32() / 10.0 - 180.0, r.pick(3600).to_f32() / 10.0 - 180.0)
+        let q = turn_quat(a)
+        let b = turn_quat(near_turn(quat_turn(q), a))
+        assert std.f32.abs(q.dot(b)) > 0.9999
+    }
+}
+
+test "a shape's outline matches its triangles" (seed: u64) {
+    let r = std.tape.fresh(seed + 500)
+    for i in 0..SHAPES.len() {
+        let m = make_mesh(i.to_u32())
+        for _ in 0..20 {
+            let d = unit(v3(r.pick(2001).to_f32() - 1000.0, r.pick(2001).to_f32() - 1000.0, r.pick(2001).to_f32() - 999.5))
+            let far: f32 = -1.0
+            for p in m.p { far = std.f32.max(far, p.dot(d)) }
+            let h = hull(i.to_u32(), d.scale(0.5))
+            assert std.f32.abs(h - far) < 0.02
+        }
+    }
+}
+
+/// Every modelling step leaves a closed surface with no holes, no folds and the outside facing out.
+priv fn sound(o: Object, what: str) -> str fails { Trouble } {
+    let s = finished(o)?
+    let f = s.flaws()
+    let vol: f32 = 0.0
+    let m = s.mesh()
+    let i: u64 = 0
+    while i + 2 < m.ix.len() {
+        vol += m.p[m.ix[i].to_u64()].dot(m.p[m.ix[i + 1].to_u64()].cross(m.p[m.ix[i + 2].to_u64()])) / 6.0
+        i += 3
+    }
+    if f.open > 0 || f.shared > 0 || vol <= 0.0 { return "$what: open ${f.open}, shared ${f.shared}, thin ${f.thin}, volume $vol, faces ${s.f.len()}\n" }
+    ""
+}
+
+test "modelling steps leave closed shapes" {
+    let all: [str; 18] = [
+        r#"[{"extrude":"top","by":0.3}]"#,
+        r#"[{"extrude":"top","by":0.3,"scale":0.5}]"#,
+        r#"[{"inset":"top","by":0.06},{"extrude":"new","by":-0.2}]"#,
+        r#"[{"extrude":"sides","by":0.1}]"#,
+        r#"[{"bevel":0.03}]"#,
+        r#"[{"bevel":0.03,"flat":true}]"#,
+        r#"[{"loop":"y","count":3},{"loop":"x","at":0.1}]"#,
+        r#"[{"smooth":2}]"#,
+        r#"[{"cut":"cylinder","size":[0.3,2,0.3]}]"#,
+        r#"[{"cut":"box","size":[0.31,0.4,2],"pos":[0.1,0.3,0]},{"cut":"ball","size":0.5,"pos":[0,0,0.5]}]"#,
+        r#"[{"join":"box","size":[0.3,1.7,0.3],"turn":[20,30,0]}]"#,
+        r#"[{"keep":"ball","size":1.1}]"#,
+        r#"[{"taper":"y","by":0.4},{"twist":"y","by":70}]"#,
+        r#"[{"bend":"y","by":80}]"#,
+        r#"[{"push":"top","by":[0.1,0.2,0],"scale":0.7}]"#,
+        r#"[{"loop":"x","count":2},{"mirror":"x","at":0.1}]"#,
+        r#"[{"repeat":4,"by":[1.5,0,0]}]"#,
+        r#"[{"loop":"y","count":2},{"extrude":{"near":[0,0,0.5]},"by":0.2},{"bevel":0.02},{"smooth":1}]"#,
+    ]
+    let bad: str = ""
+    for shape in 0..SHAPES.len() {
+        for i in 0..all.len() {
+            let o = Object { id: 1, name: "it", tracks: [], pins: [], shape: shape.to_u32(), made: "{\"steps\":${all[i]}}", size: v3(1.0, 1.2, 0.9) }
+            let line = try { sound(o, "${SHAPES[shape]} $i")? } catch { Trouble { .. } => "" }
+            bad.push(line)
+        }
+    }
+    assert bad == ""
+}
+
+test "smooth motion flows through keys and never swings past one" (seed: u64) {
+    let r = std.tape.fresh(seed + 600)
+    let k = Track { ch: 0, keys: [] }
+    for i in 0..9 { k.keys.push(Key { t: i.to_f32() * 0.5 + r.pick(40).to_f32() / 100.0, v: r.pick(100).to_f32() / 10.0 }) }
+    for i in 0..8 { for j in 0..21 {
+        let t = k.keys[i].t + (k.keys[i + 1].t - k.keys[i].t) * j.to_f32() / 20.0
+        let v = k.at(t)
+        assert v >= std.f32.min(k.keys[i].v, k.keys[i + 1].v) - 0.0001 && v <= std.f32.max(k.keys[i].v, k.keys[i + 1].v) + 0.0001
+    } }
+    // Evenly spaced keys on a line make steady motion, not a stop at each one.
+    let line = Track { ch: 0, keys: [Key { t: 0.0, v: 0.0 }, Key { t: 1.0, v: 1.0 }, Key { t: 2.0, v: 2.0 }, Key { t: 3.0, v: 3.0 }] }
+    assert line.at(1.1) - line.at(1.0) > 0.09
+}
+
+test "a limb puts its end on its goal, wherever the goal goes" {
+    let s = Session.new()
+    let _ = s.run_json(HERO, "test", 0, false)?
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"Goal","pos":[-0.12,0.06,0]},{"op":"edit","object":"Foot L","reach":"Goal"},
+        {"op":"unkey","object":"Hero"},{"op":"key","object":"Goal","time":1,"pos":[-0.2,0.4,0.5],"turn":[40,10,0]},{"op":"key","object":"Goal","time":0,"pos":[-0.12,0.1,0]}]"#, "test", 0, false)?
+    let w: Vec<math.Transform> = []
+    let foot: u64 = 0
+    let goal: u64 = 0
+    for i in 0..s.doc.objects.len() { if s.doc.objects[i].name == "Foot L" { foot = i }; if s.doc.objects[i].name == "Goal" { goal = i } }
+    for k in 0..21 {
+        s.doc.worlds(k.to_f32() / 20.0, mut w)
+        assert w[foot].translation.distance(w[goal].translation) < 0.001
+        assert std.f32.abs(matrix_quat(w[foot]).dot(matrix_quat(w[goal]))) > 0.9999
+    }
+}
+
+priv const SOFT: str = r#"[
+{"op":"add","shape":"group","name":"Hips","pos":[0,0.6,0]},
+{"op":"add","shape":"group","name":"Chest","parent":"Hips","pos":[0,0.3,0]},
+{"op":"add","shape":"group","name":"Thigh L","parent":"Hips","pos":[0.15,0,0]},
+{"op":"add","shape":"group","name":"Shin L","parent":"Thigh L","pos":[0,-0.28,0.02]},
+{"op":"add","shape":"group","name":"Foot L","parent":"Shin L","pos":[0,-0.24,0]},
+{"op":"add","name":"Body","blobs":[{"at":[0,0.8,0],"size":[0.5,0.7,0.4]},{"from":[0.15,0.6,0],"to":[0.15,0.08,0],"r":0.09,"mirror":true}],"detail":26,"skin":"Hips"}
+]"#
+
+test "a skin at rest is the shape itself, and bends only where its joints do" {
+    let s = Session.new()
+    let _ = s.run_json(SOFT, "test", 0, false)?
+    let m = Meshes.new()
+    m.ready(s.doc)
+    let i: u64 = 0
+    for k in 0..s.doc.objects.len() { if s.doc.objects[k].name == "Body" { i = k } }
+    let w: Vec<math.Transform> = []
+    s.doc.worlds(0.0, mut w)
+    let mesh = m.all[m.of(s.doc.objects[i])]
+    let now = m.posed(s.doc, i, w)
+    assert now.p.len() > 500
+    for k in 0..now.p.len() { assert now.p[k].distance(mesh.p[k].add(s.doc.objects[i].center)) < 0.0001 }
+    let _ = s.run_json(r#"{"op":"key","object":"Shin L","time":0,"turn":[70,0,0]}"#, "test", 0, false)?
+    s.doc.worlds(0.0, mut w)
+    let after = m.posed(s.doc, i, w)
+    let top: f32 = 0.0
+    let foot: f32 = 0.0
+    for k in 0..now.p.len() {
+        let gone = now.p[k].distance(after.p[k])
+        if now.p[k].y > 0.75 { top = std.f32.max(top, gone) }
+        if now.p[k].y < 0.1 && now.p[k].x > 0.0 { foot = std.f32.max(foot, gone) }
+    }
+    assert top < 0.01
+    assert foot > 0.2
+    // A copy of the whole character gets joints of its own.
+    let _ = s.run_json(r#"[{"op":"edit","object":"Body","parent":"Hips"},{"op":"copy","object":"Hips","name":"Twin","by":[2,0,0]}]"#, "test", 0, false)?
+    for o in s.doc.objects { if o.skin.len() > 0 && o.name != "Body" { for j in o.skin { let .Some(z) = s.doc.index(j) else { continue }; assert z >= 6 } } }
+}
+
+test "clay makes closed shapes" (seed: u64) {
+    let r = std.tape.fresh(seed + 700)
+    let bad: u32 = 0
+    for _ in 0..12 {
+        let list: str = ""
+        for k in 0..r.pick(5) + 2 {
+            if k > 0 { list.push(",") }
+            let x = r.pick(100).to_f32() / 100.0 - 0.5
+            let y = r.pick(100).to_f32() / 100.0
+            let z = r.pick(100).to_f32() / 100.0 - 0.5
+            list.push(if r.pick(2) == 0 { "{\"at\":[$x,$y,$z],\"r\":0.2}" } else { "{\"from\":[$x,$y,$z],\"to\":[$y,$x,0],\"r\":0.15,\"r_end\":0.08}" })
+        }
+        let o = Object { id: 1, name: "it", tracks: [], pins: [], shape: SHAPES.len().to_u32() + 4, made: "{\"blobs\":[$list],\"detail\":24}" }
+        o.measure_points()?
+        assert finished(o)?.flaws().open == 0
+    }
+}
+
+test "a posed thing settles exactly onto a surface" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"box","name":"Desk","size":[4,0.2,4],"pos":[0,1,0]},{"op":"add","shape":"group","name":"Bot","pos":[0.7,1.1,0.4]},
+        {"op":"add","shape":"box","name":"Body","parent":"Bot","size":[0.3,0.8,0.2],"pos":[0,0.4,0]},{"op":"add","shape":"ball","name":"Head","parent":"Body","size":0.4,"pos":[0,0.6,0]},
+        {"op":"key","object":"Bot","time":0},{"op":"key","object":"Bot","time":1,"turn":[80,30,0]},{"op":"key","object":"Bot","time":1,"on":"Desk"}]"#, "test", 0, false)?
+    let .Some(i) = s.doc.index(2) else { fail Trouble { msg: "lost" } }
+    let b = s.doc.bounds(2, 1.0)
+    assert std.f32.abs(b.min.y - 1.1) < 0.001
+    // It drops straight down: it was already over the desk.
+    assert std.f32.abs(s.doc.objects[i].pose(1.0).pos.x - 0.7) < 0.001
+}
+
+test "a crew can undo in any order and the log still rebuilds the scene" (seed: u64) {
+    let r = std.tape.fresh(seed + 800)
+    let s = Session.new()
+    let names: [str; 3] = ["Ana", "Ben", "Cy"]
+    let took: u32 = 0
+    let deep: u32 = 0
+    for i in 0..90 {
+        let me = names[r.pick(3)].clone()
+        let was = s.doc.clone()
+        if r.pick(4) == 0 {
+            let last = s.done.len() > 0 && s.done[s.done.len() - 1].who == me
+            let good = try { let _ = s.undo_mine(me)?; true } catch { Trouble { .. } => false }
+            if good { took += 1; if !last { deep += 1 } } else { assert s.doc == was }
+            // Redo puts it back; doing both again lands in the same place.
+            if good && r.pick(2) == 0 {
+                let after = s.doc.clone()
+                if try { let _ = s.redo_mine(me)?; true } catch { Trouble { .. } => false } {
+                    if last { assert s.doc == was }
+                    let _ = s.undo_mine(me)?
+                    assert s.doc == after
+                }
+            }
+        } else {
+            let _ = s.catch_up(me)
+            let good = try { let _ = s.run_json(random_batch(s.doc, mut r), me, 0, false)?; true } catch { Trouble { .. } => false }
+            if !good { assert s.doc == was }
+        }
+    }
+    assert took > 3 && deep > 0
+    let t = Session.new()
+    for step in s.done {
+        let log: str = "["
+        for i in 0..step.cmds.len() {
+            if i > 0 { log.push(",") }
+            put_cmd(mut log, step.cmds[i])
+        }
+        log.push("]")
+        let why: str = try { let _ = t.run_json(log, "test", 0, false)?; "" } catch { Trouble { msg } => "$msg <- ${step.who}: ${step.label}" }
+        assert why == ""
+    }
+    assert t.doc == s.doc
+    // And the person's plain undo still walks all the way back.
+    while s.undo() {}
+    assert s.doc == Doc.new()
+}
+
+test "nobody writes over a change they haven't heard about" {
+    let s = Session.new()
+    let m = Meshes.new()
+    let e = Errand.None
+    let ask = std.json.Value.parse(r#"{"who":"Ana","commands":[{"op":"add","shape":"box","name":"Cup"}]}"#)?
+    let a = s.tool(mut m, "apply", ask, "agent", mut e)
+    assert !a.bad
+    let look = std.json.Value.parse(r#"{"who":"Ben","detail":0}"#)?
+    a = s.tool(mut m, "scene", look, "agent", mut e)
+    assert !a.text.contains("Since you last looked")
+    let paint = std.json.Value.parse(r#"{"who":"Ana","commands":[{"op":"edit","object":"Cup","color":"red"}]}"#)?
+    a = s.tool(mut m, "apply", paint, "agent", mut e)
+    let shove = std.json.Value.parse(r#"{"who":"Ben","commands":[{"op":"move","object":"Cup","by":[1,0,0]}]}"#)?
+    a = s.tool(mut m, "apply", shove, "agent", mut e)
+    assert a.bad && a.text.contains("Ana") && s.doc.objects[0].pos.x == 0.0
+    // Having heard, Ben may go ahead.
+    a = s.tool(mut m, "apply", shove, "agent", mut e)
+    assert !a.bad && s.doc.objects[0].pos.x == 1.0
+    // Ana takes back her paint; Ben's move stays.
+    let undo = std.json.Value.parse(r#"{"who":"Ana","action":"undo"}"#)?
+    a = s.tool(mut m, "history", undo, "agent", mut e)
+    assert !a.bad && s.doc.objects[0].pos.x == 1.0 && s.doc.objects[0].color == 0xb9c0cc
+    // Her box is Ben's to stand on now, so it can't vanish from under him.
+    a = s.tool(mut m, "history", undo, "agent", mut e)
+    assert a.bad && s.doc.objects.len() == 1
+    let wipe = std.json.Value.parse(r#"{"who":"Ben","action":"new"}"#)?
+    a = s.tool(mut m, "file", wipe, "agent", mut e)
+    assert a.bad
+}
+
+priv fn ask(mut s: Session, tool: str, args: str) -> Answer {
+    let m = Meshes.new()
+    let e = Errand.None
+    let v = try { std.json.Value.parse(args)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    s.tool(mut m, tool, v, "agent", mut e)
+}
+
+test "messages wait to be read, can be read again, and hold back a clash" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"add","shape":"box","name":"Lid"},{"op":"add","shape":"box","name":"Cup","pos":[3,0.5,0]}]}"#)
+    a = ask(mut s, "scene", r#"{"who":"Ben"}"#)
+    a = ask(mut s, "board", r#"{"who":"Ana","action":"post","to":"Ben","text":"Please leave this alone","about":"Lid"}"#)
+    assert !a.bad && s.has_mail("Ben") && !s.has_mail("Ana")
+    // Something else of his goes through and brings the message along.
+    a = ask(mut s, "board", r#"{"who":"Cy","action":"read"}"#)
+    assert a.text.contains("Ana to Ben: Please leave this alone") && !s.has_mail("Cy")
+    // A change to the lid is held back until he has read it, and again runs the same batch.
+    a = ask(mut s, "apply", r#"{"who":"Ben","label":"Red lid","commands":[{"op":"edit","object":"Lid","color":"red"}]}"#)
+    assert a.bad && a.text.contains("Please leave this alone") && s.doc.objects[0].color == 0xb9c0cc && !s.has_mail("Ben")
+    a = ask(mut s, "apply", r#"{"who":"Ben","again":true}"#)
+    assert !a.bad && s.doc.objects[0].color != 0xb9c0cc
+    a = ask(mut s, "apply", r#"{"who":"Ben","again":true}"#)
+    assert a.bad
+    a = ask(mut s, "board", r#"{"who":"Ben","action":"read"}"#)
+    assert a.text.contains("Please leave this alone")
+}
+
+test "jobs wake the right one when they can start" {
+    let s = Session.new()
+    for w in ["Ana", "Ben", "Cy"] { let _ = ask(mut s, "board", "{\"who\":\"$w\",\"action\":\"read\"}") }
+    let a = ask(mut s, "board", r#"{"who":"Ana","action":"job","text":"build the body"}"#)
+    a = ask(mut s, "board", r#"{"who":"Ana","action":"job","text":"animate it","for":"Cy","needs":[1]}"#)
+    assert !a.bad && s.has_mail("Ben") && s.has_mail("Cy")
+    a = ask(mut s, "board", r#"{"who":"Cy","action":"read"}"#)
+    assert a.text.contains("waiting for #1") && !s.has_mail("Cy")
+    // Once Ben takes the open job nobody else is told to.
+    a = ask(mut s, "board", r#"{"who":"Ben","action":"take","job":1}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Cy","action":"take","job":1}"#)
+    assert a.bad && a.text.contains("Ben is already on #1")
+    a = ask(mut s, "board", r#"{"who":"Ben","action":"done","job":1,"text":"hips are 40cm up"}"#)
+    assert s.has_mail("Cy") && s.has_mail("Ana")
+    a = ask(mut s, "scene", r#"{"who":"Cy"}"#)
+    assert a.text.contains("#2 is ready to start: animate it. Ben said: hips are 40cm up")
+    // Waiting is seen by the others, and three waiters would wait for ever.
+    s.rest("Ana")
+    s.rest("Ben")
+    assert !s.all_idle()
+    s.rest("Cy")
+    assert s.all_idle()
+    a = ask(mut s, "board", r#"{"who":"Ben","action":"leave"}"#)
+    assert s.all_idle() && s.crew[1].gone
+}
+
+test "a trial shows what a change would do and leaves no trace" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"commands":[{"op":"add","shape":"box","name":"Cup"}]}"#)
+    let was = s.doc.clone()
+    let steps = s.done.len()
+    a = ask(mut s, "measure", r#"{"what":"bounds","object":"Cup","try":[{"op":"move","object":"Cup","by":[5,0,0]}]}"#)
+    assert !a.bad && a.text.contains("4.5")
+    a = ask(mut s, "look", r#"{"width":80,"height":60,"try":[{"op":"move","object":"Nope","by":[5,0,0]}]}"#)
+    assert a.bad
+    assert s.doc == was && s.done.len() == steps && s.news.len() == 1
+}
+
+priv fn when(d: Doc, o: u64, k: u64) -> f32 { d.objects[o].tracks[0].keys[k].t }
+
+test "moving a beat carries everything timed to it and nothing else" (seed: u64) {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"box","name":"A"},{"op":"add","shape":"ball","name":"B"},{"op":"beat","name":"start","time":1},{"op":"beat","name":"hit","time":2},{"op":"beat","name":"up","time":4}]"#, "x", 0, false)?
+    let _ = s.run_json(r#"[{"op":"key","object":"A","time":"hit","pos":[1,0,0]},{"op":"key","object":"B","time":"hit + 0.5","pos":[2,0,0]},{"op":"key","object":"A","time":"start","pos":[0,0,0]},{"op":"key","object":"B","time":"UP","pos":[3,0,0]},{"op":"key","object":"B","time":4.5,"pos":[4,0,0]}]"#, "x", 0, false)?
+    let to = 1.2 + (seed % 260).to_f32() / 100.0
+    let was = s.doc.clone()
+    let _ = s.run_json("[{\"op\":\"beat\",\"name\":\"hit\",\"time\":$to}]", "x", 0, false)?
+    assert std.f32.abs(when(s.doc, 0, 0) - 1.0) < 0.001 && std.f32.abs(when(s.doc, 0, 1) - to) < 0.001
+    assert std.f32.abs(when(s.doc, 1, 0) - (4.0 - 1.5 * (4.0 - to) / 2.0)) < 0.002 && std.f32.abs(when(s.doc, 1, 1) - 4.0) < 0.001 && std.f32.abs(when(s.doc, 1, 2) - 4.5) < 0.001
+    let text: str = ""
+    put_doc(mut text, s.doc)
+    assert read_doc(text)? == s.doc
+    assert s.undo() && s.doc == was
+    assert (try s.run_json(r#"[{"op":"beat","name":"hit","time":5}]"#, "x", 0, false)) is .Err(_)
+    assert (try s.run_json(r#"[{"op":"key","object":"A","time":"hti","pos":[1,0,0]}]"#, "x", 0, false)) is .Err(_)
+}
+
+test "letting go of part of a pin keeps the rest" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"Leg","pos":[0,1,0]},{"op":"add","shape":"box","name":"Foot","parent":"Leg","pos":[0,-1,0],"size":[0.1,0.1,0.2]},{"op":"pin","object":"Foot","from":1,"to":4},{"op":"unpin","object":"Foot","from":2,"to":3}]"#, "x", 0, false)?
+    let p = s.doc.objects[1].pins.clone()
+    assert p.len() == 2 && p[0].from == 1.0 && p[0].to == 2.0 && p[1].from == 3.0 && p[1].to == 4.0
+}
+
+test "things look where they are told, from inside whatever carries them" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"Head","pos":[0,1,0],"turn":[10,70,0]},{"op":"add","shape":"box","name":"Eye","parent":"Head","pos":[0.1,0.2,0.3]},{"op":"add","shape":"camera","name":"Cam","pos":[4,2,5]},{"op":"key","object":"Cam","time":0},{"op":"key","object":"Cam","time":2,"pos":[-4,1,5]},{"op":"key","object":"Head","time":2,"turn":[0,10,0]},{"op":"key","object":"Eye","from":0,"to":2,"look_at":"Cam"}]"#, "x", 0, false)?
+    let w: Vec<math.Transform> = []
+    for k in 0..11 {
+        s.doc.worlds(k.to_f32() * 0.2, mut w)
+        let ahead = unit(w[1].z_axis)
+        let goal = unit(w[2].translation.sub(w[1].translation))
+        assert ahead.dot(goal) > 0.9995
+    }
+}
+
+test "two agents can animate one arm at different times" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"add","shape":"box","name":"Arm"}]}"#)
+    a = ask(mut s, "scene", r#"{"who":"Ben"}"#)
+    a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"key","object":"Arm","time":1,"turn":[10,0,0]},{"op":"key","object":"Arm","time":2,"turn":[20,0,0]}]}"#)
+    // Later in the film is his own ground.
+    a = ask(mut s, "apply", r#"{"who":"Ben","commands":[{"op":"key","object":"Arm","time":2,"turn":[0,0,0]},{"op":"key","object":"Arm","time":3,"turn":[30,0,0]}]}"#)
+    assert !a.bad
+    // The same moment isn't, and neither is the arm itself.
+    a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"key","object":"Arm","time":2.5,"turn":[0,0,0]}]}"#)
+    assert a.bad && a.text.contains("Ben changed")
+    a = ask(mut s, "apply", r#"{"who":"Ana","again":true}"#)
+    assert !a.bad
+    a = ask(mut s, "apply", r#"{"who":"Ben","commands":[{"op":"edit","object":"Arm","color":"red"}]}"#)
+    assert a.bad
+}

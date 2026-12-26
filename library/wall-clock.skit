@@ -1,0 +1,20 @@
+{"part":{"name":"Wall clock","kind":"model","about":"Brass rim with ivory face, raised batons and individual hands","tags":["time","clock","decor","wall","kitchen","analog"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.32,0.32,0.0745],"count":17},"skit":1,"name":"Wall clock","next":19,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Wall clock","kind":"group"},
+{"id":2,"name":"Wall clock body","kind":"group","parent":1,"pos":[-0.0,-1.4901161e-8,-0.013249996]},
+{"id":3,"name":"Wall clock bezel","kind":"shape","shape":"cylinder","steps":[{"bevel":0.008}],"parent":2,"pos":[0,0.16,0],"turn":[90,0,0],"size":[0.32,0.048,0.32],"color":"#b28e59","rough":0.2,"metal":0.8},
+{"id":4,"name":"Wall clock face","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.16,0.024],"turn":[90,0,0],"size":[0.294,0.005,0.294],"color":"#ffeacc","rough":0.48},
+{"id":5,"name":"Wall clock hour marks","kind":"shape","shape":"box","steps":[{"repeat":2,"by":[0,0.248,0]}],"parent":2,"pos":[0,0.036,0.028],"size":[0.007,0.026,0.003],"color":"#333639"},
+{"id":6,"name":"Wall clock quarters","kind":"shape","shape":"box","steps":[{"repeat":2,"by":[0.248,0,0]}],"parent":2,"pos":[-0.124,0.16,0.028],"size":[0.026,0.007,0.003],"color":"#363737"},
+{"id":7,"name":"Wall clock five","kind":"shape","shape":"box","parent":2,"pos":[-0.063,0.051,0.029],"turn":[0,0,-30],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":8,"name":"Wall clock ten","kind":"shape","shape":"box","parent":2,"pos":[-0.109,0.097,0.029],"turn":[0,0,-60],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":9,"name":"Wall clock twenty","kind":"shape","shape":"box","parent":2,"pos":[-0.109,0.223,0.029],"turn":[0,0,60],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":10,"name":"Wall clock twenty five","kind":"shape","shape":"box","parent":2,"pos":[-0.063,0.269,0.029],"turn":[0,0,30],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":11,"name":"Wall clock thirty five","kind":"shape","shape":"box","parent":2,"pos":[0.063,0.051,0.029],"turn":[0,0,30],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":12,"name":"Wall clock forty","kind":"shape","shape":"box","parent":2,"pos":[0.109,0.097,0.029],"turn":[0,0,60],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":13,"name":"Wall clock fifty","kind":"shape","shape":"box","parent":2,"pos":[0.109,0.223,0.029],"turn":[0,0,-60],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":14,"name":"Wall clock fifty five","kind":"shape","shape":"box","parent":2,"pos":[0.063,0.269,0.029],"turn":[0,0,-30],"size":[0.005,0.02,0.003],"color":"#3d423e"},
+{"id":15,"name":"Wall clock hour","kind":"shape","shape":"box","steps":[{"bevel":0.002}],"parent":2,"pos":[-0.03,0.181,0.033],"turn":[0,0,55],"size":[0.013,0.083,0.005],"color":"#333448"},
+{"id":16,"name":"Wall clock minute","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[0.043,0.188,0.038],"turn":[0,0,-57],"size":[0.008,0.117,0.004],"color":"#333448"},
+{"id":17,"name":"Wall clock sweep","kind":"shape","shape":"box","parent":2,"pos":[-0.013,0.119,0.042],"turn":[0,0,-18],"size":[0.003,0.144,0.002],"color":"#c24d37"},
+{"id":18,"name":"Wall clock pin","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003}],"parent":2,"pos":[0,0.16,0.046],"turn":[90,0,0],"size":[0.017,0.009,0.017],"color":"#bd7653","rough":0.22,"metal":0.7}
+]}

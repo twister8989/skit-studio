@@ -1,0 +1,13 @@
+/// The studio for the browser: one WebAssembly file with no imports.
+Package {
+    name: "skit-web"
+    src: "."
+    entry: "skitweb.skit_root"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "studio", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "math", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi { symbols: ["skit_*"] }
+}

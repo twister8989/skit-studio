@@ -1,0 +1,94 @@
+/// Resolve pose columns once for the entire time range.
+namespace studio
+
+priv struct PoseSet {
+    roots: Vec<u64>
+    shapes: Vec<u64>
+    /// Indices into shapes, so overlapping columns share each shape's measurement.
+    columns: Vec<Vec<u64>>
+}
+
+priv fn pose_name(d: Doc, name: str) -> Option<u64> {
+    for i in 0..d.objects.len() { if d.objects[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn pose_exact(d: Doc, v: std.json.Value) -> u64 fails { Trouble } {
+    let n = v.as_u64() ?? 0
+    if v.as_str() is .Some(name) {
+        if name.trim() == "" { fail trouble("a pose selector needs a nonempty name") }
+        if pose_name(d, name) is .Some(i) { return i }
+        if !name.starts_with("#") { fail trouble("there is no object called \"$name\"") }
+        n = std.num.parse_u64(name[1..name.len()]) ?? 0
+    }
+    if n == 0 || n > 0xffff_ffff { fail trouble("use an exact object name or a positive 32-bit id for a pose") }
+    let .Some(i) = d.index(n.to_u32()) else { fail missing(n.to_u32()) }
+    i
+}
+
+/// One bit per column. Exact matches pass down to children, prefixes only match
+/// a shape's own name. A literal name ending in * wins except for * itself.
+priv fn pose_mark(d: Doc, v: std.json.Value, bit: u32, mut exact: Vec<u32>, mut prefixes: Vec<(str, u32)>) fails { Trouble } {
+    if v.as_str() is .Some(s) {
+        if s.ends_with("*") && (s == "*" || pose_name(d, s) is .None) {
+            prefixes.push((s[0..s.len() - 1].clone(), bit))
+            return
+        }
+    }
+    let i = pose_exact(d, v)?
+    exact[i] |= bit
+}
+
+priv fn pose_set(d: Doc, v: std.json.Value, position: bool) -> PoseSet fails { Trouble } {
+    let .Some(list) = v.get_view("objects") else { fail trouble("list the objects to measure in \"objects\"") }
+    if !list.is_array() || list.len() == 0 || list.len() > 32 { fail trouble("\"objects\" should list 1 to 32 pose columns") }
+    let scope: u32 = if v.get_view("object") is .Some(x) { d.objects[pose_exact(d, x)?].id } else { 0 }
+    let plan = PoseSet { roots: [], shapes: [], columns: [] }
+    let exact: Vec<u32> = if position { [] } else { Vec.filled(d.objects.len(), 0u32) }
+    let prefixes: Vec<(str, u32)> = []
+    for k in 0..list.len() {
+        let .Some(x) = list.at_view(k) else { fail trouble("missing pose column") }
+        if position {
+            let i = pose_exact(d, x)?
+            if scope != 0 && !inside(d, i, scope) { fail trouble("\"${d.objects[i].name}\" is outside the selected object") }
+            plan.roots.push(i)
+            continue
+        }
+        let bit = 1u32 << k.to_u32()
+        if x.is_array() {
+            if x.len() == 0 || x.len() > 16 { fail trouble("a pose column can combine 1 to 16 selectors") }
+            for j in 0..x.len() {
+                if x.at_view(j) is .Some(y) { pose_mark(d, y, bit, mut exact, mut prefixes)? }
+            }
+        } else { pose_mark(d, x, bit, mut exact, mut prefixes)? }
+        plan.columns.push([])
+    }
+    if position { return plan }
+    // Check visibility, scope and every exact selector in one walk up the tree.
+    for i in 0..d.objects.len() {
+        if d.objects[i].kind != .Shape { continue }
+        let mask: u32 = 0
+        let within = scope == 0
+        let at = i
+        for _ in 0..64 {
+            let o = d.objects[at]
+            if o.hidden { within = false; break }
+            if o.id == scope { within = true }
+            mask |= exact[at]
+            if o.parent == 0 { break }
+            let .Some(p) = d.index(o.parent) else { break }
+            at = p
+        }
+        if !within { continue }
+        for p in prefixes { if d.objects[i].name.starts_with(p.0) { mask |= p.1 } }
+        if mask == 0 { continue }
+        for k in 0..plan.columns.len() {
+            if mask & (1u32 << k.to_u32()) != 0 { plan.columns[k].push(plan.shapes.len()) }
+        }
+        plan.shapes.push(i)
+    }
+    for k in 0..plan.columns.len() {
+        if plan.columns[k].len() == 0 { fail trouble("pose column ${k + 1} has no visible shapes to measure") }
+    }
+    plan
+}

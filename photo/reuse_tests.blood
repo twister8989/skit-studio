@@ -1,0 +1,47 @@
+namespace photo
+
+test "material membership permits collisions but cannot miss a contributing surface" {
+    let bits=0u64
+    for i in 0..10000u32 {
+        let b=material_bit(i)
+        let edits=b|material_bit(i+3)
+        bits=bits|b
+        assert may_touch(b,b)
+        assert may_touch(bits,edits)
+        assert !may_touch(bits,0)
+        assert !may_touch(0,edits)
+        if i%11==10 { bits=0 }
+    }
+}
+
+test "cached lighting serializes all reconstruction inputs exactly" {
+    let a=Plate { touched:0x8400000000000021u64,rays:37,z:6.31,coc:0.79,
+        n:studio.v3(-0.3,0.27,-0.0),lit:studio.v3(4.0,0.5,0.047),
+        albedo:studio.v3(0.45,0.62,0.999),fill:studio.v3(0.004,0.0,0.8),
+        tint:studio.v3(0.25,0.67,0.03),fog:studio.v3(0.0,1.03,2.5) }
+    let data:Vec<u8>=[]
+    put_sample(mut data,Plate {})
+    put_sample(mut data,a)
+    assert data.len()==2*PLATE_BYTES
+    let b=take_sample(data,PLATE_BYTES)
+    assert a.touched==b.touched && a.rays==b.rays && a.z==b.z && a.coc==b.coc
+    assert same_axis(a.n,b.n) && same_axis(a.albedo,b.albedo)
+    assert same_axis(a.lit,b.lit) && same_axis(a.fill,b.fill)
+    assert same_axis(a.fog,b.fog) && same_axis(a.tint,b.tint)
+}
+
+test "only changed material records contribute to the edit mask" {
+    let before=Vec.filled(72,0u8)
+    let after=before.clone()
+    assert paint_edits(before,after,36)==0
+    after[71]=1
+    assert paint_edits(before,after,36)==material_bit(1)
+    after[0]=1
+    assert paint_edits(before,after,36)==(material_bit(0)|material_bit(1))
+    assert paint_edits(before,[],36)==0xffffffffffffffffu64
+}
+
+test "static camera coordinates and animated shot curves are distinguished" {
+    assert !timed_value(std.json.Value.parse(r#"{"from":[0,1,2],"look_at":[0,0,0]}"#)?)
+    assert timed_value(std.json.Value.parse(r#"{"spot":{"power":[[0,1],[2,3]]}}"#)?)
+}

@@ -1,0 +1,82 @@
+namespace photo
+
+// Keep a 60% cosine component to retain support even for an imperfect field.
+// Sample the mixture once. Both choices need the same full mixture density.
+priv fn guide_ratio(cosine: f32, pdf: f32) -> f32 {
+    if cosine <= 0.0 { return 0.0 }
+    let p = cosine/std.f32.PI
+    p / (0.6*p + 0.4*pdf)
+}
+
+priv fn guided_direction(id: u64, p: math.Vec3, n: math.Vec3, d: math.Vec3, mut r: u32) -> (math.Vec3,f32) needs { Rays } {
+    let select = rand(mut r)
+    let point = rand(mut r)
+    let u = rand(mut r)
+    let v = rand(mut r)
+    let args: [f32;14] = [p.x,p.y,p.z,n.x,n.y,n.z,d.x,d.y,d.z,point,u,v,if select < 0.4 { 1.0 } else { 0.0 },0.0]
+    if Rays.guide_query(id,mut args) == 0 { return (d,1.0) }
+    let dir = studio.v3(args[6],args[7],args[8])
+    (dir,guide_ratio(dir.dot(n),args[13]))
+}
+
+// Fit from an independent, fixed-seed pilot. The field is frozen before any
+// output samples, so a progressive pass and a cold pass use the same proposal.
+priv fn guide_pilot(w: World, c: Film) -> Vec<f32> needs { Rays, std.tasks.Tasks } {
+    let count = std.num.min(65536u64,c.width.to_u64()*c.height.to_u64())
+    let samples: Vec<f32> = Vec.filled(count*9,0.0)
+    let view = c.view
+    let lens = view.lens
+    std.tasks.par_for_chunks_mut(mut samples.view_of_mut(), 128*9, |tile: u64, mut chunk: [f32]| -> () {
+        for j in 0..(chunk.len()/9) {
+            let r = 0x71c20000u32 + (tile*128+j).to_u32()
+            let x = rand(mut r)*c.width.to_f32() - view.cx
+            let y = view.cy - rand(mut r)*c.height.to_f32()
+            let o = lens.eye
+            let dir = studio.unit(lens.fwd.add(lens.right.scale(x/view.focal)).add(lens.up.scale(y/view.focal)))
+            let hit: [f32;6] = [0.0;6]
+            let face = Rays.hit(w.id,o.x,o.y,o.z,dir.x,dir.y,dir.z,mut hit)
+            if face == 0xffffffff { continue }
+            let m = w.mats[w.tri.owner[face]]
+            if m.ior >= 1.0 || m.surface.metal > 0.8 { continue }
+            let n = studio.unit(studio.v3(hit[3],hit[4],hit[5]))
+            if n.dot(dir) > 0.0 { n = n.neg() }
+            let p = o.add(dir.scale(hit[0]))
+            let start = p.add(n.scale(0.00005))
+            let u = rand(mut r)
+            let d = n.scale(std.f32.sqrt(1.0-u)).add(disk(n,mut r).scale(std.f32.sqrt(u)))
+            let pdf = d.dot(n)/std.f32.PI
+            if pdf <= 0.00001 { continue }
+            let px = Pixel {}
+            trace_from(w,start,d,false,mut r,mut px)
+            let weight = px.radiance.dot(studio.v3(0.2126,0.7152,0.0722))/pdf
+            if weight <= 0.0 || !std.f32.is_finite(weight) { continue }
+            let next = Rays.hit(w.id,start.x,start.y,start.z,d.x,d.y,d.z,mut hit)
+            let i = j*9
+            chunk[i] = p.x
+            chunk[i+1] = p.y
+            chunk[i+2] = p.z
+            chunk[i+3] = d.x
+            chunk[i+4] = d.y
+            chunk[i+5] = d.z
+            chunk[i+6] = weight
+            chunk[i+7] = pdf
+            chunk[i+8] = if next == 0xffffffff { 1.0e6 } else { hit[0] }
+        }
+    })
+    move samples
+}
+
+priv fn release_guide(mut w: World) needs { Rays } {
+    if w.guide_id != 0 { Rays.guide_close(w.guide_id) }
+    w.guide_id = 0
+}
+
+priv fn train_guide(mut w: World, c: Film) needs { Rays, std.tasks.Tasks } {
+    release_guide(mut w)
+    if w.depth < 2 { return }
+    let id = Rays.guide_open()
+    if id == 0 { return }
+    let samples = guide_pilot(w,c)
+    if Rays.guide_fit(id,samples.view_of()) == 0 { Rays.guide_close(id); return }
+    w.guide_id = id
+}

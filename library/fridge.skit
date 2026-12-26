@@ -1,0 +1,14 @@
+{"part":{"name":"Fridge","kind":"model","about":"French door refrigerator with freezer drawers and a recessed dispenser","tags":["kitchen","appliance","refrigerator","ice","freezer","steel"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.88,1.85,0.7949],"count":11},"skit":1,"name":"Fridge","next":13,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Fridge","kind":"group"},
+{"id":2,"name":"Fridge assembly body","kind":"group","parent":1,"pos":[-0.0,-0.0,-0.052937515],"scale":[1.0000001,1.0000001,1.0000001]},
+{"id":3,"name":"Fridge body","kind":"shape","shape":"box","steps":[{"bevel":0.023}],"parent":2,"pos":[0,0.936,-0.031],"size":[0.88,1.828,0.627],"color":"#454d52","rough":0.42,"metal":0.76},
+{"id":4,"name":"Fridge kick","kind":"shape","shape":"box","steps":[{"bevel":0.009}],"parent":2,"pos":[0,0.036,0],"size":[0.808,0.072,0.622],"color":"#252c2d"},
+{"id":5,"name":"Fridge freezer","kind":"shape","shape":"box","steps":[{"bevel":0.012},{"repeat":2,"by":[0,0.363,0]}],"parent":2,"pos":[0,0.235,0.326],"size":[0.877,0.354,0.097],"color":"#9fadb0","rough":0.32,"metal":0.71},
+{"id":6,"name":"Fridge door","kind":"shape","shape":"box","steps":[{"bevel":0.012},{"repeat":2,"by":[0.442,0,0]}],"parent":2,"pos":[-0.221,1.31,0.326],"size":[0.434,1.062,0.097],"color":"#b7c0c1","rough":0.36,"metal":0.76},
+{"id":7,"name":"Fridge recess","kind":"shape","shape":"box","steps":[{"bevel":0.004}],"parent":2,"pos":[-0.244,1.232,0.376],"size":[0.248,0.322,0.009],"color":"#202831","rough":0.34},
+{"id":8,"name":"Fridge dispenser","kind":"shape","shape":"box","steps":[{"bevel":0.006}],"parent":2,"pos":[-0.244,1.343,0.383],"size":[0.205,0.044,0.019],"color":"#626961","rough":0.39,"metal":0.6},
+{"id":9,"name":"Fridge tray","kind":"shape","shape":"box","steps":[{"bevel":0.005}],"parent":2,"pos":[-0.244,1.087,0.405],"size":[0.247,0.016,0.071],"color":"#798686","rough":0.29,"metal":0.6},
+{"id":10,"name":"Fridge display","kind":"shape","shape":"box","steps":[{"bevel":0.001}],"parent":2,"pos":[-0.244,1.375,0.385],"size":[0.039,0.005,0.004],"color":"#81e8ff","rough":0.29,"metal":0.1,"glow":0.48},
+{"id":11,"name":"Fridge pulls","kind":"shape","shape":"sweep","path":[[0,0,0],[0,0.023,0.055],[0,0.061,0.062],[0,0.641,0.062],[0,0.672,0.055],[0,0.69,0]],"thick":0.029,"sides":12,"curve":true,"steps":[{"repeat":2,"by":[0.124,0,0]}],"parent":2,"pos":[-0.062,0.916,0.373],"size":[0.029,0.71763545,0.082239315],"center":[0,0.345158,0.036255337],"color":"#d0d8d4","rough":0.21,"metal":0.79},
+{"id":12,"name":"Fridge rails","kind":"shape","shape":"sweep","path":[[-0.331,0,0],[-0.312,0,0.061],[-0.275,0,0.068],[0.275,0,0.068],[0.312,0,0.061],[0.331,0,0]],"thick":0.028,"sides":12,"curve":true,"steps":[{"repeat":2,"by":[0,0.363,0]}],"parent":2,"pos":[0,0.344,0.366],"size":[0.6891254,0.028000005,0.086346745],"center":[0,0,0.039701626],"color":"#c3cccc","rough":0.2,"metal":0.81}
+]}

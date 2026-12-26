@@ -1,0 +1,260 @@
+/// Lit motion photography. Keep low-frequency diffuse transport separate from
+/// the hard edges, highlights and visible emission in the direct layer.
+namespace photo
+
+@derive(Copy)
+priv struct Optics {
+    mist: math.Vec3
+    density: f32
+    mist_origin: f32
+    sun_radius: f32
+    lamp_radius: f32
+    lamp_gain: f32
+    sky_gain: f32
+    sunlight: f32
+    sun_disk: f32
+    floor: f32
+    bounce: f32
+    reflection: f32
+    spec_limit: f32
+    rim: f32
+    emit: f32
+    lens: f32
+    contrast: f32
+    saturation: f32
+    exposure: f32
+    shade: math.Vec3
+    white: math.Vec3
+    vignette: f32
+    scatter: f32
+    aperture_filter: f32
+    clean: f32
+    blur: f32
+    ao: f32
+}
+
+priv fn optics(v: std.json.Value,t: f32) -> Optics {
+    let fog = if v.get_view("mist") is .Some(m) { color(m,0x6399b3) } else { studio.linear(0x6399b3) }
+    let low = if v.get_view("towards") is .Some(m) { color(m,0x141332) } else { fog }
+    let shadow = if v.get_view("shadowTint") is .Some(m) { color(m,0xffffff) } else { math.Vec3.ONE }
+    let highlight = if v.get_view("lightTint") is .Some(m) { color(m,0xffffff) } else { math.Vec3.ONE }
+    let white=if v.get_view("lightToTint") is .Some(m) { color(m,0xffffff) } else { highlight }
+    let shade=if v.get_view("shadowToTint") is .Some(m) { color(m,0xffffff) } else { shadow }
+    let amount=sat01(dial(v,"lightMix",t,1.0))
+    Optics {
+        mist: fog.lerp(low,std.f32.clamp(dial(v,"mistMix",t,0.0),0.0,1.0)),
+        density: std.f32.max(0.0,dial(v,"density",t,0.007)),
+        mist_origin: dial(v,"clearance",t,3.0),
+        sun_radius: std.f32.clamp(dial(v,"sunRadius",t,0.021),0.0,0.65),
+        lamp_radius: std.f32.clamp(dial(v,"lampRadius",t,0.16),0.0,8.0),
+        lamp_gain: std.f32.max(0.0,dial(v,"lamps",t,1.0)),
+        sky_gain: std.f32.max(0.0,dial(v,"skyEnergy",t,1.0)),
+        sunlight: std.f32.max(0.0,dial(v,"sunStrength",t,1.0)),
+        sun_disk: std.f32.max(0.0,dial(v,"disk",t,0.35)),
+        floor: std.f32.max(0.0,dial(v,"fill",t,0.78)),
+        bounce: std.f32.max(0.0,dial(v,"bounce",t,0.7)),
+        reflection: std.f32.clamp(number(v,"mirror",0.86),0.0,1.0),
+        spec_limit: std.f32.max(1.0,number(v,"highlightLimit",9.0)),
+        rim: std.f32.max(0.0,number(v,"edge",0.08)),
+        emit: std.f32.max(0.0,dial(v,"emissive",t,1.0)),
+        lens: std.f32.max(0.0,number(v,"diffusion",0.0)),
+        contrast: std.f32.clamp(dial(v,"contrast",t,1.05),0.5,2.0),
+        saturation: std.f32.clamp(dial(v,"saturation",t,1.0),0.0,2.0),
+        exposure: std.f32.clamp(dial(v,"gain",t,1.0),0.0,20.0),
+        shade: shadow.lerp(shade,amount), white: highlight.lerp(white,amount),
+        aperture_filter: sat01(number(v,"lensFilter",0.0)),
+        clean: if v.get_view("denoise") is .Some(den) { if den.as_bool() ?? true { sat01(number(v,"cleanup",0.85)) } else { 0.0 } } else { sat01(number(v,"cleanup",0.0)) },
+        vignette: std.f32.clamp(number(v,"vignette",0.54),0.0,1.8),
+        scatter: std.f32.max(0.0,dial(v,"scatter",t,0.0)),
+        blur: std.f32.clamp(number(v,"filter",1.0),0.0,1.0),
+        ao: std.f32.clamp(number(v,"occlusion",0.6),0.0,1.0)
+    }
+}
+
+priv struct Exposure {
+    options: Optics
+    water: Ocean
+    floats:Vec<FloatPoint>
+    veil: Veil
+    beam: Spot
+    signal: Signal
+    seconds: f32
+}
+
+priv fn shooting(d: studio.Doc, trans: Vec<math.Transform>, v: std.json.Value, o: Optics, t: f32) -> Exposure {
+    Exposure { veil:veil(v,t), beam:spotlight(v,t), options:o, water:ocean(d,trans,v,t), floats:float_points(d,trans,v), signal:signal_from(v,t), seconds:t }
+}
+
+@derive(Copy)
+priv struct Plate {
+    touched:u64=0
+    edge:bool=false
+    coc:f32=0.0
+    rays:u32=0
+    mean:f32=0.0
+    variance:f32=0.0
+    albedo: math.Vec3 = math.Vec3.ZERO
+    lit: math.Vec3 = math.Vec3.ZERO
+    tint: math.Vec3 = math.Vec3.ZERO
+    fill: math.Vec3 = math.Vec3.ZERO
+    fog: math.Vec3 = math.Vec3.ZERO
+    n: math.Vec3 = math.Vec3.ZERO
+    z: f32 = 0.0
+}
+
+@inline
+priv fn sat01(x:f32) -> f32 { std.f32.clamp(x,0.0,1.0) }
+
+priv fn firmament(w: World,o: Optics,d: math.Vec3) -> math.Vec3 {
+    if w.hdri.width != 0 { return sample_panorama(w.hdri,d).scale(o.sky_gain) }
+    let y = std.f32.smoothstep(-0.08,0.65,d.y)
+    let sky = w.sky.low.lerp(w.sky.top,std.f32.sqrt(y))
+    let sun = std.f32.max(0.0,1.0-d.dot(w.sky.to))
+    let disk = 0.00056/(sun+0.00021)+5.0*(1.0-std.f32.smoothstep(0.00048,0.00056,sun))
+    sky.scale(o.sky_gain).add(w.sky.sun.scale(o.sun_disk*disk))
+}
+
+@inline
+priv fn transmission(o: Optics,depth:f32) -> f32 {
+    std.f32.exp(-o.density*std.f32.max(0.0,depth-o.mist_origin))
+}
+
+/// Forward scattering lobes in the homogeneous air. Direct light shafts
+/// use a stratified distance in the visible part of the camera ray.
+priv fn airlight(w: World,o: Optics,d: math.Vec3) -> math.Vec3 {
+    let x = 1.0-sat01(d.dot(w.sky.to))
+    let k = 0.0015/((0.14+x)*std.f32.sqrt(0.14+x))
+    o.mist.add(w.sky.sun.scale(o.sun_disk*k))
+}
+
+priv fn shafts(w: World,o: Optics,eye:math.Vec3,d:math.Vec3,z:f32,s:f32) -> math.Vec3 needs { Rays } {
+    if o.scatter<=0.0 || o.sunlight<=0.0 || w.sun<=0.0 { return math.Vec3.ZERO }
+    let stop = std.f32.min(65.0,z)
+    let dist = stop*s
+    let point = eye.add(d.scale(dist))
+    let l = w.sky.to
+    if Rays.blocked(w.id,point.x,point.y,point.z,l.x,l.y,l.z,800.0) != 0 { return math.Vec3.ZERO }
+    let h = 1.0+0.3025-1.1*d.dot(l)
+    let phase = 0.0555/(h*std.f32.sqrt(h))
+    w.sky.sun.scale(phase*stop*o.scatter*w.sun*o.sunlight*std.f32.exp(-dist*o.density))
+}
+
+@inline
+priv fn ggx_lobe(s:Finish,n:math.Vec3,v:math.Vec3,softness:f32) -> BSDF {
+    let nv = std.f32.max(0.015,n.dot(v))
+    let a = std.f32.max(0.027,s.rough*s.rough)
+    let f = studio.v3(0.04,0.04,0.04).lerp(s.base,s.metal)
+    BSDF { n, v, nv, f, diffuse: s.base.scale((1.0-s.metal)*0.96), a2: a*a+softness*softness*0.45, reflectance:0.0 }
+}
+
+@inline
+priv fn diffuse_sky(w: World,n:math.Vec3) -> math.Vec3 {
+    w.sky.down.lerp(w.sky.up,0.5+0.5*n.y)
+}
+
+@inline
+priv fn sun_probe(w:World,o:Optics,u:f32,v:f32) -> math.Vec3 {
+    let delta=w.solar.x.scale(u).add(w.solar.y.scale(v))
+    studio.unit(w.sky.to.add(delta.scale(o.sun_radius)))
+}
+
+/// visibilityCode is 0 for scalar tracing, 1 for clear and 2 for blocked.
+@inline
+priv fn lighting(w: World,o: Optics,p: math.Vec3,org: math.Vec3,s: Finish,d: math.Vec3,u: f32,v: f32,shadows:bool,visibility_code:u32) -> math.Vec3 needs { Rays } {
+    let b = ggx_lobe(s,s.normal,d.neg(),o.sun_radius)
+    let total = math.Vec3.ZERO
+    let sun = o.sunlight*w.sun
+    if sun > 0.0 && b.n.dot(w.sky.to)>0.0 {
+        let vis=if visibility_code==0 { visibility(w,org,sun_probe(w,o,u,v),900.0) }
+            else if visibility_code==1 { math.Vec3.ONE } else { math.Vec3.ZERO }
+        if peak(vis)>0.0 {
+            total = direct(b,w.sky.to).mul(w.sky.sun).mul(vis).scale(sun)
+        }
+    }
+    for g in w.sky.lamps {
+        let to = g.at.sub(p)
+        let far = to.length_sq()
+        if far>=g.reach*g.reach || b.n.dot(to)<=0.0 { continue }
+        let inv = 1.0/std.f32.sqrt(far+0.000001)
+        let a = to.scale(inv)
+        let k = far/(g.reach*g.reach)
+        let r = o.lamp_radius
+        let power = o.lamp_gain*(1.0-k*k)*(1.0-k*k)/(far+r*r+0.008)
+        if power*peak(g.color)<0.004 { continue }
+        let vis=math.Vec3.ONE
+        if shadows {
+            let frame = disk_frame(a)
+            let offset = frame.x.scale(v).sub(frame.y.scale(u))
+            let l = studio.unit(a.add(offset.scale(r*inv)))
+            vis=visibility(w,org,l,std.f32.max(0.0001,1.0/inv-0.005))
+            if peak(vis)<=0.0 { continue }
+        }
+        let lamp = b
+        lamp.a2 = std.f32.min(1.0,lamp.a2+0.45*r*r*inv*inv)
+        total = total.add(direct(lamp,a).mul(g.color).mul(vis).scale(power))
+    }
+    limit(total,o.spec_limit)
+}
+
+@inline
+priv fn hit_normal(w:World,face:u32,hit:[f32;6],d:math.Vec3) -> (math.Vec3,math.Vec3) {
+    let g = studio.unit(studio.v3(hit[3],hit[4],hit[5]))
+    if d.dot(g)>0.0 { g = g.neg() }
+    let start = face.to_u64()*3
+    let a = w.tri.normal[w.tri.ix[start]]
+    let b = w.tri.normal[w.tri.ix[start+1]]
+    let c = w.tri.normal[w.tri.ix[start+2]]
+    let n = studio.unit(a.scale(1.0-hit[1]-hit[2]).add(b.scale(hit[1])).add(c.scale(hit[2])))
+    if n.dot(g)<0.0 { n=n.neg() }
+    if n.dot(d)>0.0 { n=g }
+    (g,n)
+}
+
+/// One cosine-weighted diffuse bounce. The hemisphere PDF cancels the
+/// Lambert factor. Store irradiance rather than colour for edge-aware filtering.
+priv fn indirect(w:World,o:Optics,org:math.Vec3,n:math.Vec3,ray:math.Vec3,second:TraceHit,mut touched:u64) -> math.Vec3 needs { Rays } {
+    let hit=second.hit
+    let face=if second.supplied { second.face } else { world_hit(w,org,ray,mut hit) }
+    let base = diffuse_sky(w,n)
+    if face == 0xffffffff {
+        if w.hdri.width!=0 { return limit(sample_panorama(w.hdri,ray).scale(o.sky_gain),3.0) }
+        return base.scale(1.2)
+    }
+    touched=touched|material_bit(w.tri.owner[face])
+    let depth = hit[0]
+    let vis = 1.0 - o.ao*std.f32.exp(-depth*1.57)
+    let m = w.mats[w.tri.owner[face]]
+    let p = org.add(ray.scale(depth))
+    let ng = studio.unit(studio.v3(hit[3],hit[4],hit[5]))
+    if ng.dot(ray)>0.0 { ng=ng.neg() }
+    let energy = diffuse_sky(w,ng).scale(0.58)
+    let sun = w.sky.to
+    let ndl = ng.dot(sun)
+    if ndl>0.0 && w.sun*o.sunlight>0.0 && depth<30.0 {
+        let probe = p.add(ng.scale(0.00065))
+        if Rays.blocked(w.id,probe.x,probe.y,probe.z,sun.x,sun.y,sun.z,900.0)==0 {
+            energy=energy.add(w.sky.sun.scale(ndl*w.sun*o.sunlight/std.f32.PI))
+        }
+    }
+    let reflected = energy.mul(m.surface.base).scale(1.0-0.82*m.surface.metal)
+    let source = reflected.add(m.surface.base.scale(m.emission*o.emit))
+    base.scale(0.35*vis).add(limit(source,2.5).scale(o.bounce*vis))
+}
+
+/// Glossy secondary visibility. Hit surfaces receive direct light and a
+/// diffuse environment estimate. No recursive glossy paths.
+priv fn reflected(w:World,o:Optics,p:math.Vec3,d:math.Vec3,u:f32,v:f32,mut touched:u64) -> math.Vec3 needs { Rays } {
+    let hit:[f32;6] = [0.0;6]
+    let face = world_hit(w,p,d,mut hit)
+    if face == 0xffffffff { return firmament(w,o,d) }
+    touched=touched|material_bit(w.tri.owner[face])
+    let (g,n) = hit_normal(w,face,hit,d)
+    let target = p.add(d.scale(hit[0]))
+    let m = w.mats[w.tri.owner[face]]
+    let finish = m.surface
+    finish.normal = n
+    let l = lighting(w,o,target,target.add(g.scale(0.0006)),finish,d,u,v,false,0)
+    let diff = diffuse_sky(w,n).scale(o.floor*(1.0-finish.metal))
+    let a = l.add(diff.mul(finish.base)).add(finish.base.scale(m.emission*o.emit))
+    airlight(w,o,d).lerp(a,transmission(o,hit[0]))
+}

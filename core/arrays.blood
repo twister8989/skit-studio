@@ -1,0 +1,145 @@
+namespace studio
+
+/// Place one or more ordinary objects at each origin. All additions become
+/// regular typed commands and participate in the calling batch's validation,
+/// history, ownership, and rollback. Positions are local to the named parent.
+priv fn array_objects(d: Doc, v: std.json.Value, at: Vec<math.Vec3>) -> Vec<Cmd> fails { Trouble } {
+    let items = v.get_view("items") ?? fail trouble("array needs items")
+    if !items.is_array() || items.len() == 0 || at.len() == 0 || items.len() > 32 ||
+        at.len() > 512 || items.len()*at.len() > 512 { fail trouble("use 1–32 templates and at most 512 objects per array") }
+    let parent: u32 = if v.get_view("parent") is .Some(x) { find(d,x)? } else { 0 }
+    let templates: Vec<Object> = []
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        let item = items.at_view(i) ?? fail trouble("missing template")
+        let .Object { keys, .. } = item else { fail trouble("each template must be an object") }
+        for j in 0..keys.len() {
+            let k = keys[j]
+            let ok = false
+            for allow in ["name","shape","material","pos","size","turn","scale","color","metal","rough","glow","decor","hidden","steps","path","thick","thick_end","sides","curve","outline","depth","profile"] {
+                if k == allow { ok = true; break }
+            }
+            if !ok { fail trouble("unsupported array template field $k") }
+        }
+        let o = read_object(d,item,false)?
+        o.parent = parent
+        bytes += o.made.len()+o.name.len()
+        if bytes * at.len() > 1048576 { fail trouble("expanded templates too large") }
+        templates.push(move o)
+    }
+    let out: Vec<Cmd> = []
+    for i in 0..at.len() {
+        let origin = at[i]
+        for base in templates {
+            let o = base.clone()
+            o.pos = origin.add(base.pos)
+            if i != 0 { o.name = "${base.name} ${i+1}" }
+            out.push(Cmd.Add(move o))
+        }
+    }
+    move out
+}
+
+/// Explicit points or a regularly spaced row. Validate before cloning.
+priv fn origins(v: std.json.Value) -> Vec<math.Vec3> fails { Trouble } {
+    let points: Vec<math.Vec3> = []
+    if v.get_view("at") is .Some(a) {
+        if v.get_view("count") is .Some(_) || v.get_view("by") is .Some(_) || v.get_view("pos") is .Some(_) {
+            fail trouble("use at or count with by and optional pos")
+        }
+        if !a.is_array() || a.len() == 0 || a.len() > 512 { fail trouble("expected 1–512 array positions") }
+        for i in 0..a.len() { points.push(vec(a.at_view(i) ?? fail trouble("missing position"),"at")?) }
+    } else {
+        let count = v.get_view("count") ?? fail trouble("array needs at or count and by")
+        let n = count.as_u64() ?? 0
+        if n == 0 || n > 512 { fail trouble("array count must be 1–512") }
+        let delta = vec(v.get_view("by") ?? fail trouble("give the spacing with by"),"by")?
+        let start = if v.get_view("pos") is .Some(x) { vec(x,"pos")? } else { math.Vec3.ZERO }
+        for i in 0..n { points.push(start.add(delta.scale(i.to_f32()))) }
+    }
+    move points
+}
+
+priv fn place_array(s: Session, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let library = v.get_view("part") is .Some(_)
+    if library && v.get_view("items") is .Some(_) { fail trouble("choose part or items") }
+    let args = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "op" || k == "at" || k == "by" || k == "pos" || k == "count" || k == "items" { continue }
+            if k == "parent" || (library && (k == "part" || k == "name" || k == "turn" || k == "scale" || k == "paint")) {
+                args.push(k,values[i])
+            } else { fail trouble("unsupported array field $k") }
+        }
+    }
+    let points = origins(v)?
+    if !library { return array_objects(s.doc,v,points)? }
+    // Instantiate once. A static part uses contiguous IDs assigned by from_shelf.
+    // Keep the parent of each root fixed and offset every internal link.
+    let template = s.from_shelf(args.finish())?
+    if template.len()*points.len() > 2048 { fail trouble("use at most 2048 objects per part array") }
+    let bytes: u64 = 0
+    for c in template {
+        let .Add(o) = c else { fail trouble("array needs a static model without clips") }
+        if o.tracks.len() != 0 || o.pins.len() != 0 || o.reach != 0 || o.skin.len() != 0 { fail trouble("array needs a static model") }
+        bytes += o.made.len()+o.name.len()
+    }
+    if bytes*points.len() > 8388608 { fail trouble("expanded models exceed 8 MiB") }
+    let out: Vec<Cmd> = []
+    for i in 0..points.len() {
+        let shift = (i*template.len()).to_u32()
+        let name = ""
+        for j in 0..template.len() {
+            let .Add(base) = template[j] else { fail trouble("expected a model") }
+            let o = base.clone()
+            o.id += shift
+            if j == 0 {
+                o.pos = points[i]
+                name = "${base.name} ${i+1}"
+                o.name = name.clone()
+            } else {
+                o.parent += shift
+                o.name = "$name / ${base.name}"
+            }
+            out.push(Cmd.Add(move o))
+        }
+    }
+    move out
+}
+
+/// Compact dimensional cut list. One editable box per row, in parent space.
+priv fn blocks(d: Doc, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    let defaults = std.json.object()
+    if v is .Object { keys,values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "op" || k == "rows" { continue }
+            if k == "parent" || k == "color" || k == "turn" || k == "metal" || k == "rough" || k == "glow" || k == "decor" || k == "material" {
+                defaults.push(k,values[i])
+            } else { fail trouble("unsupported blocks field $k") }
+        }
+    }
+    let base = read_object(d,defaults.finish(),false)?
+    let rows = v.get_view("rows") ?? fail trouble("blocks needs rows")
+    if !rows.is_array() || rows.len() < 1 || rows.len() > 512 { fail trouble("expected 1–512 rows") }
+    let out: Vec<Cmd> = []
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail trouble("missing row")
+        if !row.is_array() || row.len() < 7 || row.len() > 9 { fail trouble("row ${i+1} needs [name,x,y,z,width,height,depth,color?,bevel?]") }
+        let o = base.clone()
+        o.name = text(row.at_view(0) ?? fail trouble("missing name"),"name")?
+        let a: [f32; 6] = [0.0;6]
+        for j in 0..6 { a[j] = num(row.at_view(j+1) ?? fail trouble("missing dimension"),"row ${i+1}")? }
+        o.pos = v3(a[0],a[1],a[2])
+        o.size = v3(a[3],a[4],a[5])
+        if row.at_view(7) is .Some(x) { if !x.is_null() { o.color = read_color(x)? } }
+        if row.at_view(8) is .Some(x) {
+            let r = num(x,"bevel")?
+            if r < 0.0 { fail trouble("bevel must be nonnegative") }
+            if r > 0.0 { o.made = "{\"steps\":[{\"bevel\":$r}]}" }
+        }
+        out.push(Cmd.Add(move o))
+    }
+    move out
+}

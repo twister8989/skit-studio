@@ -1,0 +1,38 @@
+/// The still renderer can be attached to an agent as one tool. Each server
+/// works on one snapshot and returns receipts. The PNG stays on local disk.
+namespace photo
+
+priv const TOOL: str = r#"{"tools":[{"name":"render","description":"Local PNGs. Draft for layout, preview for lighting, cinema for final. Auto picks draft sheets, preview stills and cinema frame ranges.","inputSchema":{"type":"object","required":["output"],"additionalProperties":false,"properties":{"quality":{"default":"preview","enum":["draft","preview","cinema","custom","auto"],"type":"string"},"time":{"type":"number","minimum":0,"description":"Seconds on the loaded feature timeline."},"frames":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0},"description":"Feature only. [first,stop) from the configured camera using the shot fps. Supply {frame} in output or set columns for one sheet."},"stride":{"type":"integer","minimum":1,"maximum":2400,"description":"Frame step."},"columns":{"type":"integer","minimum":1,"maximum":8,"description":"One sheet of up to 36 sampled frames."},"edge":{"type":"integer","minimum":64,"maximum":800,"description":"Sheet tile size cap. Default 384."},"output":{"type":"string","description":"Output .png path, relative to the server unless absolute"},"camera":{"description":"Optional camera name, fitted view or {from,look_at,fov}"},"cameras":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Instead of camera, render named views together. Use view-{n}.png for output, numbered from 1."},"exposure":{"type":"number","minimum":0},"bloom":{"type":"number","minimum":0},"grain":{"type":"number","minimum":0},"fullSize":{"type":"boolean","description":"Skip the draft and preview resolution caps."}}}}]}"#
+
+priv fn rpc(mut scene: Studio, d: studio.Doc, v: std.json.Value, line: [u8]) -> str
+    needs { std.sys.Fs, Rays, Denoise, MeshOpt, std.tasks.Tasks, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let q = jsonrpc.parse_request_view(line)?
+        let .Some(raw) = q.id else { return "" }
+        let id = raw.to_id()?
+        let method = std.bytes.to_str(q.method_raw) ?? ""
+        let p = if q.has_params { std.json.Value.parse_bytes(q.params_raw)? } else { std.json.Value.Null }
+        if method == "initialize" {
+            let protocol = word(p,"protocolVersion")
+            let version = if protocol == "" { "2025-06-18" } else { protocol.clone() }
+            jsonrpc.encode_result_raw_into(id,"{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"skit-photo\",\"version\":\"0.1.0\"}}",mut out)?
+        } else if method == "ping" { jsonrpc.encode_result_raw_into(id,"{}",mut out)? }
+        else if method == "tools/list" { jsonrpc.encode_result_raw_into(id,TOOL,mut out)? }
+        else if method == "tools/call" && word(p,"name") == "render" {
+            let empty = std.json.Value.Null
+            let job = p.get_view("arguments") ?? empty
+            let bad = false
+            let result = try { request(mut scene,d,v,job)? } catch {
+                studio.Trouble { msg } => { bad = true; msg.clone() }
+            }
+            jsonrpc.encode_result_raw_into(id,"{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result)}}],\"isError\":$bad}",mut out)?
+        } else {
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND,"unknown method or tool"),mut out)
+        }
+    } catch {
+        jsonrpc.Error { message, code, .. } => jsonrpc.encode_error_into(jsonrpc.Id.Null,jsonrpc.RpcError.new(code,message.clone()),mut out),
+        std.json.Bad { .. } => jsonrpc.encode_error_into(jsonrpc.Id.Null,jsonrpc.RpcError.parse_error(),mut out)
+    }
+    out.to_str() ?? ""
+}

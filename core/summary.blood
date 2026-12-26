@@ -1,0 +1,107 @@
+/// A compact snapshot for agents. Geometry is evaluated once at the
+/// requested pose. Names, rows and total encoded bytes are bounded.
+namespace studio
+
+priv fn summary_name(name: str) -> str {
+    if name.len() <= 40 { return name.clone() }
+    let cut: u64 = 37
+    while cut > 0 && !std.text.is_char_boundary(name,cut) { cut -= 1 }
+    "${name[0..cut]}…"
+}
+
+/// Return the root index, or None for hidden ancestry. The document
+/// permits reparenting to a later object so IDs need not be topological.
+priv fn visible_root(d: Doc, i: u64) -> Option<u64> {
+    let k = i
+    for _ in 0..64 {
+        let o = d.objects[k]
+        if o.hidden { return .None }
+        if o.parent == 0 { return .Some(k) }
+        let .Some(parent) = d.index(o.parent) else { return .None }
+        k = parent
+    }
+    .None
+}
+
+priv fn summary_vec(mut out: str, p: math.Vec3) {
+    // Deeply nested transforms can overflow even with finite local scales.
+    if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) { out.push("null"); return }
+    if std.f32.abs(p.x) > 1e30 || std.f32.abs(p.y) > 1e30 || std.f32.abs(p.z) > 1e30 { put_vec(mut out,p) }
+    else { short_vec(mut out,p) }
+}
+
+priv fn scene_summary(s: Session, v: std.json.Value) -> str fails { Trouble } {
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "summary" && k != "time" && k != "who" {
+                fail trouble("summary accepts only time and who. Omit other scene fields")
+            }
+        }
+    }
+    let t = view_num(v,"time",0.0)?
+    if t < 0.0 || !std.f32.is_finite(t) { fail trouble("use a nonnegative time for summary") }
+    let d = s.doc
+    let worlds: Vec<math.Transform> = []
+    d.worlds(t,mut worlds)
+    let roots: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.parent == 0 && o.kind == .Group && !o.hidden {
+            if roots.len() < 12 { roots.push(i) }
+            total += 1
+        }
+    }
+    let boxes = Vec.filled(roots.len(), math.Aabb.EMPTY)
+    let counts = Vec.filled(roots.len(), 0u64)
+    let bounds = math.Aabb.EMPTY
+    let shapes: u64 = 0
+    let lamps: u64 = 0
+    let cameras: u64 = 0
+    let groups: u64 = 0
+    for i in 0..d.objects.len() {
+        let .Some(root) = visible_root(d,i) else { continue }
+        let b = math.Aabb.EMPTY
+        match d.objects[i].kind {
+            .Shape => { shapes += 1; b = box_of(d,i,worlds); bounds = join(bounds,b) },
+            .Camera => { cameras += 1 },
+            .Lamp => { lamps += 1 },
+            .Group => { groups += 1 }
+        }
+        if i != root {
+            for j in 0..roots.len() {
+                if roots[j] != root { continue }
+                counts[j] += 1
+                boxes[j] = join(boxes[j],b)
+                break
+            }
+        }
+    }
+    let out = "{\"revision\":${s.rev},\"time\":"
+    put_num(mut out,t)
+    out.push(",\"objects\":${shapes+cameras+lamps+groups},\"shapes\":$shapes,\"groups\":$groups,\"cameras\":$cameras,\"lamps\":$lamps,\"bounds\":")
+    if bounds.is_empty() { out.push("null") } else {
+        out.push("[")
+        summary_vec(mut out,bounds.min)
+        out.push(",")
+        summary_vec(mut out,bounds.max)
+        out.push("]")
+    }
+    out.push(",\"rootGroups\":[")
+    let shown: u64 = 0
+    for i in 0..roots.len() {
+        let o = d.objects[roots[i]]
+        let row = "[${o.id},"
+        put_text(mut row,summary_name(o.name))
+        row.push(",${counts[i]},")
+        if boxes[i].is_empty() { row.push("null") } else { summary_vec(mut row,boxes[i].max.sub(boxes[i].min)) }
+        row.push("]")
+        if out.len()+row.len()+48 > 2048 { break }
+        if shown != 0 { out.push(",") }
+        out.push(row)
+        shown += 1
+    }
+    out.push("],\"omitted\":${total-shown}}")
+    move out
+}

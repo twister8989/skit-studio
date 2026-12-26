@@ -1,0 +1,149 @@
+namespace review
+
+priv const HELP: str = "usage: skit-review DIR COUNT [--start N] [--digits 4] [--fps 24] [--cuts 54,102] [--top 8] [--jobs 4] [--trace | --brief] [--against OLD_DIR] [--reject-new] [--evidence sheet.png [--crop 128]]\nCheck numbered PNGs in [start, start+count). Cuts name the first frame of each new shot. Report to stdout as JSON."
+
+priv struct Bad { msg: str }
+priv struct Options {
+    dir: str
+    against: str = ""
+    reject_new: bool = false
+    count: u64
+    start: u64 = 0
+    digits: u64 = 4
+    fps: f64 = 24.0
+    cuts: Vec<u64> = []
+    top: u64 = 8
+    jobs: u64 = 4
+    trace: bool = false
+    brief: bool = false
+    evidence: str = ""
+    crop: u64 = 128
+}
+
+priv fn number(s: str) -> u64 fails { Bad } {
+    std.text.parse_u64(s) ?? fail Bad { msg: "expected an unsigned integer, got $s" }
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Bad } {
+    if args.len() < 2 || args[0] == "" { fail Bad { msg: HELP } }
+    let o = Options { dir: args[0].clone(), count: number(args[1])? }
+    let crop_given = false
+    let i: u64 = 2
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--reject-new" { o.reject_new = true; continue }
+        if key == "--trace" { o.trace = true; continue }
+        if key == "--brief" { o.brief = true; continue }
+        if i >= args.len() { fail Bad { msg: "missing value for $key" } }
+        let value = args[i]
+        i += 1
+        if key == "--start" { o.start = number(value)? }
+        else if key == "--digits" { o.digits = number(value)? }
+        else if key == "--fps" { o.fps = std.num.parse_f64(value) ?? fail Bad { msg: "invalid fps" } }
+        else if key == "--top" { o.top = number(value)? }
+        else if key == "--jobs" { o.jobs = number(value)? }
+        else if key == "--crop" { o.crop = number(value)?; crop_given = true }
+        else if key == "--evidence" {
+            if o.evidence != "" || !sheet_path(value) { fail Bad { msg: "expected one non-numeric PNG filename, e.g. --evidence review.png" } }
+            o.evidence = value.clone()
+        }
+        else if key == "--against" {
+            if value == "" || o.against != "" { fail Bad { msg: "expected one nonempty earlier directory" } }
+            o.against = value.clone()
+        }
+        else if key == "--cuts" {
+            for cut in std.text.split(value,",") { o.cuts.push(number(cut)?) }
+        } else { fail Bad { msg: "unknown option $key" } }
+    }
+    if o.reject_new && o.against == "" { fail Bad { msg: "--reject-new requires --against" } }
+    if o.brief && o.trace { fail Bad { msg: "choose --brief or --trace" } }
+    if crop_given && o.evidence == "" { fail Bad { msg: "--crop requires --evidence" } }
+    if o.crop < 32 || o.crop > 256 { fail Bad { msg: "--crop must be 32–256 pixels" } }
+    if o.evidence != "" && o.top == 0 { fail Bad { msg: "--evidence requires --top of at least 1" } }
+    if o.start > 999999999 || o.count < 1 || o.count > 1000000 { fail Bad { msg: "start must fit 9 digits, count must be 1–1000000" } }
+    if !std.f64.is_finite(o.fps) || o.fps < 0.01 || o.fps > 1000.0 { fail Bad { msg: "fps must be 0.01–1000" } }
+    if o.digits < 1 || o.digits > 12 || o.top > 100 || o.jobs < 1 || o.jobs > 4 { fail Bad { msg: "expected 1–12 digits, 0–100 results, 1–4 jobs" } }
+    let last = o.start
+    for n in o.cuts {
+        if n <= last || n >= o.start+o.count { fail Bad { msg: "cuts must increase strictly inside the frame range" } }
+        last = n
+    }
+    o
+}
+
+priv fn path(o: Options, frame: u64) -> str {
+    let name = "$frame"
+    while name.len() < o.digits { name = "0$name" }
+    "${o.dir}/$name.png"
+}
+
+priv fn read_frame(path: str) -> Frame needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path,67108864)?
+        Frame { data: std.bytes.Bytes.into_vec(move bytes) }
+    } catch {
+        std.sys.IoError { kind, .. } => Frame { row: Row { status: if kind is .NotFound { .Missing } else { .Read } } }
+    }
+}
+
+priv fn decode(mut f: Frame) {
+    if f.row.status != .Ok { return }
+    let img = image.png_decode(f.data,image.Caps { max_pixels: 16777216 },.Libpng) ?? {
+        f.row.status = .Png
+        return
+    }
+    f.data = []
+    f.w = img.w.to_u64()
+    f.h = img.h.to_u64()
+    f.pixels = move img.pixels
+    measure(mut f)
+}
+
+// Decode a bounded batch in parallel, then compare in frame order, including
+// the step between batches. Only the last two grids survive a batch boundary.
+priv fn scan(o: Options) -> Scan needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = Scan {}
+    let start = o.start
+    let cut: u64 = 0
+    while start < o.start+o.count {
+        let frames: Vec<Frame> = []
+        let stop = std.num.min(start+o.jobs,o.start+o.count)
+        for n in start..stop { frames.push(read_frame(path(o,n))) }
+        std.tasks.par_for_chunks_mut(mut frames.view_of_mut(),1,|_: u64, mut chunk: [Frame]| -> () {
+            decode(mut chunk[0])
+        })
+        for n in start..stop {
+            let split = cut < o.cuts.len() && o.cuts[cut] == n
+            if split { cut += 1 }
+            let f = std.mem.replace(mut frames[n-start],Frame {})
+            append(mut s,move f,split)
+        }
+        start = stop
+    }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out("$HELP\n") ?? return 1; return 0 }
+        let o = try { options(args)? } catch { Bad { msg } => { std.sys.Stdio.eprintln(msg); return 2 } }
+        let s = scan(o)
+        // Keep only statistics while reviewing any additional frames.
+        s.pixels = []
+        s.spots = []
+        let picks: Vec<Issue> = []
+        if o.against != "" {
+            let prior = Options { dir: o.against.clone(), count: o.count, start: o.start,
+                digits: o.digits, cuts: o.cuts.clone(), jobs: o.jobs }
+            let old = scan(prior)
+            old.pixels = []
+            old.spots = []
+            let (summary,code) = compare_report(o,old,s,mut picks)
+            return emit(o,s,picks,summary,code)
+        }
+        let result = scan_report(o,s,mut picks)
+        emit(o,s,picks,result,if s.valid == o.count { 0u8 } else { 1u8 })
+    }
+}

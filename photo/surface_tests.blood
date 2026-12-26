@@ -1,0 +1,21 @@
+namespace photo
+
+test "compiled patterns preserve grain offsets, plain aliases and stone continuity" {
+    provide { std.sys.Host } {
+        let bank = maps("")
+        let s = Finish { base: math.Vec3.ONE.scale(0.4), normal: math.Vec3.Y, rough: 0.01, metal: 0.3 }
+        let p = studio.v3(-0.72,0.15,0.84)
+        for name in ["","plain","unknown"] {
+            let a = shade_texture(bank,pattern(name,9),p,s)
+            assert a.base == s.base && a.normal == s.normal && a.rough == s.rough
+        }
+        let a = pattern("oak",55)
+        let b = pattern("wood",55)
+        assert a.kind == .Wood && b.kind == .Wood
+        assert a.u == fleck(55,73) && a.v == fleck(55,37)
+        assert a.u == b.u && a.v == b.v
+        let c = texture(bank,"stone",10,p,s)
+        let d = texture(bank,"stone",11,p,s)
+        assert c.base == d.base && c.normal == d.normal && c.rough == d.rough
+    }
+}

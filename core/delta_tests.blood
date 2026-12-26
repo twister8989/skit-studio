@@ -1,0 +1,76 @@
+namespace studio
+
+test "scene revisions group direct edits, retain parents, and name deleted ids" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"commands":[{"op":"add","name":"Rig","shape":"group"},{"op":"add","name":"Arm","shape":"box","parent":"Rig"},{"op":"add","name":"Lamp","shape":"lamp"}]}"#)
+    a = ask(mut s, "scene", "{}")
+    assert a.text.starts_with("Revision 2.")
+    a = ask(mut s, "apply", r#"{"commands":[{"op":"move","object":"Arm","by":[1,0,0]}]}"#)
+    a = ask(mut s, "apply", r#"{"commands":[{"op":"key","object":"Arm","time":1,"turn.x":40},{"op":"delete","object":"Lamp"}]}"#)
+    a = ask(mut s, "scene", r#"{"since":2,"detail":2}"#)
+    assert !a.bad && a.text.starts_with("Revision 4.") && a.text.contains("Parent #1 → #2 Arm") && a.text.contains("1s=40")
+    assert a.text.contains("Deleted #3") && !a.text.contains("Rig")
+    assert (s.changes(2) ?? []) == [2,3]
+    a = ask(mut s, "scene", r#"{"since":4}"#)
+    assert a.text == "Revision 4. No scene changes."
+    for bad in [r#"{"since":-1}"#, r#"{"since":2.5}"#, r#"{"since":5}"#, r#"{"since":2,"depth":0}"#] {
+        a = ask(mut s, "scene", bad)
+        assert a.bad
+    }
+}
+
+test "board chatter, scene settings, drags and undo keep revision reads honest" {
+    let s = Session.new()
+    let a = ask(mut s, "board", r#"{"action":"post","text":"Hi"}"#)
+    a = ask(mut s, "scene", r#"{"since":1}"#)
+    assert !a.bad && a.text.contains("No scene changes.")
+    a = ask(mut s, "apply", r#"{"commands":[{"op":"beat","name":"jump","time":2},{"op":"scene","ground":false}]}"#)
+    a = ask(mut s, "scene", r#"{"since":1}"#)
+    assert !a.bad && a.text.contains("jump") && a.text.contains("ground false")
+    let _ = s.run_json(r#"{"op":"add","shape":"box"}"#, "you", 0, false)?
+    let base = s.rev
+    for i in 1..4 { let _ = s.run_json("{\"op\":\"move\",\"object\":1,\"by\":[$i,0,0]}", "you", 9, false)? }
+    assert s.changes(base) is .None && s.changes(s.rev - 1) is .None
+    assert s.undo() && s.changes(s.rev - 1) is .None
+    assert s.redo() && s.changes(s.rev - 1) is .None
+    a = ask(mut s, "scene", r#"{"since":1}"#)
+    assert !a.bad && a.text.contains("Scene reset")
+    let before = s.rev
+    a = ask(mut s, "apply", r#"{"compact":true,"commands":[{"op":"delete","object":"missing"}]}"#)
+    assert a.bad && before == s.rev && (s.changes(before) ?? [1]).len() == 0
+}
+
+test "incremental edit reports match full comparisons and skip stale warnings" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"commands":[{"op":"add","shape":"group","name":"Set"}]}"#)
+    let boxes: Vec<str> = []
+    for i in 0..30 { boxes.push("{\"op\":\"add\",\"name\":\"B$i\",\"parent\":\"Set\",\"shape\":\"box\",\"pos\":[$i,0.5,0]}") }
+    for src in [
+        std.text.join(boxes, ","),
+        r#"{"op":"move","object":"B16","by":[0,2,0]},{"op":"key","object":"B0","time":9,"turn.x":22},{"op":"clip","name":"wave","from":0,"to":1}"#,
+        r#"{"op":"delete","object":"B9"},{"op":"move","object":"B1","by":[1,0,0]},{"op":"add","name":"Chair","shape":"box"}"#,
+        r#"{"op":"delete","object":"Set"}"#
+    ] {
+        let was = s.doc.clone()
+        a = ask(mut s, "apply", "{\"commands\":[$src]}")
+        assert !a.bad && a.text.contains(compare(was, s.doc))
+        assert s.checked == s.rev && s.issues == problems_over(s.doc, [0.0], [], 0, [])
+    }
+    a = ask(mut s, "apply", r#"{"compact":true,"commands":[{"op":"move","object":"Chair","by":[0,0.5,0]}]}"#)
+    assert !a.bad && s.checked != s.rev
+    a = ask(mut s, "apply", r#"{"commands":[{"op":"move","object":"Chair","by":[0,-0.5,0]}]}"#)
+    assert !a.bad && a.text.contains("Worth checking")
+    a = ask(mut s, "apply", r#"{"commands":[{"op":"edit","object":"Chair","color":"red"}]}"#)
+    assert !a.bad && !a.text.contains("Worth checking")
+}
+
+test "a focused child keeps its parent transform and long sheets stay bounded" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"commands":[{"op":"add","shape":"box","name":"Parent"},{"op":"add","shape":"ball","parent":"Parent","name":"Child"},{"op":"add","shape":"box","name":"Other"}]}"#)
+    assert !a.bad
+    let v = std.json.Value.parse(r#"{"times":36,"columns":1,"width":2396,"height":1600,"focus":"Child","only":true}"#) ?? std.json.Value.Null
+    let l = read_look(s.doc, v)?
+    assert l.small && (l.shot.w + 8) * (36 * (l.shot.h + 4) + 4) <= 16000000
+    l.isolate(mut s.doc)
+    assert s.doc.objects[0].kind == .Group && !hidden(s.doc, 1) && hidden(s.doc, 2)
+}

@@ -1,0 +1,170 @@
+namespace review
+
+@derive(Copy, Eq)
+priv enum Status { Ok, Missing, Read, Png, Size }
+
+priv struct Row {
+    status: Status = .Ok
+    cut: bool = false
+    duplicate: bool = false
+    mean: f64 = 0.0
+    black: f64 = 0.0
+    white: f64 = 0.0
+    clipped: f64 = 0.0
+    change: f64 = -1.0
+    returns: bool = false
+    pulse: f64 = 0.0
+    excursion: f64 = 0.0
+    area: f64 = 0.0
+    sparks: u64 = 0
+    per_mp: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Tile { r: f64, g: f64, b: f64, y: f64 }
+
+priv struct Frame {
+    w: u64 = 0
+    h: u64 = 0
+    data: Vec<u8> = []
+    pixels: Vec<u8> = []
+    spots: Vec<u64> = []
+    tiles: Vec<Tile> = []
+    row: Row = Row {}
+}
+
+priv struct Scan {
+    w: u64 = 0
+    h: u64 = 0
+    valid: u64 = 0
+    pixels: Vec<u8> = []
+    spots: Vec<u64> = []
+    prev: Vec<Tile> = []
+    older: Vec<Tile> = []
+    rows: Vec<Row> = []
+}
+
+priv fn dim(p: [u8], i: u64) -> bool {
+    p[i] < 120 && p[i+1] < 120 && p[i+2] < 120
+}
+
+// Averages suppress sampling noise, but count crushed and clipped pixels at
+// full resolution first. Composite alpha over black. Input is display RGB8.
+priv fn measure(mut f: Frame) {
+    let cols = std.num.min(f.w,32u64)
+    let rows = std.num.min(f.h,18u64)
+    let black: u64 = 0
+    let white: u64 = 0
+    let high: u64 = 0
+    let total: u64 = 0
+    for j in 0..rows {
+        let y0 = f.h*j/rows
+        let y1 = f.h*(j+1)/rows
+        for i in 0..cols {
+            let x0 = f.w*i/cols
+            let x1 = f.w*(i+1)/cols
+            let red: u64 = 0
+            let green: u64 = 0
+            let blue: u64 = 0
+            for y in y0..y1 {
+                let start = (y*f.w+x0)*4
+                let p = f.pixels.view_of()[start..start+(x1-x0)*4]
+                let k: u64 = 0
+                while k < p.len() {
+                    let a = p[k+3].to_u64()
+                    let r = (p[k].to_u64()*a+127)/255
+                    let g = (p[k+1].to_u64()*a+127)/255
+                    let b = (p[k+2].to_u64()*a+127)/255
+                    let luma = (54*r+183*g+19*b+128)/256
+                    if luma <= 4 { black += 1 }
+                    if luma >= 251 { white += 1 }
+                    if r == 255 || g == 255 || b == 255 { high += 1 }
+                    if luma >= 240 && y > 0 && y+1 < f.h {
+                        let offset = start+k
+                        let x = x0+k/4
+                        if x > 0 && x+1 < f.w && dim(f.pixels,offset-4) && dim(f.pixels,offset+4) &&
+                            dim(f.pixels,offset-4*f.w) && dim(f.pixels,offset+4*f.w) {
+                            f.spots.push(offset)
+                        }
+                    }
+                    red += r
+                    green += g
+                    blue += b
+                    k += 4
+                }
+            }
+            let n = ((x1-x0)*(y1-y0)).to_f64()
+            let sy = 54*red+183*green+19*blue
+            total += sy
+            f.tiles.push(Tile { r: red.to_f64()/n, g: green.to_f64()/n, b: blue.to_f64()/n, y: sy.to_f64()/(n*256.0) })
+        }
+    }
+    let n = (f.w*f.h).to_f64()
+    f.row.mean = total.to_f64()/(256.0*n)
+    f.row.black = 100.0*black.to_f64()/n
+    f.row.white = 100.0*white.to_f64()/n
+    f.row.clipped = 100.0*high.to_f64()/n
+}
+
+priv fn change(a: Vec<Tile>, b: Vec<Tile>) -> f64 {
+    let diff: f64 = 0.0
+    for i in 0..a.len() {
+        diff += std.f64.abs(a[i].r-b[i].r)+std.f64.abs(a[i].g-b[i].g)+std.f64.abs(a[i].b-b[i].b)
+    }
+    diff/(3.0*a.len().to_f64())
+}
+
+// Single-frame excursion. Require a return to a similar level on the next
+// frame. Opposite-polarity changes (e.g. translating stripes) cancel.
+priv fn flicker(a: Vec<Tile>, b: Vec<Tile>, c: Vec<Tile>, mut row: Row) {
+    let sum: f64 = 0.0
+    let lit: f64 = 0.0
+    let dim: f64 = 0.0
+    for i in 0..b.len() {
+        let y = b[i].y
+        let jump = y-0.5*(a[i].y+c[i].y)
+        if std.f64.abs(jump) >= 4.0 && std.f64.abs(a[i].y-c[i].y) <= 0.6*std.f64.abs(jump) {
+            sum += jump
+            if jump > 0.0 { lit += 1.0 } else { dim += 1.0 }
+        }
+    }
+    row.pulse = sum/b.len().to_f64()
+    row.area = (if sum > 0.0 { lit } else { dim })*100.0/b.len().to_f64()
+}
+
+priv fn append(mut s: Scan, move f: Frame, cut: bool) {
+    if s.w == 0 && f.row.status == .Ok { s.w = f.w; s.h = f.h }
+    if f.row.status == .Ok && (s.w != f.w || s.h != f.h) { f.row.status = .Size }
+    f.row.cut = cut
+    if f.row.status == .Ok {
+        s.valid += 1
+        if !cut && s.rows.len() > 0 && s.rows[s.rows.len()-1].status == .Ok {
+            let last = s.rows.len()-1
+            f.row.change = change(s.prev,f.tiles)
+            f.row.duplicate = std.bytes.eq(s.pixels,f.pixels)
+            if s.rows[last].change >= 0.0 {
+                flicker(s.older,s.prev,f.tiles,mut s.rows[last])
+                let reference = 0.5*(s.rows[last-1].mean+f.row.mean)
+                s.rows[last].excursion = s.rows[last].mean-reference
+                // A stray rendered frame can form both steps of a three-frame shot.
+                let step = std.num.min(s.rows[last].change,f.row.change)
+                if step >= 10.0 && change(s.older,f.tiles) < 0.3*step {
+                    s.rows[last].returns = true
+                }
+                // Count isolated highlights only when the same location was
+                // dark in both adjoining frames, to ignore steady pin lights.
+                let sparks: u64 = 0
+                for k in s.spots { if dim(f.pixels,k) { sparks += 1 } }
+                s.rows[last].sparks = sparks
+                s.rows[last].per_mp = 1000000.0*sparks.to_f64()/(f.w*f.h).to_f64()
+            }
+            let appeared: Vec<u64> = []
+            for k in f.spots { if dim(s.pixels,k) { appeared.push(k) } }
+            f.spots = move appeared
+        }
+    }
+    s.rows.push(move f.row)
+    s.older = std.mem.replace(mut s.prev,move f.tiles)
+    s.pixels = move f.pixels
+    s.spots = move f.spots
+}

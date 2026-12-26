@@ -1,0 +1,122 @@
+/// View-dependent, optional meshoptimizer proxies for draft rasterization.
+namespace photo
+
+priv extern service MeshOpt {
+    fn simplify(xyz: [f32], ix: [u32], target: u64, error: f32, mut out: [u32]) -> u64 = "skit_simplify"
+}
+
+@derive(Copy)
+priv struct Level {
+    bounds: math.Aabb = math.Aabb.EMPTY
+    error: f32 = 0.0
+    proxy: u64 = 0
+}
+
+priv fn proxy(m: studio.Mesh, error: f32) -> Option<studio.Mesh> needs { MeshOpt } {
+    let xyz = Vec.with_capacity<f32>(3*m.p.len())
+    for p in m.p {
+        xyz.push(p.x)
+        xyz.push(p.y)
+        xyz.push(p.z)
+    }
+    let ix = Vec.filled(m.ix.len(),0u32)
+    let count = MeshOpt.simplify(xyz,m.ix,3*(m.ix.len()/24),error,mut ix)
+    if count < 12 || count >= m.ix.len() { return .None }
+    // Compact the referenced vertices as well. Draft transforms them twice,
+    // once for camera visibility and once for the sun shadow map.
+    ix.truncate(count)
+    let seen = Vec.filled(m.p.len(),0xffff_ffffu32)
+    let p: Vec<math.Vec3> = []
+    let n: Vec<math.Vec3> = []
+    for i in 0..count {
+        let j = ix[i].to_u64()
+        if j >= m.p.len() { return .None }
+        if seen[j] == 0xffff_ffffu32 {
+            seen[j] = p.len().to_u32()
+            p.push(m.p[j])
+            n.push(m.n[j])
+        }
+        ix[i] = seen[j]
+    }
+    .Some(studio.Mesh { p:move p,n:move n,ix:move ix })
+}
+
+/// Convert a screen-space tolerance to meshoptimizer's relative units. The
+/// nearest box depth and Frobenius norm cover nonuniform scale and shear.
+priv fn tolerance(b: math.Aabb, t: math.Transform, v: studio.View, pixels: f32) -> f32 {
+    let span = b.max.sub(b.min)
+    let offset = t.transform_point3(b.min.add(b.max).scale(0.5)).sub(v.lens.eye)
+    let f = v.lens.fwd
+    let extent = std.f32.abs(t.x_axis.dot(f))*span.x + std.f32.abs(t.y_axis.dot(f))*span.y + std.f32.abs(t.z_axis.dot(f))*span.z
+    let depth = offset.dot(f)-0.5*extent
+    if depth <= studio.NEAR { return 0.0 }
+    let scale = std.f32.sqrt(t.x_axis.length_sq()+t.y_axis.length_sq()+t.z_axis.length_sq())
+    let size = scale*std.f32.max(span.x,std.f32.max(span.y,span.z))
+    let projection = std.f32.sqrt(v.focal*v.focal + v.cx*v.cx + v.cy*v.cy)
+    let error = pixels*depth/((projection+pixels)*size)
+    if !std.f32.is_finite(error) || error <= 0.0 { return 0.0 }
+    // Round downward for cache reuse across small changes of framing.
+    let bucket: f32 = 0.0625
+    while bucket > error && bucket > 0.000001 { bucket *= 0.5 }
+    if bucket <= error { bucket } else { 0.0 }
+}
+
+/// A Studio has immutable geometry. Reserve at most one additional mesh per
+/// source and use the strictest visible instance's budget. Never alter skins.
+priv fn select_levels(mut s: Studio, d: studio.Doc, v: studio.View, pixels: f32, mut saved: u64) -> Vec<u64> needs { MeshOpt } {
+    if s.levels.len() == 0 {
+        for m in s.meshes.all {
+            let b = math.Aabb.EMPTY
+            if m.ix.len() >= 3*512 {
+                for p in m.p { b = math.Aabb { min:b.min.min(p),max:b.max.max(p) } }
+            }
+            s.levels.push(Level { bounds:b })
+        }
+    }
+    let instances = Vec.filled(s.levels.len(),0u64)
+    let budget = Vec.filled(s.levels.len(),1.0f32)
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.kind != .Shape || studio.hidden(d,i) { continue }
+        let k = s.meshes.of(o)
+        let b = s.levels[k].bounds
+        if b.is_empty() || budget[k] == 0.0 { continue }
+        if o.skin.len() > 0 { budget[k] = 0.0; continue }
+        instances[k] += 1
+        let t = s.transforms[i].mul(math.Transform.from_scale_rotation_translation(o.span(),math.Quat.IDENTITY,o.center))
+        budget[k] = std.f32.min(budget[k],tolerance(b,t,v,pixels))
+    }
+    let active: Vec<u64> = []
+    for k in 0..budget.len() {
+        let error = budget[k]
+        if error == 0.0 || error == 1.0 { continue }
+        if error != std.f32.abs(s.levels[k].error) {
+            s.levels[k].error = error
+            if proxy(s.meshes.all[k],error) is .Some(m) {
+                let slot = s.levels[k].proxy
+                if slot == 0 {
+                    s.levels[k].proxy = s.meshes.all.len()
+                    s.meshes.all.push(move m)
+                } else { s.meshes.all[slot] = move m }
+            } else { s.levels[k].error = -error }
+        }
+        if s.levels[k].error == error {
+            let slot = s.levels[k].proxy
+            saved += instances[k]*((s.meshes.all[k].ix.len()-s.meshes.all[slot].ix.len())/3)
+            active.push(k)
+        }
+    }
+    move active
+}
+
+priv fn reduced_draft(mut s: Studio, d: studio.Doc, shot: studio.Shot, c: Film, settings: std.json.Value, mut saved: u64) -> Vec<u8>
+    needs { MeshOpt, std.tasks.Tasks } fails { studio.Trouble } {
+    let pixels = if settings.get_view("draftError") is .Some(_) { number(settings,"draftError",-1.0) } else { 0.0 }
+    if pixels < 0.0 || pixels > 16.0 { fail studio.Trouble { msg:"draftError should be 0–16 pixels" } }
+    if pixels == 0.0 { return draft(d,s.meshes,shot,c) }
+    let active = select_levels(mut s,d,c.view,pixels,mut saved)
+    for i in active { s.meshes.all.swap(i,s.levels[i].proxy) }
+    let rgba = draft(d,s.meshes,shot,c)
+    for i in active { s.meshes.all.swap(i,s.levels[i].proxy) }
+    move rgba
+}

@@ -1,0 +1,178 @@
+/// Read the text model emitted by COLMAP. All transforms and dimensions are
+/// converted before publishing a single atomic command batch to the studio.
+namespace capture
+
+priv struct Options {
+    scale: f32 = 1.0
+    anchors: Option<(u64,u64)> = .None
+    cell: f32 = 0.03
+    radius: f32 = 50.0
+    limit: u64 = 2000
+    cameras: u64 = 32
+}
+
+@derive(Copy)
+priv struct View {
+    q: math.Quat
+    center: math.Vec3
+    fov: f32
+}
+
+priv fn bad(message: str) -> studio.Trouble { studio.Trouble { msg: message.clone() } }
+
+priv fn number(s: str) -> f32 fails { studio.Trouble } {
+    let n = std.num.parse_f32(s) ?? fail bad("invalid numeric field")
+    if !std.f32.is_finite(n) { fail bad("expected a finite number") }
+    n
+}
+
+priv fn integer(s: str) -> u64 fails { studio.Trouble } {
+    std.text.parse_u64(s) ?? fail bad("expected an unsigned integer")
+}
+
+priv fn xyz(fields: Vec<str>, start: u64) -> math.Vec3 fails { studio.Trouble } {
+    studio.v3(number(fields[start])?,number(fields[start+1])?,number(fields[start+2])?)
+}
+
+/// Skit's lens is defined across the shorter image axis.
+priv fn cameras(src: str) -> Map<u64,f32> fails { studio.Trouble } {
+    let lenses: Map<u64,f32> = Map.new()
+    for row in std.text.lines_views(src) {
+        let line = row.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let a = std.text.split_whitespace(line)
+        if a.len() < 7 { fail bad("incomplete cameras.txt row") }
+        let id = integer(a[0])?
+        let w = number(a[2])?
+        let h = number(a[3])?
+        let single = a[1] == "SIMPLE_PINHOLE" || a[1] == "SIMPLE_RADIAL" || a[1] == "RADIAL"
+        if !single && a[1] != "PINHOLE" && a[1] != "OPENCV" {
+            fail bad("unsupported lens model; export an undistorted PINHOLE model")
+        }
+        if !single && a.len() < 8 { fail bad("missing camera parameters") }
+        let fx = number(a[4])?
+        let fy = if single { fx } else { number(a[5])? }
+        if w <= 0.0 || h <= 0.0 || fx <= 0.0 || fy <= 0.0 || lenses.contains(id) { fail bad("invalid or duplicate camera") }
+        let half = if w < h { 0.5*w/fx } else { 0.5*h/fy }
+        let fov = 2.0*std.f32.atan(half)/studio.RAD
+        if fov < 1.0 || fov > 179.0 { fail bad("camera field of view outside 1–179 degrees") }
+        lenses.insert(id,fov)
+    }
+    move lenses
+}
+
+priv fn views(src: str, lenses: Map<u64,f32>) -> (Vec<u64>,Map<u64,View>) fails { studio.Trouble } {
+    let ids: Vec<u64> = []
+    let shots: Map<u64,View> = Map.new()
+    let observations = false
+    for row in std.text.lines_views(src) {
+        // Every pose owns exactly one observations line. It can be empty.
+        if observations { observations = false; continue }
+        let line = row.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let a = std.text.split_whitespace(line)
+        if a.len() < 10 { fail bad("incomplete pose in images.txt") }
+        let id = integer(a[0])?
+        if shots.contains(id) { fail bad("duplicate image id") }
+        let q = math.Quat { w: number(a[1])?, x: number(a[2])?, y: number(a[3])?, z: number(a[4])? }.normalize_or_zero()
+        if q == math.Quat.ZERO { fail bad("invalid camera quaternion") }
+        let center = q.conjugate().mul_vec3(xyz(a,5)?.neg())
+        let fov = lenses.lookup(integer(a[8])?) ?? fail bad("unknown camera id in images.txt")
+        shots.insert(id,View { q,center,fov })
+        ids.push(id)
+        observations = true
+    }
+    if ids.len() == 0 { fail bad("no registered cameras") }
+    ids.sort()
+    (move ids,move shots)
+}
+
+@derive(Copy)
+priv struct Point {
+    id: u64
+    pos: math.Vec3
+    color: u32
+}
+
+priv fn points(src: str) -> Vec<Point> fails { studio.Trouble } {
+    let result: Vec<Point> = []
+    let ids: Set<u64> = Set.new()
+    for row in std.text.lines_views(src) {
+        let line = row.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let a = std.text.split_whitespace(line)
+        if a.len() < 8 { fail bad("incomplete points3D.txt row") }
+        let id = integer(a[0])?
+        if !ids.insert(id) { fail bad("duplicate point id") }
+        let value: u32 = 0
+        for i in 4..7 {
+            let channel = integer(a[i])?
+            if channel > 255 { fail bad("RGB values must be bytes") }
+            value = value*256+channel.to_u32()
+        }
+        let pos = xyz(a,1)?
+        let error = number(a[7])?
+        if error < 0.0 || error > 4.0 { continue }
+        result.push(Point { id,pos,color:value })
+    }
+    move result
+}
+
+priv fn factor(cloud: Vec<Point>, o: Options) -> f32 fails { studio.Trouble } {
+    let .Some((a,b)) = o.anchors else { return o.scale }
+    let va: Option<math.Vec3> = .None
+    let vb: Option<math.Vec3> = .None
+    for p in cloud {
+        if p.id == a { va = .Some(p.pos) }
+        if p.id == b { vb = .Some(p.pos) }
+    }
+    let missing = "both anchor point IDs must exist and have reprojection error at most 4 px"
+    let dist = (va ?? fail bad(missing)).distance(vb ?? fail bad(missing))
+    if dist <= 0.000001 || !std.f32.is_finite(dist) { fail bad("invalid scale baseline") }
+    o.scale/dist
+}
+
+priv fn import_model(intrinsics: str, images: str, landmarks: str, o: Options) -> studio.Doc fails { studio.Trouble } {
+    let (ids,shots) = views(images,cameras(intrinsics)?)?
+    let cloud = points(landmarks)?
+    let scale = factor(cloud,o)?
+    if scale <= 0.0 || !std.f32.is_finite(scale) { fail bad("invalid scene scale") }
+    // COLMAP uses world-to-camera poses, +Y down and +Z forward. Anchor the
+    // world to the lowest image ID, whose Skit camera looks toward -Z.
+    let first = shots.lookup(ids[0]) ?? fail bad("missing reference camera")
+    let flip = math.Quat { x:1.0,y:0.0,z:0.0,w:0.0 }
+    let basis = flip.mul(first.q)
+    let cmds: Vec<studio.Cmd> = [
+        .Scene { name: .Some("Sparse survey"), length: .None, ground: .Some(false), light: .None },
+        .Add(studio.Object { id:1, name:"Views", kind:.Group, tracks:[], pins:[] }),
+        .Add(studio.Object { id:2, name:"Survey points", kind:.Group, tracks:[], pins:[] })
+    ]
+    let n = std.num.min(ids.len(),o.cameras)
+    for i in 0..n {
+        let id = ids[if n > 1 { i*(ids.len()-1)/(n-1) } else { 0 }]
+        let view = shots.lookup(id) ?? fail bad("missing camera")
+        let pos = basis.mul_vec3(view.center.sub(first.center)).scale(scale)
+        if !std.f32.is_finite(pos.length_sq()) || pos.length() > 100000.0 { fail bad("camera outside scene bounds") }
+        let turn = studio.quat_turn(basis.mul(view.q.conjugate()).mul(flip))
+        cmds.push(.Add(studio.Object { id:0, name:"View $id", parent:1, kind:.Camera, pos, turn, fov:view.fov, tracks:[], pins:[] }))
+    }
+    let cells: Set<str> = Set.new()
+    let list: Vec<Point> = []
+    for p in cloud {
+        let pos = basis.mul_vec3(p.pos.sub(first.center)).scale(scale)
+        if !std.f32.is_finite(pos.length_sq()) || pos.length_sq() > o.radius*o.radius { continue }
+        let grid = pos.scale(1.0/o.cell)
+        let key = "${std.f32.floor(grid.x)} ${std.f32.floor(grid.y)} ${std.f32.floor(grid.z)}"
+        if cells.insert(move key) { list.push(Point { id:p.id,pos,color:p.color }) }
+    }
+    if list.len() == 0 { fail bad("no usable points within radius") }
+    let count = std.num.min(list.len(),o.limit)
+    for i in 0..count {
+        let p = list[i*list.len()/count]
+        cmds.push(.Add(studio.Object { id:0, name:"Point ${p.id}", parent:2, pos:p.pos, color:p.color,
+            size:math.Vec3.ONE.scale(o.cell), tracks:[], pins:[] }))
+    }
+    let s = studio.Session.new()
+    s.run(move cmds,"Import sparse survey","capture",0,false)?
+    move s.doc
+}

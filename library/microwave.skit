@@ -1,0 +1,14 @@
+{"part":{"name":"Microwave","kind":"model","about":"Compact oven with an inset dark door, grab bar and twin selector dials","tags":["kitchen","appliance","oven","microwave","countertop"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.495,0.2787,0.3849],"count":11},"skit":1,"name":"Microwave","next":13,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Microwave","kind":"group"},
+{"id":2,"name":"Microwave body","kind":"group","parent":1,"pos":[-0.0002497445,-0.0,-0.0026223473],"scale":[0.99899095,0.99899095,0.99899095]},
+{"id":3,"name":"Microwave casing","kind":"shape","shape":"box","steps":[{"bevel":0.01}],"parent":2,"pos":[0,0.146,-0.022],"size":[0.495,0.266,0.336],"color":"#b9bcb8","rough":0.28,"metal":0.75},
+{"id":4,"name":"Microwave feet","kind":"shape","shape":"box","steps":[{"bevel":0.005},{"repeat":2,"by":[0.382,0,0]},{"repeat":2,"by":[0,0,0.281]}],"parent":2,"pos":[-0.191,0.01,-0.159],"size":[0.039,0.02,0.039],"color":"#212226"},
+{"id":5,"name":"Microwave face","kind":"shape","shape":"box","steps":[{"bevel":0.005}],"parent":2,"pos":[0,0.146,0.149],"size":[0.492,0.261,0.012],"color":"#202529","rough":0.17},
+{"id":6,"name":"Microwave screen","kind":"shape","shape":"box","steps":[{"bevel":0.002}],"parent":2,"pos":[-0.056,0.146,0.156],"size":[0.342,0.193,0.005],"color":"#394440","rough":0.18,"metal":0.35},
+{"id":7,"name":"Microwave heater","kind":"shape","shape":"box","steps":[{"repeat":17,"by":[0,0.008,0]}],"parent":2,"pos":[-0.056,0.08,0.159],"size":[0.259,0.003,0.002],"color":"#1b2224","rough":0.28,"metal":0.35},
+{"id":8,"name":"Microwave handle","kind":"shape","shape":"sweep","path":[[0,0,0],[0,0.009,0.029],[0,0.022,0.035],[0,0.179,0.035],[0,0.193,0.029],[0,0.201,0]],"thick":0.015,"sides":12,"curve":true,"parent":2,"pos":[0.132,0.045,0.152],"size":[0.015,0.21553841,0.045222968],"center":[0,0.100533366,0.020638518],"color":"#b3bcc1","rough":0.22,"metal":0.85},
+{"id":9,"name":"Microwave controls","kind":"shape","shape":"box","steps":[{"bevel":0.002}],"parent":2,"pos":[0.201,0.146,0.156],"size":[0.076,0.253,0.007],"color":"#818988","rough":0.29,"metal":0.74},
+{"id":10,"name":"Microwave rings","kind":"shape","shape":"cylinder","steps":[{"bevel":0.005},{"repeat":2,"by":[0,0,-0.075]}],"parent":2,"pos":[0.201,0.079,0.166],"turn":[90,0,0],"size":[0.056,0.021,0.056],"color":"#dbdcd9","rough":0.28,"metal":0.7},
+{"id":11,"name":"Microwave pointer","kind":"shape","shape":"box","steps":[{"repeat":2,"by":[0,0.075,0]}],"parent":2,"pos":[0.201,0.096,0.177],"size":[0.005,0.013,0.002],"color":"#3e4445"},
+{"id":12,"name":"Microwave vents","kind":"shape","shape":"box","steps":[{"repeat":12,"by":[0,0,0.01]}],"parent":2,"pos":[0.247,0.218,-0.109],"size":[0.002,0.06,0.006],"color":"#525759"}
+]}

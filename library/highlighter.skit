@@ -1,0 +1,8 @@
+{"part":{"name":"Highlighter","kind":"model","about":"Green highlighter with a cap","tags":["marker","pen","office"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0136,0.0147,0.13],"count":5},"skit":1,"name":"Highlighter","next":7,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Highlighter","kind":"group"},
+{"id":2,"name":"Highlighter body","kind":"group","parent":1,"pos":[-0.0,0.006782608,6.7379164e-9],"scale":[0.11304348,0.11304348,0.11304348]},
+{"id":3,"name":"Highlighter roll","kind":"group","parent":2},
+{"id":4,"name":"Highlighter body","kind":"shape","shape":"lathe","profile":[[0,0],[0.008,0],[0.03,0.1],[0.056999999999999995,0.16],[0.056999999999999995,0.713],[0,0.713]],"parent":3,"pos":[0,0,-0.575],"turn":[90,0,0],"size":[0.114,0.713,0.114],"center":[0,0.3565,0],"color":"#7f8f3c","rough":0.35},
+{"id":5,"name":"Highlighter cap","kind":"shape","shape":"lathe","profile":[[0,0],[0.06,0],[0.06,0.414],[0.048,0.43699999999999994],[0,0.43699999999999994]],"parent":3,"pos":[0,0,0.138],"turn":[90,0,0],"size":[0.12,0.437,0.12],"center":[0,0.2185,0],"color":"#4b5a2b","rough":0.35},
+{"id":6,"name":"Highlighter clip","kind":"shape","shape":"box","parent":3,"pos":[0,0.064,0.335],"size":[0.02,0.012,0.38],"color":"#b9a266","rough":0.3,"metal":0.8}
+]}

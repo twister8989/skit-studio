@@ -1,0 +1,284 @@
+/// Words for where things go: "on" the table, "left_of" the lamp.
+namespace studio
+
+/// The world box of an object and everything inside it, at time `t`.
+pub fn Doc.bounds(d: Doc, id: u32, t: f32) -> math.Aabb {
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    d.bounds_at(id, w)
+}
+
+pub fn Doc.bounds_at(d: Doc, id: u32, w: Vec<math.Transform>) -> math.Aabb {
+    let box = math.Aabb.EMPTY
+    if d.index(id) is .Some(i) { box = box_of(d, i, w) }
+    for x in d.below(id) { if d.index(x) is .Some(i) { box = join(box, box_of(d, i, w)) } }
+    join(box, carried(d, id, w))
+}
+
+pub fn join(a: math.Aabb, b: math.Aabb) -> math.Aabb {
+    math.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+}
+
+priv const CORNERS_HEART: [math.Vec3; 20] = [v3(-0.0000, 0.5172, 0.0), v3(-0.0295, 0.6437, 0.0), v3(-0.2031, 0.8896, 0.0), v3(-0.5295, 0.9929, 0.0), v3(-0.8602, 0.8187, 0.0), v3(-1.0000, 0.4483, 0.0), v3(-0.8602, 0.0414, 0.0), v3(-0.5295, -0.3234, 0.0), v3(-0.2031, -0.6463, 0.0), v3(-0.0295, -0.8995, 0.0), v3(-0.0000, -1.0000, 0.0), v3(0.0295, -0.8995, 0.0), v3(0.2031, -0.6463, 0.0), v3(0.5295, -0.3234, 0.0), v3(0.8602, 0.0414, 0.0), v3(1.0000, 0.4483, 0.0), v3(0.8602, 0.8187, 0.0), v3(0.5295, 0.9929, 0.0), v3(0.2031, 0.8896, 0.0), v3(0.0295, 0.6437, 0.0)]
+priv const CORNERS_PYRAMID: [math.Vec3; 5] = [v3(0.0, 1.0, 0.0), v3(-1.0, -1.0, 1.0), v3(1.0, -1.0, 1.0), v3(1.0, -1.0, -1.0), v3(-1.0, -1.0, -1.0)]
+priv const CORNERS_WEDGE: [math.Vec3; 6] = [v3(-1.0, -1.0, 1.0), v3(1.0, -1.0, 1.0), v3(-1.0, 1.0, 1.0), v3(-1.0, -1.0, -1.0), v3(1.0, -1.0, -1.0), v3(-1.0, 1.0, -1.0)]
+priv const CORNERS_ROOF: [math.Vec3; 6] = [v3(-1.0, -1.0, 1.0), v3(1.0, -1.0, 1.0), v3(0.0, 1.0, 1.0), v3(-1.0, -1.0, -1.0), v3(1.0, -1.0, -1.0), v3(0.0, 1.0, -1.0)]
+
+/// How far a shape reaches along a direction, from its middle. `d` is the direction measured in
+/// the shape's own half-sizes, which makes one rule fit every size and turn.
+pub fn hull(shape: u32, d: math.Vec3) -> f32 {
+    let flat = std.f32.hypot(d.x, d.z)
+    match shape {
+        1 => d.length(),
+        2 | 13 => std.f32.abs(d.y) + flat,
+        3 => std.f32.max(d.y, flat - d.y),
+        4 => corner(CORNERS_PYRAMID, d),
+        5 => corner(CORNERS_WEDGE, d),
+        6 => corner(CORNERS_ROOF, d),
+        7 => std.f32.hypot(d.x, d.y) * 0.72 + std.f32.sqrt((d.x * d.x + d.y * d.y) * 0.0784 + d.z * d.z),
+        8 => std.f32.abs(d.y) * 0.5 + std.f32.sqrt(d.x * d.x + d.y * d.y * 0.25 + d.z * d.z),
+        9 => if d.y <= 0.0 { flat - d.y } else { std.f32.sqrt(d.x * d.x + 4.0 * d.y * d.y + d.z * d.z) - d.y },
+        10 => {
+            // A cut gem: a point below, a wide middle and a narrower table.
+            let best = -d.y
+            for i in 0..6 {
+                let a = i.to_f32() * std.f32.TAU / 6.0
+                let r = d.x * std.f32.cos(a) + d.z * std.f32.sin(a)
+                best = std.f32.max(best, std.f32.max(r + d.y * 0.24, r * 0.6 + d.y))
+            }
+            best
+        }
+        11 => {
+            let best: f32 = -1000.0
+            for i in 0..5 {
+                let a = std.f32.PI / 2.0 + i.to_f32() * std.f32.TAU / 5.0
+                best = std.f32.max(best, d.x * std.f32.cos(a) + d.y * std.f32.sin(a))
+            }
+            best + std.f32.abs(d.z)
+        }
+        12 => {
+            corner(CORNERS_HEART, d) + std.f32.abs(d.z)
+        }
+        _ => std.f32.abs(d.x) + std.f32.abs(d.y) + std.f32.abs(d.z),
+    }
+}
+
+priv fn corner(all: [math.Vec3], d: math.Vec3) -> f32 {
+    let best: f32 = -100000.0
+    for c in all { best = std.f32.max(best, c.dot(d)) }
+    best
+}
+
+/// How far a placed shape reaches along a world direction, from its middle.
+pub fn reach(o: Object, w: math.Transform, dir: math.Vec3) -> f32 {
+    if o.cast != 0 { return corner(o.rim, v3(dir.dot(w.x_axis), dir.dot(w.y_axis), dir.dot(w.z_axis))) }
+    hull(o.shape, v3(dir.dot(w.x_axis) * o.size.x, dir.dot(w.y_axis) * o.size.y, dir.dot(w.z_axis) * o.size.z).scale(0.5))
+}
+
+/// The world box round one shape: its true outline, not the corners of the box it was cut from.
+/// Groups and cameras have no size.
+pub fn shape_box(o: Object, w: math.Transform) -> math.Aabb {
+    if o.kind != .Shape || o.hidden { return math.Aabb.EMPTY }
+    let c = w.transform_point3(o.center)
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    math.Aabb {
+        min: c.sub(v3(reach(o, w, x.neg()), reach(o, w, y.neg()), reach(o, w, z.neg()))),
+        max: c.add(v3(reach(o, w, x), reach(o, w, y), reach(o, w, z))),
+    }
+}
+
+/// The gap between two shapes: above 0 they are that far apart, below 0 they overlap by that much.
+/// It looks for the direction that parts them best, so it is exact for boxes and close for the rest.
+pub fn gap_between(a: Object, wa: math.Transform, b: Object, wb: math.Transform) -> f32 {
+    capped_between(a, wa, b, wb, std.f32.INFINITY)
+}
+
+/// The search only increases the estimated separation. A single direction
+/// reaching the current minimum rules out this pair for a closest-gap query.
+priv fn capped_between(a: Object, wa: math.Transform, b: Object, wb: math.Transform, limit: f32) -> f32 {
+    let d = wb.transform_point3(b.center).sub(wa.transform_point3(a.center))
+    let ax: [math.Vec3; 3] = [unit(wa.x_axis), unit(wa.y_axis), unit(wa.z_axis)]
+    let bx: [math.Vec3; 3] = [unit(wb.x_axis), unit(wb.y_axis), unit(wb.z_axis)]
+    let best: f32 = -1.0e9
+    let way = math.Vec3.Y
+    let tries: u32 = 0
+    for i in 0..17 {
+        // The faces of both boxes, every pair of edges, the line between the middles, straight up.
+        let n = if i < 3 { ax[i] } else if i < 6 { bx[i - 3] } else if i < 15 { ax[(i - 6) / 3].cross(bx[(i - 6) % 3]) } else if i == 15 { d } else { math.Vec3.Y }
+        if n.length_sq() < 0.000000000001 { continue }
+        n = unit(n)
+        if n.dot(d) < 0.0 { n = n.neg() }
+        let g = d.dot(n) - reach(a, wa, n) - reach(b, wb, n.neg())
+        if g >= limit { return limit }
+        if g > best { best = g; way = n }
+    }
+    // Walk downhill from the best of those, for round shapes.
+    let step: f32 = 0.35
+    while step > 0.002 && tries < 90 {
+        tries += 1
+        let u = unit(way.cross(if std.f32.abs(way.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X }))
+        let v = way.cross(u)
+        let better = false
+        for k in 0..4 {
+            let n = unit(way.add((if k < 2 { u } else { v }).scale(if k % 2 == 0 { step } else { -step })))
+            let g = d.dot(n) - reach(a, wa, n) - reach(b, wb, n.neg())
+            if g > best + 0.000001 {
+                if g >= limit { return limit }
+                best = g; way = n; better = true; break
+            }
+        }
+        if !better { step *= 0.5 }
+    }
+    best
+}
+
+/// The box of a new or moved object if its pivot were at the world origin.
+priv fn own_box(d: Doc, o: Object, t: f32) -> math.Aabb {
+    if d.index(o.id) is .Some(i) {
+        if o.id != 0 && (d.below(o.id).len() > 0 || t > 0.0 || o.tracks.len() > 0) {
+            let w: Vec<math.Transform> = []
+            d.worlds(t, mut w)
+            let b = d.bounds_at(o.id, w)
+            return math.Aabb { min: b.min.sub(w[i].translation), max: b.max.sub(w[i].translation) }
+        }
+    }
+    let m = Pose { pos: math.Vec3.ZERO, turn: o.turn, scale: o.scale, fov: o.fov }.matrix()
+    let b = shape_box(o, m)
+    if b.is_empty() { math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } } else { b }
+}
+
+/// Reads "on", "left_of" and friends. `None` if the command has none of them.
+priv fn place(d: Doc, v: std.json.Value, o: Object, from: math.Vec3, t: f32) -> Option<math.Vec3> fails { Trouble } {
+    // An ordinary key, edit or add needs neither a pose of the scene nor a shape bound.
+    for word in ["on", "above", "below", "left_of", "right_of", "next_to", "in_front_of", "behind", "gap"] {
+        if v.get_view(word) is .Some(_) { return place_box(d, v, o.id, o.name, o.parent, own_box(d, o, t), from, t)? }
+    }
+    .None
+}
+
+/// The same for anything with the box `me` round its pivot. `id` is 0 for something new.
+priv fn place_box(d: Doc, v: std.json.Value, id: u32, name: str, parent: u32, me: math.Aabb, from: math.Vec3, t: f32) -> Option<math.Vec3> fails { Trouble } {
+    let gap: f32 = 0.0
+    let gapped = false
+    if v.get_view("gap") is .Some(g) { gap = num(g, "gap")?; gapped = true }
+    // Work in the world, then come back into the parent's space.
+    let up = math.Transform.IDENTITY
+    if parent != 0 {
+        let w: Vec<math.Transform> = []
+        d.worlds(t, mut w)
+        if d.index(parent) is .Some(i) { up = w[i] }
+    }
+    let p = up.transform_point3(from)
+    let any = false
+    let side = false
+    // A spot given in numbers is kept; words then only set the height.
+    let exact = v.get_view("pos") is .Some(_) || v.get_view("at") is .Some(_)
+    let mid = me.min.add(me.max).scale(0.5)
+    // With "on" and "left_of" together, the gap is the sideways one.
+    let sideways = false
+    for word in ["left_of", "right_of", "next_to", "in_front_of", "behind"] { if v.get_view(word) is .Some(_) { sideways = true } }
+    for word in ["on", "above", "below", "left_of", "right_of", "next_to", "in_front_of", "behind"] {
+        let .Some(x) = v.get_view(word) else { continue }
+        any = true
+        let b = math.Aabb { min: v3(-1000.0, 0.0, -1000.0), max: v3(1000.0, 0.0, 1000.0) }
+        let floor = (x.as_str() ?? "") == "ground"
+        if !floor {
+            let goal = find(d, x)?
+            if goal == id && id != 0 { fail trouble("\"$name\" can't be placed against itself") }
+            b = d.bounds(goal, t)
+            if b.is_empty() {
+                let w: Vec<math.Transform> = []
+                d.worlds(t, mut w)
+                if d.index(goal) is .Some(i) { b = math.Aabb { min: w[i].translation, max: w[i].translation } }
+            }
+        }
+        let c = b.min.add(b.max).scale(0.5)
+        if word == "on" || word == "above" || word == "below" {
+            // Something already over it just settles straight down; anything else goes to its middle.
+            let here = p.add(mid)
+            let over = id != 0 && here.x > b.min.x && here.x < b.max.x && here.z > b.min.z && here.z < b.max.z
+            if !floor && !side && !over && !exact { p.x = c.x - mid.x; p.z = c.z - mid.z }
+            p.y = if word == "below" { b.min.y - me.max.y - gap } else { b.max.y - me.min.y + (if word == "above" && !gapped { 0.5 } else if sideways { 0.0 } else { gap }) }
+            continue
+        }
+        let g: f32 = if gapped { gap } else { 0.1 }
+        let along_x = word == "left_of" || word == "right_of" || word == "next_to"
+        if along_x {
+            p.x = if word == "left_of" { b.min.x - me.max.x - g } else { b.max.x - me.min.x + g }
+            if !side { p.z = c.z - mid.z }
+        } else {
+            p.z = if word == "behind" { b.min.z - me.max.z - g } else { b.max.z - me.min.z + g }
+            if !side { p.x = c.x - mid.x }
+        }
+        // Beside something means standing on what it stands on, unless "on" said otherwise.
+        if v.get_view("on") is .None && !side { p.y = b.min.y - me.min.y }
+        side = true
+    }
+    if !any { return .None }
+    // Nobody said exactly where, so find a clear spot on the same surface.
+    if id == 0 && !side && !exact && v.get_view("on") is .Some(x) {
+        let top = math.Aabb { min: v3(-1000.0, 0.0, -1000.0), max: v3(1000.0, 0.0, 1000.0) }
+        let base: u32 = 0
+        if (x.as_str() ?? "") != "ground" {
+            base = find(d, x)?
+            top = d.bounds(base, 0.0)
+        }
+        p = clear_spot(d, me, p, top, base)
+    }
+    .Some(up.inverse().transform_point3(p))
+}
+
+/// The nearest place to `p` on a surface where a box touches nothing else, or `p` if it is full.
+priv fn clear_spot(d: Doc, me: math.Aabb, p: math.Vec3, top: math.Aabb, base: u32) -> math.Vec3 {
+    let w: Vec<math.Transform> = []
+    d.worlds(0.0, mut w)
+    let others: Vec<math.Aabb> = []
+    let skip = d.below(base)
+    skip.push(base)
+    for i in 0..d.objects.len() {
+        if base != 0 && skip.contains(d.objects[i].id) { continue }
+        let b = box_of(d, i, w)
+        if !b.is_empty() { others.push(b) }
+    }
+    let size = me.max.sub(me.min)
+    let step = std.f32.max(0.01, std.f32.max(size.x, size.z) * 0.3)
+    let edge = std.f32.min(size.x, size.z) * 0.08
+    for ring in 0..40 {
+        let r = ring.to_f32() * step
+        let spots: u32 = if ring == 0 { 1 } else { 12 }
+        for q in 0..spots {
+            // To the right first, then round.
+            let a = q.to_f32() * std.f32.TAU / 12.0
+            let c = p.add(v3(std.f32.cos(a) * r, 0.0, std.f32.sin(a) * r))
+            let lo = me.min.add(c)
+            let hi = me.max.add(c)
+            if ring > 0 && (lo.x < top.min.x || hi.x > top.max.x || lo.z < top.min.z || hi.z > top.max.z) { continue }
+            let free = true
+            for b in others {
+                if lo.x - edge < b.max.x && hi.x + edge > b.min.x && lo.z - edge < b.max.z && hi.z + edge > b.min.z && lo.y < b.max.y - 0.001 && hi.y > b.min.y + 0.001 { free = false }
+            }
+            if free { return c }
+        }
+    }
+    p
+}
+
+/// The turn that points `o`, sitting at `from` in its parent's space, at a target. Shapes face +z;
+/// cameras look along -z.
+priv fn aim(d: Doc, v: std.json.Value, o: Object, from: math.Vec3, t: f32) -> math.Vec3 fails { Trouble } {
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    let to = if v.is_array() { vec(v, "look_at")? } else {
+        let id = find(d, v)?
+        let b = d.bounds(id, t)
+        // Cameras, lamps and empty groups have a place but no shape.
+        if b.is_empty() { if d.index(id) is .Some(k) { w[k].translation } else { fail missing(id) } } else { b.min.add(b.max).scale(0.5) }
+    }
+    if o.parent != 0 { if d.index(o.parent) is .Some(up) { to = w[up].inverse().transform_point3(to) } }
+    let f = to.sub(from)
+    if o.kind == .Camera { f = f.neg() }
+    let flat = std.f32.hypot(f.x, f.z)
+    v3(-std.f32.atan2(f.y, flat) / RAD, std.f32.atan2(f.x, f.z) / RAD, 0.0)
+}

@@ -1,0 +1,329 @@
+/// Preserve texture detail and silhouettes by filtering only low-frequency
+/// light transport. Never blur the image to synthesize camera or prop motion.
+namespace photo
+
+/// Shared intersection and scattering inputs. The CPU consumes these on the
+/// stack. The Vulkan route compacts secondary rays from a bounded block.
+priv struct Contact {
+    face:u32=0xffffffff
+    z:f32=1000.0
+    geom:math.Vec3=math.Vec3.ZERO
+    finish:Finish=Finish { base:math.Vec3.ZERO,normal:math.Vec3.ZERO,rough:0.0,metal:0.0 }
+    water:bool=false
+    u:f32=0.0
+    v:f32=0.0
+    phase:f32=0.0
+    bounce:math.Vec3=math.Vec3.ZERO
+}
+
+@derive(Copy)
+priv struct TraceHit {
+    face:u32=0xffffffff
+    hit:[f32;6]=[0.0;6]
+    supplied:bool=false
+}
+
+@inline
+priv fn camera_contact(w:World,x:Exposure,eye:math.Vec3,d:math.Vec3,focal:f32,k:u32,count:u32,mut rng:u32,face:u32,hit:[f32;6]) -> Contact {
+    let angle=6.2831853*frac01(rand(mut rng)+k.to_f32()*0.618033989)
+    let rad=std.f32.sqrt(frac01(rand(mut rng)+(k.to_f32()+0.5)/count.to_f32()))
+    let (si,cs)=std.f32.sin_cos(angle)
+    let q=Contact { face,u:rad*cs,v:rad*si }
+    if face!=0xffffffff {
+        let obj=w.tri.owner[face]
+        let (geom,smooth)=hit_normal(w,face,hit,d)
+        q.z=hit[0]
+        q.geom=geom
+        q.water=obj.to_u64()==x.water.id && geom.y>0.94 && d.y < -0.0001
+        let s=w.mats[obj].surface
+        s.normal=smooth
+        if !q.water {
+            let point=eye.add(d.scale(q.z))
+            let m=w.mats[obj]
+            if m.pattern.kind!=.Plain { s=shade_texture(w.bank,m.pattern,point,s) }
+            if w.coats[obj].kind!=.Bare { s=patinate(w.coats[obj],point,s,d,q.z/focal) }
+            if s.normal.dot(d)>= -0.0001 { s.normal=smooth }
+            if m.ior<=1.0 {
+                let a=6.2831853*frac01(rand(mut rng)+k.to_f32()*0.38196601)
+                let radius=std.f32.sqrt(frac01(rand(mut rng)+(k.to_f32()+0.5)/count.to_f32()))
+                if x.options.ao>0.0 || x.options.bounce>0.0 {
+                    let (sn,ct)=std.f32.sin_cos(a)
+                    let u=radius*ct
+                    let v=radius*sn
+                    let frame=disk_frame(s.normal)
+                    q.bounce=frame.x.scale(u).add(frame.y.scale(v)).add(s.normal.scale(std.f32.sqrt(sat01(1.0-u*u-v*v))))
+                }
+            }
+        }
+        q.finish=s
+    }
+    q.phase=frac01(rand(mut rng)+(k.to_f32()+0.5)/count.to_f32())
+    move q
+}
+
+priv fn camera_sample(w:World,x:Exposure,trail_:Trail,eye:math.Vec3,d:math.Vec3,focal:f32,k:u32,count:u32,mut rng:u32) -> Plate needs { Rays } {
+    let hit:[f32;6]=[0.0;6]
+    let face=world_hit(w,eye,d,mut hit)
+    let q=camera_contact(w,x,eye,d,focal,k,count,mut rng,face,hit)
+    shade_contact(w,x,trail_,eye,d,focal,q,TraceHit {},0)
+}
+
+priv fn shade_contact(w:World,x:Exposure,trail_:Trail,eye:math.Vec3,d:math.Vec3,focal:f32,contact:Contact,second:TraceHit,sun:u32) -> Plate needs { Rays } {
+    let p=Plate {}
+    let face=contact.face
+    let u=contact.u
+    let v=contact.v
+    p.z=contact.z
+    if face==0xffffffff {
+        p.lit=firmament(w,x.options,d)
+        p.albedo=math.Vec3.ONE
+    } else {
+        let z=contact.z
+        let geom=contact.geom
+        let point=eye.add(d.scale(z))
+        let obj=w.tri.owner[face]
+        p.touched=material_bit(obj)
+        let m=w.mats[obj]
+        let org=point.add(geom.scale(0.00055))
+        let s=contact.finish
+        let n=s.normal
+        p.n=n
+        if contact.water {
+            p.albedo=x.water.color
+            p.lit=sea_radiance(w,x,point,d,z/focal,trail_,u,v,mut p.touched)
+        } else {
+            p.albedo=s.base
+            let cos=sat01(-n.dot(d))
+            let l=lighting(w,x.options,point,org,s,d,u,v,true,sun)
+            if x.beam.energy>0.0 {
+                let (light,dir,ap)=spot_light(w,x.beam,org,u,v,n)
+                if ap>0.0 && n.dot(dir)>0.0 {
+                    let bsdf=ggx_lobe(s,n,d.neg(),ap)
+                    l=l.add(direct(bsdf,dir).mul(light))
+                }
+            }
+            let direct_color=s.base.scale(x.options.emit*m.emission)
+            let reflection=d.add(n.scale(2.0*cos))
+            let env=w.sky.under.lerp(firmament(w,x.options,reflection),std.f32.smoothstep(-0.3,0.3,reflection.y))
+            let gloss=1.0-s.rough
+            let f=studio.v3(0.04,0.04,0.04).lerp(s.base,s.metal)
+            let fr=fresnel(f,cos).lerp(f,1.0-gloss*gloss)
+            let weight=x.options.reflection*std.f32.smoothstep(0.36,0.88,gloss)
+            let spec=env
+            if weight>0.012 && (s.metal>0.05 || cos<0.86 || s.rough<0.32) && reflection.dot(geom)>0.0 {
+                let disk=disk_frame(reflection)
+                let r=studio.unit(reflection.add(disk.x.scale(u*s.rough*s.rough*0.36)).add(disk.y.scale(v*s.rough*s.rough*0.36)))
+                spec=spec.lerp(reflected(w,x.options,org,r,u,v,mut p.touched),weight)
+            }
+            let edge=1.0-cos
+            p.lit=direct_color.add(l).add(spec.mul(fr).scale(1.0-s.rough*0.7))
+            p.lit=p.lit.add(s.base.mul(w.sky.low).scale(x.options.rim*edge*edge*edge))
+            if m.ior>1.0 {
+                let (through,ok)=interface_ray(d,n,1.0/m.ior,1.0)
+                if ok {
+                    let inside=point.sub(geom.scale(0.00042))
+                    let layer=glass_exit(w,x.options,inside,through,obj,u,v,mut p.touched)
+                    let r0=(m.ior-1.0)/(m.ior+1.0)
+                    let f0=r0*r0
+                    let f=f0+(1.0-f0)*edge*edge*edge*edge*edge
+                    p.lit=direct_color.add(l.scale(0.035)).add(layer.lerp(spec,f))
+                }
+            } else {
+                p.tint=s.base.scale((1.0-s.metal)*x.options.floor)
+                if x.options.ao>0.0 || x.options.bounce>0.0 {
+                    p.fill=indirect(w,x.options,org,n,contact.bounce,second,mut p.touched)
+                } else { p.fill=diffuse_sky(w,n) }
+            }
+        }
+        let depth=z
+        if x.veil.density>0.0 {
+            let length=inside_box(x.veil,eye,d,z)
+            let pass=std.f32.exp(-length*x.veil.density)
+            p.lit=x.veil.tint.lerp(p.lit,pass)
+            p.tint=p.tint.scale(pass)
+            depth=z-length
+        }
+        let through=transmission(x.options,depth)
+        p.lit=airlight(w,x.options,d).lerp(p.lit,through)
+        p.tint=p.tint.scale(through)
+    }
+    let phase=contact.phase
+    p.fog=shafts(w,x.options,eye,d,p.z,phase)
+    if x.beam.energy>0.0 && x.beam.volume>0.0 {
+        p.fog=p.fog.add(spot_fog(w,x.beam,eye,d,p.z,u,v,phase))
+    }
+    if x.signal.power>0.0 { p.lit=p.lit.add(scattering(x.signal,eye,d,p.z)) }
+    p
+}
+
+/// Use preceding samples to budget the *next* shutter interval. Even a
+/// converged pixel must see every instant. Integrating each interval with
+/// equal weight avoids pulling moving silhouettes toward noisier samples.
+@inline
+priv fn temporal_budget(p:Plate,noise:f32,n:u32) -> u32 {
+    if n<2 || p.rays<5 || noise<=0.0 { return n }
+    let limit=noise*noise*(p.rays-1).to_f32()
+    if p.variance<limit*0.40 { return 1 }
+    if p.variance<limit*1.4 { return (n+1)/2 }
+    n
+}
+
+/// Both backends accumulate samples in pixel and shutter order.
+@inline
+priv fn integrate(mut px:Plate,sample:Plate,c:Film,dir:math.Vec3,scale:f32,measure:bool,pilot:bool,slice:u32,total:u32,first:u32,k:u32,lens_filter:f32) {
+    if lens_filter>0.0 && c.aperture>0.0 {
+        px.coc+=scale*blur_weight(c,sample.z,dir)
+    }
+    if pilot && !px.edge {
+        let weight=slice.to_f32()/total.to_f32()+(k-first).to_f32()*scale
+        px.edge=crosses_detail(px,sample,weight)
+    }
+    px.touched=px.touched|sample.touched
+    px.rays+=1
+    if measure {
+        let radiance=sample.lit.add(sample.tint.mul(sample.fill))
+        let e=film_luma(radiance.x,radiance.y,radiance.z)
+        let signal=std.f32.sqrt(sat01(e/(0.52+e)))
+        let delta=signal-px.mean
+        px.mean+=delta/px.rays.to_f32()
+        px.variance+=delta*(signal-px.mean)
+    }
+    px.albedo=px.albedo.add(sample.albedo.scale(scale))
+    px.lit=px.lit.add(sample.lit.scale(scale))
+    px.tint=px.tint.add(sample.tint.scale(scale))
+    px.fill=px.fill.add(sample.fill.scale(scale))
+    px.fog=px.fog.add(sample.fog.scale(scale))
+    px.n=px.n.add(sample.n.scale(scale))
+    px.z+=scale*sample.z
+}
+
+priv fn expose_layer(w:World,x:Exposure,wake:Trail,c:Film,slice:u32,total:u32,mut plate:Vec<Plate>,edge_budget:bool,skip:[u8]) needs { Rays,std.tasks.Tasks } {
+    let first=c.samples*slice/total
+    let last=c.samples*(slice+1)/total
+    let per=last-first
+    // No later interval can use a variance estimate after the last slice
+    // or at exactly one sample per slice.
+    let measure=c.noise>0.0 && slice+1<total && c.samples>total
+    let pilot=edge_budget && measure && last<=4
+    std.tasks.par_for_chunks_mut(mut plate.view_of_mut(),128,|tile:u64,mut chunk:[Plate]| -> () {
+        for j in 0..chunk.len() {
+            let i=(tile*128+j).to_u32()
+            if skip.len()>0 && skip[i]!=0 { continue }
+            let px=chunk[j]
+            let basis=i.wrapping_mul(0x85ebca6bu32)^0x243fa88u32
+            let budget=if edge_budget { guided_budget(px,c.noise,per) } else { temporal_budget(px,c.noise,per) }
+            let scale=1.0/(budget*total).to_f32()
+            for k in first..first+budget {
+                let seed=basis
+                let (at,dir)=film_ray(c,i,k,mut seed)
+                let sample=camera_sample(w,x,wake,at,dir,c.view.focal,k,c.samples,mut seed)
+                integrate(mut px,sample,c,dir,scale,measure,pilot,slice,total,first,k,x.options.aperture_filter)
+            }
+            chunk[j]=px
+        }
+    })
+}
+
+@derive(Copy)
+priv struct Indirect {
+    fill:math.Vec3=math.Vec3.ZERO
+    fog:math.Vec3=math.Vec3.ZERO
+}
+
+/// Dilated bilateral filter in linear light. Ignore discontinuities in depth
+/// and orientation. Much looser weights are suitable for light in the air.
+priv fn soften(src:Vec<Indirect>,mut dst:Vec<Indirect>,plate:Vec<Plate>,w:u64,h:u64,step:u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut dst.view_of_mut(),256,|tile:u64,mut chunk:[Indirect]| -> () {
+        for j in 0..chunk.len() {
+            let i=tile*256+j
+            let x=i%w; let y=i/w
+            let here=plate[i]
+            let illum=src[i].fill.scale(4.0)
+            let fog=src[i].fog.scale(4.0)
+            let sum=4.0
+            let air=4.0
+            for a in 0..3u64 {
+                if y+a*step<step || y+a*step>=h+step { continue }
+                for b in 0..3u64 {
+                    if x+b*step<step || x+b*step>=w+step || (a==1 && b==1) { continue }
+                    let t=(y+a*step-step)*w+(x+b*step-step)
+                    let other=plate[t]
+                    let d=(other.z-here.z)*32.0/(0.002+here.z*std.f32.sqrt(step.to_f32()))
+                    let k=if a==1 || b==1 { 2.0 } else { 1.0 }
+                    let r=k/(1.0+d*d*0.065)
+                    fog=fog.add(src[t].fog.scale(r));air+=r
+                    let diff=here.n.sub(other.n)
+                    let nl=diff.length_sq()*18.0
+                    let edge=d*d+nl+here.tint.sub(other.tint).length_sq()*3.0
+                    let m=k/(1.0+edge*edge)
+                    illum=illum.add(src[t].fill.scale(m));sum+=m
+                }
+            }
+            chunk[j]=Indirect { fill:illum.scale(1.0/sum), fog:fog.scale(1.0/air) }
+        }
+    })
+}
+
+/// A fully sharp plate can skip both lens passes. Use each pixel's sampled
+/// blur because the aperture may vary over the exposure.
+priv fn has_defocus(plate:Vec<Plate>,strength:f32) -> bool {
+    if strength>0.0 {
+        for p in plate { if p.coc>0.0 { return true } }
+    }
+    false
+}
+
+priv fn resolve_plate(plate:Vec<Plate>,c:Film,o:Optics) -> Vec<f32> needs { std.tasks.Tasks,Denoise } {
+    let w=c.width.to_u64()
+    let h=c.height.to_u64()
+    let src:Vec<Indirect> = []
+    if o.blur>0.0 {
+        src=Vec.with_capacity(plate.len())
+        for a in plate { src.push(Indirect { fill:a.fill,fog:a.fog }) }
+        let scratch=Vec.filled(plate.len(),Indirect {})
+        soften(src,mut scratch,plate,w,h,1)
+        soften(scratch,mut src,plate,w,h,2)
+        soften(src,mut scratch,plate,w,h,4)
+        soften(scratch,mut src,plate,w,h,8)
+    }
+    let rgb=Vec.filled(w*h*3,0.0f32)
+    std.tasks.par_for_chunks_mut(mut rgb.view_of_mut(),768,|tile:u64,mut chunk:[f32]| -> () {
+        for j in 0..chunk.len()/3 {
+            let i=tile*256+j
+            let p=plate[i]
+            let light=if o.blur>0.0 { src[i] } else { Indirect { fill:p.fill,fog:p.fog } }
+            let fill=p.fill.lerp(light.fill,o.blur)
+            let value=p.lit.add(fill.mul(p.tint)).add(light.fog)
+            let x=(i%w).to_f32()/w.to_f32()-0.5
+            let y=(i/w).to_f32()/h.to_f32()-0.5
+            let vig=1.0-o.vignette*(x*x+y*y)
+            let lum=std.f32.max(0.0,film_luma(value.x,value.y,value.z))
+            let adapt=o.shade.lerp(o.white,std.f32.smoothstep(0.025,0.64,lum))
+            let chroma=math.Vec3.ONE.scale(lum).lerp(value,o.saturation)
+            let k=std.f32.clamp(std.f32.pow(std.f32.max(lum,0.003)*5.55555,o.contrast-1.0),0.36,2.0)
+            let color=chroma.mul(adapt).scale(vig*k)
+            chunk[3*j]=color.x;chunk[3*j+1]=color.y;chunk[3*j+2]=color.z
+        }
+    })
+    if o.clean>0.0 {
+        let albedo:Vec<f32> = Vec.with_capacity(rgb.len())
+        let normals:Vec<f32> = Vec.with_capacity(rgb.len())
+        for p in plate {
+            pack(mut albedo,p.albedo)
+            pack(mut normals,p.n)
+        }
+        let clean=clean_rgb(c.width,c.height,rgb.clone(),albedo,normals,true)
+        for i in 0..rgb.len() { rgb[i]=std.f32.lerp(rgb[i],clean[i],o.clean) }
+    }
+    if has_defocus(plate,o.aperture_filter) {
+        let temp=Vec.filled(rgb.len(),0.0f32)
+        gather_axis(plate,rgb,mut temp,w,h,true,o.aperture_filter)
+        gather_axis(plate,temp,mut rgb,w,h,false,o.aperture_filter)
+    }
+    if o.lens>0.0 {
+        let bloom=rgb.clone()
+        lens_blur(mut bloom,w,h,h.to_f32()*0.0035)
+        for i in 0..rgb.len() { rgb[i]=std.f32.lerp(rgb[i],bloom[i],std.f32.min(0.15,o.lens)) }
+    }
+    move rgb
+}

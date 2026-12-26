@@ -1,0 +1,261 @@
+/// Surface waves in SI units with deep-water dispersion. The analytic
+/// gradient is filtered by footprint so distant facets cannot twinkle.
+namespace photo
+
+@derive(Copy)
+priv struct Ocean {
+    id: u64
+    level: f32
+    at: math.Vec3
+    phase: f32
+    rotors: [math.Vec3;2]
+    pair: bool
+    swell: f32
+    chop: f32
+    color: math.Vec3
+    spray: f32
+    clarity: f32
+    shore:f32
+    mirror: f32
+    lamp: f32
+    origin: math.Vec3
+}
+
+priv fn ocean(d:studio.Doc,trans:Vec<math.Transform>,v:std.json.Value,t:f32) -> Ocean {
+    let emitter = if index_by_name(d,word(v,"wakeTarget")) is .Some(i) { trans[i].translation } else { studio.v3(0.0,1000.0,0.0) }
+    let pool = index_by_name(d,word(v,"waterObject")) ?? d.objects.len()
+    let anchor = if pool<d.objects.len() { trans[pool].translation } else { math.Vec3.ZERO }
+    let color_a=if v.get_view("depthColor") is .Some(c) { color(c,0x067884) } else { studio.linear(0x067884) }
+    let color_b=if v.get_view("depthTo") is .Some(c) { color(c,0x067884) } else { color_a }
+    let fans=[emitter;2]
+    let pair=false
+    if index_by_name(d,word(v,"washLeft")) is .Some(a) {
+        if index_by_name(d,word(v,"washRight")) is .Some(b) {
+            fans[0]=trans[a].translation
+            fans[1]=trans[b].translation
+            pair=true
+        }
+    }
+    Ocean {
+        phase:number(v,"waveTime",0.0), rotors:fans, pair,
+        id: pool, level: number(v,"waterY",0.0), at: emitter,
+        swell:std.f32.clamp(dial(v,"swell",t,0.4),0.0,3.0),
+        chop:std.f32.clamp(dial(v,"chop",t,0.56),0.0,3.0),
+        color:color_a.lerp(color_b,sat01(dial(v,"lightMix",t,1.0))),
+        spray:std.f32.clamp(dial(v,"wash",t,1.0),0.0,4.0),
+        shore:std.f32.clamp(dial(v,"shore",t,0.0),0.0,2.0),
+        clarity:std.f32.clamp(number(v,"clarity",0.8),0.0,20.0),
+        mirror:std.f32.clamp(dial(v,"reflectance",t,0.14),0.02,0.94),
+        lamp:std.f32.clamp(dial(v,"glints",t,0.5),0.0,2.0),
+        origin:studio.v3(number(v,"waveX",anchor.x),0.0,number(v,"waveZ",anchor.z))
+    }
+}
+
+@derive(Copy)
+priv struct Trail {
+    path: [math.Vec3; 12]
+    count: u64
+}
+
+/// A decaying history of the actual passing object. Resample from the
+/// document, so rendering a range out of order gives the same wake.
+priv fn trail(d:studio.Doc,v:std.json.Value,t:f32) -> Trail {
+    let s = Trail { path:[math.Vec3.ZERO;12], count:0 }
+    let i = index_by_name(d,word(v,"wakeTarget")) ?? return s
+    let w:Vec<math.Transform> = []
+    let y = number(v,"waterY",0.0)
+    for j in 0..12u64 {
+        let a = t-0.132*j.to_f32()
+        if a < 0.0 { break }
+        d.worlds(a,mut w)
+        let p = w[i].translation
+        s.path[j] = p.sub(math.Vec3.Y.scale(y))
+        if p.y-y<3.6 { s.count = j+1 }
+    }
+    s
+}
+
+@derive(Copy)
+priv struct WaterPoint {
+    h:f32=0.0
+    dx:f32=0.0
+    dz:f32=0.0
+    foam:f32=0.0
+}
+
+/// One height component plus the partial derivatives. Suppress wavelengths
+/// shorter than the footprint along the viewing direction.
+@inline
+priv fn crest(mut b:WaterPoint,x:f32,z:f32,t:f32,span:f32,kx:f32,kz:f32,w:f32,a:f32) {
+    let r = (kx*kx+kz*kz)*span*span
+    if r>10.0 { return }
+    let (s,c)=std.f32.sin_cos(x*kx+z*kz-t*w)
+    let amp=a*(1.0-std.f32.smoothstep(0.3,10.0,r))
+    b.h+=s*amp
+    b.dx+=c*kx*amp
+    b.dz+=c*kz*amp
+}
+
+priv fn water_form(o:Ocean,p:math.Vec3,clock:f32,span:f32,wake:Trail) -> WaterPoint {
+    let x = p.x-o.origin.x
+    let z = p.z-o.origin.z
+    let b = WaterPoint {}
+    crest(mut b,x,z,clock,span,0.64,1.34,3.817,0.052*o.swell)
+    crest(mut b,x,z,clock,span,-1.57,0.51,4.024,0.032*o.swell)
+    crest(mut b,x,z,clock,span,0.81,-2.77,5.32,0.020*o.swell)
+    let phase = 0.32*mottling(0.52*x+clock*0.19,0.53*z)
+    let local = o.chop
+    if wake.count > 0 {
+        for i in 0..(if o.pair { 2u64 } else { 1u64 }) {
+            let at=o.rotors[i]
+            let dx = p.x-at.x
+            let dz = p.z-at.z
+            let height = std.f32.max(0.0,at.y-o.level)
+            let range = dx*dx+dz*dz
+            if range<15.0 && height<4.0 {
+                let width=(if o.pair { 0.44 } else { 1.65 }) + height*0.49
+                let wash = std.f32.exp(-range/width-0.74*height)*o.spray
+                local+=wash*2.3
+                let r = std.f32.sqrt(range+0.002)
+                let (s,c) = std.f32.sin_cos(14.0*r+phase*2.0-clock*15.0)
+                b.h+=wash*(s*0.023-0.041)
+                b.dx+=wash*c*dx/r*0.29
+                b.dz+=wash*c*dz/r*0.29
+                b.foam+=wash*(0.3+0.19*s)
+            }
+        }
+        for j in 1..wake.count {
+            let a = wake.path[j-1]
+            let e = wake.path[j]
+            if a.y>2.3 && e.y>2.3 { continue }
+            let u = e.x-a.x
+            let v = e.z-a.z
+            let k = sat01(((p.x-a.x)*u+(p.z-a.z)*v)/(u*u+v*v+0.00001))
+            let yy = std.f32.lerp(a.y,e.y,k)
+            let trail_age = j.to_f32()-1.0+k
+            let vx = p.x-a.x-k*u
+            let vz = p.z-a.z-k*v
+            let dist = std.f32.sqrt(vx*vx+vz*vz+0.0001)
+            let radius = 0.29+0.20*trail_age
+            let diff = dist-radius+phase*0.37
+            if std.f32.abs(diff)>1.3 { continue }
+            let wake_gain = o.spray*std.f32.exp(-0.19*trail_age-2.0*std.f32.max(0.0,yy-0.68)-4.1*diff*diff)
+            let (s,c) = std.f32.sin_cos(10.0*diff)
+            b.h+=0.021*s*wake_gain
+            b.dx+=0.16*c*vx/dist*wake_gain
+            b.dz+=0.16*c*vz/dist*wake_gain
+            b.foam = std.f32.max(b.foam,wake_gain*(0.47+0.57*c))
+            local = std.f32.max(local,2.0*wake_gain)
+        }
+    }
+    let px = x+phase
+    let pz = z+phase*0.36
+    crest(mut b,px,pz,clock,span,4.28,2.78,7.07,0.013*local)
+    crest(mut b,px,pz,clock,span,-3.15,6.73,8.54,0.008*local)
+    crest(mut b,px,pz,clock,span,3.85,11.62,10.96,0.0042*local)
+    crest(mut b,px,pz,clock,span,11.8,-8.79,12.02,0.0029*local)
+    crest(mut b,px,pz,clock,span,23.9,18.7,17.25,0.00135*local)
+    crest(mut b,px,pz,clock,span,-21.4,46.0,22.30,0.00065*local)
+    crest(mut b,px,pz,clock,span,57.3,-18.8,24.3,0.00035*local)
+    if b.foam>0.001 {
+        let cells = mottling(px*8.0,pz*7.0-clock)*0.34+mottling(px*28.0+clock,pz*34.0)*0.18
+        b.foam=std.f32.smoothstep(0.04,0.81,b.foam*(0.87+cells*1.85))
+    }
+    b
+}
+
+@derive(Copy)
+priv struct FloatPoint {
+    at:math.Vec3
+    radius:f32
+}
+
+/// Bind wave fronts to the centres of buoys or moorings. The shape scale
+/// changes the wave radius. A hull above or below the surface goes quiet.
+priv fn float_points(d:studio.Doc,ws:Vec<math.Transform>,v:std.json.Value) -> Vec<FloatPoint> {
+    let out:Vec<FloatPoint> = []
+    if v.get_view("buoys") is .Some(xs) {
+        for i in 0..std.num.min(16u64,xs.len()) {
+            let key=xs.at_view(i) ?? continue
+            let at=index_by_name(d,key.as_str() ?? continue) ?? continue
+            let m=ws[at]
+            out.push(FloatPoint { at:m.translation,radius:0.97*m.x_axis.length() })
+        }
+    }
+    move out
+}
+
+priv fn float_ripple(mut b:WaterPoint,at:FloatPoint,p:math.Vec3,level:f32,clock:f32,span:f32) {
+    let dx=p.x-at.at.x
+    let dz=p.z-at.at.z
+    let len2=dx*dx+dz*dz
+    let r=at.radius
+    if r<0.005 || len2>18.0*r*r || std.f32.abs(level-at.at.y)>r { return }
+    let dist=std.f32.sqrt(len2+0.00001)
+    let jitter=mottling(dx*6.1+clock,dz*6.4)*0.046
+    let x=std.f32.max(0.0,dist-r+jitter)
+    let k=std.f32.max(0.0,1.0-std.f32.abs(level-at.at.y)/r)
+    let w=std.f32.exp(-1.96*x/r)*k*(1.0-std.f32.smoothstep(0.045,0.32,span))
+    let (s,c)=std.f32.sin_cos(x*15.3-clock*10.9+at.at.y*5.0)
+    b.h+=w*0.014*s
+    b.dx+=w*0.16*c*dx/dist
+    b.dz+=w*0.16*c*dz/dist
+    b.foam=std.f32.max(b.foam,w*(0.39+0.32*s))
+}
+
+/// Ray transmission uses the actual interfaces to find submerged geometry.
+/// The proxy box's underside is never a visible seabed.
+priv fn under_surface(w:World,o:Ocean,p:math.Vec3,n:math.Vec3,d:math.Vec3,clock:f32,mut b:WaterPoint,mut touched:u64) -> math.Vec3 needs { Rays } {
+    if o.clarity <= 0.0 { return o.color }
+    let (r,through) = interface_ray(d,n,1.0/1.333,1.0)
+    if !through { return o.color }
+    let hit:[f32;6]=[0.0;6]
+    let org = studio.v3(p.x,o.level-0.004,p.z)
+    let face = world_hit(w,org,r,mut hit)
+    if face == 0xffffffff { return o.color }
+    let obj=w.tri.owner[face]
+    if obj.to_u64() == o.id { return o.color }
+    touched=touched|material_bit(obj)
+    let back = w.mats[obj]
+    let depth = hit[0]/o.clarity
+    if o.shore>0.0 && depth<0.85 {
+        let sh=std.f32.max(0.0,depth+b.h*0.34)
+        let cloud=mottling(p.x*2.18,p.z*1.91+clock*0.49)
+        let detail=mottling(p.x*13.1+clock*0.91,p.z*16.1-clock*0.53)
+        let wave=std.f32.sin(27.0*sh+clock*2.5+cloud*2.8)
+        let comb=std.f32.smoothstep(0.2,1.13,0.76*wave+0.51*cloud+0.55*detail)
+        let soft=1.0-std.f32.smoothstep(0.06,0.48,sh)
+        b.foam=std.f32.max(b.foam,sat01(soft*o.shore*(0.13+0.82*comb)))
+    }
+    let filter = studio.v3(std.f32.exp(-4.31*depth),std.f32.exp(-1.63*depth),std.f32.exp(-1.01*depth))
+    o.color.add(back.surface.base.scale(0.58+back.emission).sub(o.color).mul(filter))
+}
+
+priv fn sea_radiance(w:World,x:Exposure,p:math.Vec3,d:math.Vec3,span:f32,wake:Trail,u:f32,v:f32,mut touched:u64) -> math.Vec3 needs { Rays } {
+    let pool = x.water
+    let footprint = span/std.f32.max(0.14,-d.y)
+    let b = water_form(pool,p,x.seconds+pool.phase,footprint,wake)
+    for float_ in x.floats { float_ripple(mut b,float_,p,pool.level,x.seconds+pool.phase,footprint) }
+    let n = studio.unit(studio.v3(-b.dx,1.0,-b.dz))
+    let c = sat01(-n.dot(d))
+    let r = d.add(n.scale(2.0*c))
+    r.y = std.f32.max(0.006,r.y)
+    let h = std.f32.clamp(b.h*0.5,-0.1,0.1)
+    let q = p.add(d.scale(-h/std.f32.max(-d.y,0.12)))
+    let org = studio.v3(q.x,std.f32.max(pool.level+0.002,p.y+0.001),q.z)
+    let basis=w.solar
+    let delta=basis.x.scale(u).add(basis.y.scale(v))
+    let sun=studio.unit(w.sky.to.add(delta.scale(x.options.sun_radius)))
+    let visible = w.sun>0.0 && Rays.blocked(w.id,org.x,org.y,org.z,sun.x,sun.y,sun.z,650.0)==0
+    let lamp = if visible { x.options.sunlight*w.sun } else { 0.0 }
+    let water = under_surface(w,pool,org,n,d,x.seconds+pool.phase,mut b,mut touched)
+    let base = water.mul(w.sky.low.scale(0.24*x.options.sky_gain).add(w.sky.sun.scale(0.16*lamp)).add(studio.v3(0.18,0.22,0.32)))
+    let highlight = std.f32.max(0.0,r.dot(w.sky.to))
+    let lit = w.sky.sun.scale(std.f32.exp(570.0*(highlight-1.0))*pool.lamp*lamp)
+    let a = 1.0-c
+    let f = pool.mirror+(0.94-pool.mirror)*a*a*a*a*a
+    let sky = reflected(w,x.options,org,studio.unit(r),u,v,mut touched)
+    let mix = base.lerp(sky,f).add(lit)
+    let foam = w.sky.low.scale(0.46).add(w.sky.sun.scale(0.23*lamp)).add(studio.v3(0.14,0.25,0.32))
+    limit(mix.lerp(foam,b.foam),x.options.spec_limit)
+}

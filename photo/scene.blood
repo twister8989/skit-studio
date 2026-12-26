@@ -1,0 +1,170 @@
+namespace photo
+
+priv shareable extern service Rays {
+    fn vk_open(software:u32) -> u64 = "skit_rtc_vk_open"
+    fn vk_close(id:u64) = "skit_rtc_vk_close"
+    fn vk_frame(id:u64) = "skit_rtc_vk_frame"
+    fn vk_identity(id:u64) -> u64 = "skit_rtc_vk_identity"
+    fn vk_scene(id:u64,xyz:[f32],ix:[u32]) -> i32 = "skit_rtc_vk_scene"
+    fn vk_trace(id:u64,rays:[f32],mut hits:[f32],any:u32) -> i32 = "skit_rtc_vk_trace"
+    fn open(xyz: [f32], tri: [u32]) -> u64 = "skit_rtc_open"
+    fn stage() -> u64 = "skit_rtc_stage"
+    fn prototype(stage:u64, xyz:[f32], tri:[u32]) -> u64 = "skit_rtc_prototype"
+    fn attach(stage:u64, child:u64, slot:u32, offset:u32, xf:[f32]) -> i32 = "skit_rtc_attach"
+    fn shift(stage:u64, slot:u32, xf:[f32]) -> i32 = "skit_rtc_shift"
+    fn seal(stage:u64) -> i32 = "skit_rtc_seal"
+    fn animated(xyz: [f32], tri: [u32]) -> u64 = "skit_rtc_animated"
+    fn refit(id: u64, xyz: [f32]) -> i32 = "skit_rtc_refit"
+    fn close(id: u64) = "skit_rtc_close"
+    fn guide_open() -> u64 = "skit_rtc_guide_open"
+    fn guide_fit(id: u64, samples: [f32]) -> i32 = "skit_rtc_guide_fit"
+    fn guide_query(id: u64, mut query: [f32]) -> i32 = "skit_rtc_guide_query"
+    fn guide_close(id: u64) = "skit_rtc_guide_close"
+    fn hit(id: u64, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32, mut out: [f32]) -> u32 = "skit_rtc_hit"
+    fn shadow(id: u64, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32, end: f32, mut out: [f32]) -> u32 = "skit_rtc_shadow"
+    fn blocked(id: u64, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32, end: f32) -> i32 = "skit_rtc_blocked"
+}
+
+@derive(Copy)
+priv struct Part { object: u64, mesh: u64, start: u64 }
+
+priv struct Triangles {
+    p: Vec<f32> = []
+    normal: Vec<math.Vec3> = []
+    ix: Vec<u32> = []
+    owner: Vec<u32> = []
+    // A session is bound to an immutable document. Retain the spans and
+    // topology even when a seek requires a new acceleration structure.
+    parts: Vec<Part> = []
+    basis: Vec<NormalBasis> = []
+    prototypes: u64 = 0
+    use_flat: bool = false
+    upload: bool = true
+    begin_frame: bool = true
+    refitted: bool = false
+    work: studio.Work = studio.Work { done:[], up:[], held:[], moved:[] }
+}
+
+priv fn append_geometry(mut tri: Triangles, m: studio.Mesh, t: math.Transform, span: math.Vec3, center: math.Vec3, id: u32) {
+    let nx = t.y_axis.cross(t.z_axis)
+    let ny = t.z_axis.cross(t.x_axis)
+    let nz = t.x_axis.cross(t.y_axis)
+    let off = tri.normal.len().to_u32()
+    for j in 0..m.p.len() {
+        if tri.basis.len() == 0 {
+            let pos = t.transform_point3(m.p[j].mul(span).add(center))
+            tri.p.push(pos.x)
+            tri.p.push(pos.y)
+            tri.p.push(pos.z)
+        }
+        let n = m.n[j]
+        tri.normal.push(studio.unit(nx.scale(n.x / span.x).add(ny.scale(n.y / span.y)).add(nz.scale(n.z / span.z))))
+    }
+    for j in 0..m.ix.len() {
+        tri.ix.push(off + m.ix[j])
+        if j % 3 == 0 { tri.owner.push(id) }
+    }
+}
+
+priv fn geometry(d: studio.Doc, w: Vec<math.Transform>) -> Triangles {
+    let meshes = studio.Meshes.new()
+    meshes.ready(d)
+    collect_triangles(d,w,meshes)
+}
+
+priv fn collect_triangles(d: studio.Doc, w: Vec<math.Transform>, meshes: studio.Meshes) -> Triangles {
+    let tri = Triangles {}
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.kind != .Shape || studio.hidden(d, i) { continue }
+        let slot = meshes.of(o)
+        tri.parts.push(Part { object:i, mesh:slot, start:tri.normal.len() })
+        if o.skin.len() > 0 {
+            append_geometry(mut tri,meshes.posed(d, i, w), math.Transform.IDENTITY, math.Vec3.ONE, math.Vec3.ZERO, i.to_u32())
+        } else {
+            append_geometry(mut tri,meshes.all[slot], w[i], o.span(), o.center, i.to_u32())
+        }
+    }
+    move tri
+}
+
+/// Keep shared topology intact. Only the vertices of a moved shape change
+/// and the first sample already established their offsets in draw order.
+priv fn place_geometry(mut tri: Triangles, m: studio.Mesh, t: math.Transform, span: math.Vec3, center: math.Vec3, start: u64) {
+    let nx = t.y_axis.cross(t.z_axis)
+    let ny = t.z_axis.cross(t.x_axis)
+    let nz = t.x_axis.cross(t.y_axis)
+    for j in 0..m.p.len() {
+        if tri.basis.len() == 0 {
+            let pos = t.transform_point3(m.p[j].mul(span).add(center))
+            let k = 3 * (start+j)
+            tri.p[k] = pos.x
+            tri.p[k+1] = pos.y
+            tri.p[k+2] = pos.z
+        }
+        let n = m.n[j]
+        tri.normal[start+j] = studio.unit(nx.scale(n.x / span.x).add(ny.scale(n.y / span.y)).add(nz.scale(n.z / span.z)))
+    }
+}
+
+priv fn same_axis(a: math.Vec3, b: math.Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+@inline
+priv fn same_pose(t: math.Transform, p: math.Transform) -> bool {
+    same_axis(t.translation,p.translation) && same_axis(t.x_axis,p.x_axis) &&
+        same_axis(t.y_axis,p.y_axis) && same_axis(t.z_axis,p.z_axis)
+}
+
+/// World matrices already include animated ancestors. Skinned meshes also
+/// depend on joint matrices, so update those unconditionally.
+priv fn refit_points(mut tri: Triangles, d: studio.Doc, w: Vec<math.Transform>, prior: Vec<math.Transform>, meshes: studio.Meshes) -> bool {
+    let changed = false
+    for j in 0..tri.parts.len() {
+        let part = tri.parts[j]
+        let i = part.object
+        let o = d.objects[i]
+        if o.skin.len() > 0 {
+            place_geometry(mut tri,meshes.posed(d,i,w),math.Transform.IDENTITY,math.Vec3.ONE,math.Vec3.ZERO,part.start)
+            changed = true
+        } else if !same_pose(w[i],prior[i]) {
+            place_geometry(mut tri,meshes.all[part.mesh],w[i],o.span(),o.center,part.start)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The retained dense buffers have exactly the same order and world positions
+/// as a fresh collection. A refitted BVH can return a different coplanar tie
+/// after a seek, so only an unchanged, never-refitted BVH crosses a boundary.
+priv fn update_geometry(mut scene:Studio, d:studio.Doc, refit:bool) needs { Rays } fails { studio.Trouble } {
+    let initial = scene.world.id == 0 || !refit || scene.previous.len() != scene.transforms.len()
+    let rebuild = initial
+    if initial {
+        scene.world.tri = collect_triangles(d,scene.transforms,scene.meshes)
+    } else {
+        let changed = refit_points(mut scene.world.tri,d,scene.transforms,scene.previous,scene.meshes)
+        if changed { scene.world.tri.upload=true }
+        if scene.world.tri.begin_frame {
+            rebuild = scene.world.tri.refitted || changed
+            if rebuild { scene.world.tri.upload=true }
+        } else if changed {
+            if Rays.refit(scene.world.id,scene.world.tri.p) == 0 {
+                Rays.close(scene.world.id)
+                scene.world.id = 0
+                fail studio.Trouble { msg: "could not refit animated geometry" }
+            }
+            scene.world.tri.refitted = true
+        }
+    }
+    if rebuild {
+        if scene.world.id != 0 { Rays.close(scene.world.id) }
+        scene.world.id = if refit { Rays.animated(scene.world.tri.p,scene.world.tri.ix) } else { Rays.open(scene.world.tri.p,scene.world.tri.ix) }
+        if scene.world.id == 0 { fail studio.Trouble { msg: "could not initialize animated geometry" } }
+        scene.world.tri.refitted = false
+    }
+    scene.world.tri.begin_frame = false
+    if refit { scene.previous = scene.transforms.clone() }
+}

@@ -1,0 +1,11 @@
+{"part":{"name":"Mug","kind":"model","about":"Grey coffee mug with a cream band and a spoon","tags":["cup","coffee","tea","drink","kitchen"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0779,0.1,0.0556],"count":8},"skit":1,"name":"Mug","next":10,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Mug","kind":"group"},
+{"id":2,"name":"Mug body","kind":"group","parent":1,"pos":[-0.011152825,-0.0,-0.0],"scale":[0.07068597,0.07068597,0.07068597]},
+{"id":3,"name":"Mug cup","kind":"shape","shape":"lathe","profile":[[0,0],[0.32,0],[0.37,0.03],[0.39,0.1],[0.39,0.9],[0.375,0.93],[0.355,0.9],[0.35,0.1],[0,0.08]],"parent":2,"size":[0.78,0.93,0.78],"center":[0,0.465,0],"color":"#5a6470","rough":0.35},
+{"id":4,"name":"Coffee","kind":"shape","shape":"lathe","profile":[[0,0],[0.352,0],[0.352,0.02],[0,0.02]],"parent":2,"pos":[0,0.74,0],"size":[0.704,0.02,0.704],"center":[0,0.01,0],"color":"#2a1610","rough":0.1},
+{"id":5,"name":"Mug handle","kind":"shape","shape":"sweep","path":[[0.37,0.74,0],[0.56,0.76,0],[0.66,0.62,0],[0.66,0.42,0],[0.56,0.26,0],[0.37,0.24,0]],"thick":0.075,"curve":true,"parent":2,"size":[0.34572786,0.5987241,0.075],"center":[0.5361959,0.5028035,0],"color":"#5a6470","rough":0.35},
+{"id":6,"name":"Mug band","kind":"shape","shape":"lathe","profile":[[0.385,0],[0.3935,0],[0.3935,0.14],[0.385,0.14],[0.385,0]],"parent":2,"pos":[0,0.56,0],"size":[0.787,0.14,0.787],"center":[0,0.07,0],"color":"#b9ac90","rough":0.4},
+{"id":7,"name":"Spoon","kind":"group","parent":2,"pos":[0.18,0.1,0.12],"turn":[-16,0,14]},
+{"id":8,"name":"Spoon handle","kind":"shape","shape":"sweep","path":[[0,0,0],[0,0.6,0],[0,1.15,0],[0.01,1.32,0.02]],"thick":0.035,"parent":7,"size":[0.04483884,1.3232815,0.056233317],"center":[0.00461741,0.66164076,0.009135179],"color":"#9a9ca0","rough":0.35,"metal":0.9},
+{"id":9,"name":"Spoon end","kind":"shape","shape":"ball","parent":7,"pos":[0.012,1.3,0.02],"size":[0.085,0.2,0.03],"color":"#9a9ca0","rough":0.35,"metal":0.9}
+]}

@@ -1,0 +1,9 @@
+/// Skit, a 3D animation studio. `core` holds every bit of scene logic; `mcp` and `web` are thin shells round it.
+Workspace {
+    members: ["core", "mcp", "web", "photo", "capture", "builder", "review"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

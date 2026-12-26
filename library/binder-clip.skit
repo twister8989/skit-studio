@@ -1,0 +1,7 @@
+{"part":{"name":"Binder clip","kind":"model","about":"Black binder clip","tags":["office","paper"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0393,0.0385,0.04],"count":4},"skit":1,"name":"Binder clip","next":6,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Binder clip","kind":"group"},
+{"id":2,"name":"Binder clip body","kind":"group","parent":1,"pos":[-0.0,8.278423e-10,-0.0],"scale":[0.11111111,0.11111111,0.11111111]},
+{"id":3,"name":"Binder body","kind":"shape","shape":"outline","outline":[[-0.13,0],[0.13,0],[0.02,0.2],[-0.02,0.2]],"depth":0.36,"parent":2,"size":[0.26,0.2,0.36],"center":[0,0.1,0],"color":"#26272b","rough":0.4},
+{"id":4,"name":"Binder wire 1","kind":"shape","shape":"sweep","path":[[0.02,0.19,-0.09],[0.13,0.3,-0.05],[0.17,0.34,0],[0.13,0.3,0.05],[0.02,0.19,0.09]],"thick":0.014,"parent":2,"size":[0.16200249,0.16194561,0.19338663],"center":[0.09597861,0.26595014,4.8920512e-5],"color":"#b9bdc4","rough":0.35,"metal":0.8},
+{"id":5,"name":"Binder wire 2","kind":"shape","shape":"sweep","path":[[-0.02,0.19,-0.09],[-0.13,0.3,-0.05],[-0.17,0.34,0],[-0.13,0.3,0.05],[-0.02,0.19,0.09]],"thick":0.014,"parent":2,"size":[0.16200249,0.16194561,0.19338663],"center":[-0.09597861,0.26595014,4.8920512e-5],"color":"#b9bdc4","rough":0.35,"metal":0.8}
+]}

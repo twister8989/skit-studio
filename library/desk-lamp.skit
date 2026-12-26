@@ -1,0 +1,12 @@
+{"part":{"name":"Desk lamp","kind":"model","about":"Bendy desk lamp with brass joints. Add a lamp for its light","tags":["light","office","furniture"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.2442,0.45,0.2357],"count":9},"skit":1,"name":"Desk lamp","next":11,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Desk lamp","kind":"group"},
+{"id":2,"name":"Lamp body","kind":"group","parent":1,"pos":[-0.020460635,-0.0,-0.0333162],"scale":[0.16260439,0.16260439,0.16260439]},
+{"id":3,"name":"Lamp base","kind":"shape","shape":"lathe","profile":[[0,0],[0.5,0],[0.52,0.03],[0.5,0.09],[0.2,0.13],[0.07,0.17],[0.06,0.24],[0,0.24]],"parent":2,"size":[1.04,0.24,1.04],"center":[0,0.12,0],"color":"#33434c","rough":0.4},
+{"id":4,"name":"Lamp lower arm","kind":"shape","shape":"sweep","path":[[0,0.2,0],[-0.55,1.55,-0.35]],"thick":0.06,"parent":2,"size":[0.6044169,1.3760474,0.40807983],"center":[-0.275,0.875,-0.175],"color":"#33434c","rough":0.35,"metal":0.3},
+{"id":5,"name":"Lamp elbow","kind":"shape","shape":"ball","parent":2,"pos":[-0.55,1.55,-0.35],"size":[0.15,0.15,0.15],"color":"#b08d4a","rough":0.3,"metal":0.8},
+{"id":6,"name":"Lamp upper arm","kind":"shape","shape":"sweep","path":[[-0.55,1.55,-0.35],[0.483,2.68,0.365]],"thick":0.055,"parent":2,"size":[1.0761614,1.169867,0.7648276],"center":[-0.033499986,2.115,0.0075000077],"color":"#33434c","rough":0.35,"metal":0.3},
+{"id":7,"name":"Lamp head","kind":"group","parent":2,"pos":[0.55,2.33,0.55],"turn":[67.05987,-120.46555,0]},
+{"id":8,"name":"Lamp shade","kind":"shape","shape":"lathe","profile":[[0.0,0.42],[0.13,0.42],[0.15,0.36],[0.17,0.17],[0.3,0.03],[0.44,-0.26],[0.43,-0.265],[0.29,0.015],[0.155,0.15],[0.0,0.15],[0,0.42]],"parent":7,"turn":[-90,0,0],"size":[0.88,0.68499994,0.88],"center":[0,0.0775,0],"color":"#33434c","rough":0.4},
+{"id":9,"name":"Lamp lining","kind":"shape","shape":"lathe","profile":[[0.0,0.145],[0.15,0.145],[0.284,0.01],[0.424,-0.262],[0.419,-0.262],[0.278,0.005],[0.145,0.135],[0.0,0.135],[0,0.145]],"parent":7,"turn":[-90,0,0],"size":[0.848,0.407,0.848],"center":[0,-0.0585,0],"color":"#f3dfb4","rough":0.8,"glow":0.7},
+{"id":10,"name":"Lamp bulb","kind":"shape","shape":"ball","parent":7,"pos":[0,0,-0.02],"size":[0.2,0.2,0.24],"color":"#ffe2a6","glow":3}
+]}

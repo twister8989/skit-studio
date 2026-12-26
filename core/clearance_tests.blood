@@ -1,0 +1,91 @@
+namespace studio
+
+test "clearance swept sphere crosses a thin obstruction between sampled endpoints" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Actor"},
+        {"op":"add","shape":"box","name":"Body","parent":"Actor"},
+        {"op":"add","shape":"box","name":"Wall","size":[0.2,4,4]},
+        {"op":"key","object":"Actor","time":0,"pos.x":-2,"ease":"linear"},
+        {"op":"key","object":"Actor","time":1,"pos.x":2}
+    ]"#,"you",0,false)?
+    let original = s.doc.clone()
+    let job = std.json.Value.parse(r#"{"object":"Actor","probes":[["Actor",0.1],["Actor",0.1,[0,2.25,0]]],"fps":1,"to":1}"#)?
+    let r = clearance_report(s.doc,job)?
+    assert std.json.Value.parse(r)?.is_object()
+    assert r.contains(r#""min":[-0.1,0.475,3,"Wall"],"risks":1"#)
+    assert r.contains(r#""min":[0.15,0.475,3,"Wall"],"risks":0"#)
+    assert s.doc == original
+}
+
+test "clearance relative sweep catches a moving wall, skips an off-grid parent cut" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Dolly"},
+        {"op":"add","shape":"camera","name":"Lens","parent":"Dolly"},
+        {"op":"add","shape":"box","name":"Wall","size":[0.2,2,2]},
+        {"op":"key","object":"Dolly","time":0,"pos.x":-2,"ease":"hold"},
+        {"op":"key","object":"Dolly","time":0.37,"pos.x":2}
+    ]"#,"you",0,false)?
+    let job = std.json.Value.parse(r#"{"object":"Lens","probes":[["Lens",0.1]],"fps":1,"to":1}"#)?
+    let r = clearance_report(s.doc,job)?
+    assert r.contains(r#""samples":4,"cuts":1"#) && r.contains(r#""risks":0"#)
+    let _ = s.run_json(r#"[
+        {"op":"key","object":"Wall","time":0.5,"pos.x":0,"ease":"linear"},
+        {"op":"key","object":"Wall","time":1,"pos.x":4}
+    ]"#,"you",0,false)?
+    let moving = std.json.Value.parse(r#"{"object":"Lens","probes":[["Lens",0.1]],"fps":2,"from":0.5,"to":1}"#)?
+    assert clearance_report(s.doc,moving)?.contains(r#""min":[-0.1,0.7375,3,"Wall"],"risks":1"#)
+}
+
+test "clearance tracks inherited scale and opposing pivot span independently" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Parent","scale":0.5},
+        {"op":"add","shape":"group","name":"Actor","parent":"Parent"},
+        {"op":"add","shape":"box","name":"Port","parent":"Actor","pos":[-2,0,0]},
+        {"op":"add","shape":"box","name":"Starboard","parent":"Actor","pos":[2,0,0]},
+        {"op":"key","object":"Parent","time":0,"scale.x":0.5,"ease":"linear"},
+        {"op":"key","object":"Parent","time":1,"scale.x":0.6}
+    ]"#,"you",0,false)?
+    let job = std.json.Value.parse(r#"{"object":"Actor","probes":[["Port",0.3]],"span":["Port","Starboard"],"to":1}"#)?
+    let r = clearance_report(s.doc,job)?
+    assert r.contains(r#""scale_ok":false"#) && r.contains(r#""scale_error_pct":[20,1]"#)
+    assert r.contains(r#""span_m":2,"span_error_pct":[20,1]"#)
+    assert r.contains(r#""min":null,"risks":0"#)
+    let at = std.json.Value.parse(r#"{"object":"Actor","probes":[["Actor",0]],"span":["Port","Starboard",1.6],"scale":0.5,"to":0}"#)?
+    let one = clearance_report(s.doc,at)?
+    assert one.contains(r#""samples":1"#) && one.contains(r#""span_error_pct":[25,0]"#)
+}
+
+test "clearance checks actors from outside and honors ignore and decor" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Actor"},
+        {"op":"add","shape":"box","name":"Wing","parent":"Actor","pos":[0.51,0,0]},
+        {"op":"add","shape":"box","name":"Dust","pos":[-0.5,0,0],"decor":true},
+        {"op":"add","shape":"camera","name":"Lens","pos":[0,0,0]}
+    ]"#,"you",0,false)?
+    let job = std.json.Value.parse(r#"{"object":"Actor","probes":[["Lens",0.02]],"to":0}"#)?
+    assert clearance_report(s.doc,job)?.contains(r#""min":[-0.01,0,2,"Wing"],"risks":1"#)
+    let dust = std.json.Value.parse(r#"{"object":"Actor","probes":[["Lens",0.02]],"ignore":["Actor"],"decor":true,"to":0}"#)?
+    assert clearance_report(s.doc,dust)?.contains(r#""min":[-0.02,0,3,"Dust"],"risks":1"#)
+    for invalid in [r#""fps":0"#,r#""ignore":"Actor""#,r#""span":["Wing","Wing"]"#,r#""scale":-1"#,r#""typo":1"#] {
+        let v = std.json.Value.parse("{\"object\":\"Actor\",\"probes\":[[\"Lens\",0.1]],$invalid}")?
+        assert (try clearance_report(s.doc,v)) is .Err(_)
+    }
+}
+
+test "clearance shrinking obstacles neither drag a stationary probe nor teleport through it" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Actor","pos":[1,0,0]},
+        {"op":"add","shape":"box","name":"Beacon"},
+        {"op":"key","object":"Beacon","time":0,"scale":1,"ease":"linear"},
+        {"op":"key","object":"Beacon","time":1,"scale":0.001}
+    ]"#,"you",0,false)?
+    let job = std.json.Value.parse(r#"{"object":"Actor","probes":[["Actor",0.2],["Actor",0.1,[-0.75,0,0]]],"fps":1,"to":1}"#)?
+    let r = clearance_report(s.doc,job)?
+    assert r.contains(r#""min":[0.3,0,2,"Beacon"],"risks":0"#)
+    assert r.contains(r#""risks":1,"ids":[2]"#)
+}

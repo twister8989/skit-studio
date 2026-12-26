@@ -1,0 +1,18 @@
+{"part":{"name":"Coins","kind":"model","about":"A small stack of coins and a few loose ones","tags":["money","gold","treasure"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.1195,0.0972,0.12],"count":15},"skit":1,"name":"Coins","next":17,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Coins","kind":"group"},
+{"id":2,"name":"Coins body","kind":"group","parent":1,"pos":[-0.00069767237,-0.00023255775,0.00046511722],"scale":[0.4651163,0.4651163,0.4651163]},
+{"id":3,"name":"Coin 1","kind":"group","parent":2,"pos":[-0.003,0.0175,-0.007]},
+{"id":4,"name":"Coin 2","kind":"group","parent":2,"pos":[-0.007,0.0525,-0.007]},
+{"id":5,"name":"Coin 3","kind":"group","parent":2,"pos":[-0.007,0.0875,0.003]},
+{"id":6,"name":"Coin 4","kind":"group","parent":2,"pos":[0.01,0.1225,0.008]},
+{"id":7,"name":"Coin 5","kind":"group","parent":2,"pos":[-0.0,0.1575,0.004]},
+{"id":8,"name":"Coin 6","kind":"group","parent":2,"pos":[0.007,0.1925,-0.01]},
+{"id":9,"name":"Coin 1 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":3,"size":[0.24,0.034,0.24],"color":"#b98a4a","rough":0.35,"metal":0.7},
+{"id":10,"name":"Coin 2 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":4,"size":[0.24,0.034,0.24],"color":"#a9a89c","rough":0.35,"metal":0.7},
+{"id":11,"name":"Coin 3 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":5,"size":[0.24,0.034,0.24],"color":"#b98a4a","rough":0.35,"metal":0.7},
+{"id":12,"name":"Coin 4 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":6,"size":[0.24,0.034,0.24],"color":"#b98a4a","rough":0.35,"metal":0.7},
+{"id":13,"name":"Coin 5 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":7,"size":[0.24,0.034,0.24],"color":"#a9a89c","rough":0.35,"metal":0.7},
+{"id":14,"name":"Coin 6 tilt","kind":"group","parent":8},
+{"id":15,"name":"Coin 6 spin","kind":"group","parent":14},
+{"id":16,"name":"Coin 6 disc","kind":"shape","shape":"cylinder","steps":[{"bevel":0.006}],"parent":15,"size":[0.24,0.034,0.24],"color":"#c4893c","rough":0.5,"metal":0.45}
+]}

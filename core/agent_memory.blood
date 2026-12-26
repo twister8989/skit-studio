@@ -1,0 +1,125 @@
+/// Reuse bounded JSON for one committed revision. Never cache team notices,
+/// pictures, hypothetical edits, history or branch state.
+namespace studio
+
+pub struct QueryMemo { pub key: str, pub value: str }
+pub struct Watch { pub name: str, pub owner: str, pub settings: std.json.Value }
+
+pub fn Session.forget_queries(mut s: Session) {
+    s.queries.clear()
+    s.query_rev = s.rev
+}
+
+pub fn Session.reset_agent_context(mut s: Session) {
+    s.forget_queries()
+    s.watches.clear()
+    s.branches.clear()
+}
+
+priv fn Session.watch_settings(s: Session, name: str) -> std.json.Value fails { Trouble } {
+    for w in s.watches { if w.name == name { return w.settings.clone() } }
+    fail trouble("no watch named \"$name\" in this scene")
+}
+
+priv fn Session.with_watch(mut s: Session, mut m: Meshes, v: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    let .Some(key) = v.get_view("watch") else { fail trouble("missing watch") }
+    let name = text(key,"watch")?
+    if name.trim() == "" || name.len() > 64 { fail trouble("choose a watch name of 1 to 64 bytes") }
+    let .Some(q) = v.get_view("what") else { fail trouble("use a watch with measure verify") }
+    if q.as_str() != .Some("verify") { fail trouble("use a watch with measure verify") }
+    let defining = v.get_view("checks") is .Some(_)
+    let spec = std.json.object()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "watch" || k == "who" || k == "what" { continue }
+            if defining && (k == "try" || k == "branch") { fail trouble("define watches on the shared scene") }
+            if !defining && k != "try" && k != "branch" { fail trouble("use the saved watch alone or provide a complete new definition") }
+            if v.get_view(k) is .Some(x) { spec.push(k.clone(),x.to_owned()) }
+        }
+    }
+    if !defining {
+        let saved = s.watch_settings(name)?
+        if saved is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if saved.get_view(k) is .Some(x) { spec.push(k.clone(),x.to_owned()) }
+            }
+        }
+        spec.push("what",q.to_owned())
+        return s.dispatch_read(mut m,"measure",spec.finish(),who,mut errand)?
+    }
+    let settings = spec.finish()
+    if settings.encode().len() > 16384 { fail trouble("a watch can hold up to 16 KiB of settings") }
+    let at = s.watches.len()
+    for i in 0..s.watches.len() {
+        if s.watches[i].name == name {
+            if s.watches[i].owner != who { fail trouble("another agent owns watch \"$name\"") }
+            at = i
+        }
+    }
+    if at == s.watches.len() && at >= 32 { fail trouble("at most 32 watches per scene, reuse a name") }
+    let report = verify_run(s.doc,settings)?
+    let watch = Watch { name: name.clone(), owner: who.clone(), settings: move settings }
+    if at == s.watches.len() { s.watches.push(move watch) } else { s.watches[at] = move watch }
+    Answer { text: report.text, pic: .None, json: true }
+}
+
+/// Expand saved names before dispatching a branch request. Always evaluate on
+/// the actual candidate during commit, including any newly created objects.
+pub fn Session.dispatch_agent(mut s: Session, mut m: Meshes, name: str, v: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    if name == "measure" && v.get_view("checks") is .Some(_) {
+        let .Some(q) = v.get_view("what") else { fail trouble("use checks with measure verify") }
+        if q.as_str() != .Some("verify") { fail trouble("use checks with measure verify") }
+    }
+    if name == "measure" && v.get_view("watch") is .Some(_) {
+        return s.with_watch(mut m,v,who,mut errand)?
+    }
+    if name == "apply" || name == "history" {
+        if v.get_view("checks") is .Some(_) || v.get_view("watch") is .Some(_) {
+            fail trouble("pass checks inside verify, or use verify with a saved watch name")
+        }
+        if v.get_view("look") is .Some(l) && l.get_view("branch") is .Some(_) {
+            fail trouble("set branch on the edit itself, outside look")
+        }
+        if v.get_view("verify") is .Some(gate) && gate.as_str() is .Some(watch) {
+            let params = std.json.object()
+            if v is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    if k != "verify" && v.get_view(k) is .Some(x) { params.push(k.clone(),x.to_owned()) }
+                }
+            }
+            params.push("verify",s.watch_settings(watch)?)
+            return s.dispatch_read(mut m,name,params.finish(),who,mut errand)?
+        }
+    }
+    s.dispatch_read(mut m,name,v,who,mut errand)?
+}
+
+priv fn Session.dispatch_read(mut s: Session, mut m: Meshes, name: str, raw: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    if raw.get_view("branch") is .Some(_) {
+        if raw.get_view("if_revision") is .Some(_) { fail trouble("if_revision applies only to the shared scene") }
+        return branch_tool(mut s,mut m,name,raw,who,mut errand)?
+    }
+    if name == "history" && raw.get_view("verify") is .Some(_) { fail trouble("history verification needs a branch") }
+    let memo = false
+    if name == "measure" && raw.get_view("try") is .None && raw.get_view("what") is .Some(x) {
+        let field = x.as_str() ?? ""
+        memo = field == "verify" || field == "pose"
+    }
+    if name == "scene" && (raw.get_view("summary") is .Some(_) || raw.get_view("fields") is .Some(_) || raw.get_view("objects") is .Some(_)) { memo = true }
+    if !memo { return s.tool_inner(mut m,name,raw,who,mut errand)? }
+    if s.rev != s.query_rev { s.forget_queries() }
+    let key = "$name ${raw.encode()}"
+    if key.len() > 16384 { return s.tool_inner(mut m,name,raw,who,mut errand)? }
+    for item in s.queries {
+        if item.key == key { return Answer { text: item.value.clone(), pic: .None, json: true } }
+    }
+    let a = s.tool_inner(mut m,name,raw,who,mut errand)?
+    if a.json && !a.bad && a.text.len() <= 65536 {
+        if s.queries.len() >= 12 { remove_at(mut s.queries,0) }
+        s.queries.push(QueryMemo { key: move key, value: a.text.clone() })
+    }
+    move a
+}

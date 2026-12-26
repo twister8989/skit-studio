@@ -1,0 +1,406 @@
+/// The scene: objects with stable ids, and the keys that move them.
+namespace studio
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+
+/// `at` is always within the list here, so these cannot miss.
+pub fn insert_at<T>(mut v: Vec<T>, at: u64, move x: T) {
+    try { v.insert(at, move x)? } catch { std.NotFound { .. } => assert false }
+}
+pub fn remove_at<T>(mut v: Vec<T>, at: u64) {
+    try { let _ = v.remove(at)? } catch { std.NotFound { .. } => assert false }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Shape
+    Group
+    Camera
+    /// A light that shines all round from its middle; `glow` is its brightness.
+    Lamp
+}
+
+/// How a key travels to the next one.
+@derive(Copy, Eq)
+pub enum Ease {
+    Hold
+    Linear
+    Smooth
+    In
+    Out
+    Over
+    Bounce
+    Spring
+    Rest
+}
+
+pub const EASES: [str; 9] = ["hold", "linear", "smooth", "in", "out", "overshoot", "bounce", "spring", "rest"]
+pub fn Ease.index(e: Ease) -> u64 {
+    match e { .Hold => 0, .Linear => 1, .Smooth => 2, .In => 3, .Out => 4, .Over => 5, .Bounce => 6, .Spring => 7, .Rest => 8 }
+}
+pub fn Ease.named(s: str) -> Option<Ease> {
+    if s == "hold" || s == "step" { return .Some(.Hold) }
+    if s == "linear" { return .Some(.Linear) }
+    if s == "smooth" { return .Some(.Smooth) }
+    if s == "in" { return .Some(.In) }
+    if s == "out" { return .Some(.Out) }
+    if s == "overshoot" || s == "over" { return .Some(.Over) }
+    if s == "bounce" { return .Some(.Bounce) }
+    if s == "rest" || s == "stop" { return .Some(.Rest) }
+    if s == "spring" || s == "elastic" { return .Some(.Spring) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct Key {
+    pub t: f32
+    pub v: f32
+    pub ease: Ease = .Smooth
+    /// Signed units per second on the smooth stretches touching this key.
+    /// Without an explicit slope the original shape-preserving ease applies.
+    pub tangent: Option<f32> = .None
+}
+
+/// Holds the end of a limb on a spot in the world while the body moves on. Between two pins less
+/// than two seconds apart the end swings from one spot to the next in an arc.
+@derive(Copy, Eq)
+pub struct Pin {
+    pub from: f32
+    pub to: f32
+    pub at: math.Vec3
+    /// Which way the end faces while it is held.
+    pub face: math.Quat
+    /// How high it swings on the way to or from another pin. Below 0 picks a height from the distance.
+    pub lift: f32
+    /// The limb's top joint, such as the thigh. 0 works it out.
+    pub limb: u32
+    /// Degrees the heel peels off by at the start of a step, for feet that go forwards.
+    pub roll: f32 = 0.0
+}
+
+/// One animated number. Channels 0-2 are pos, 3-5 turn, 6-8 scale (x, y, z each), 9 is fov, 10 is glow.
+@derive(Eq)
+pub struct Track {
+    pub ch: u8
+    pub keys: Vec<Key>
+}
+
+pub const CHANNELS: [str; 11] = ["pos.x", "pos.y", "pos.z", "turn.x", "turn.y", "turn.z", "scale.x", "scale.y", "scale.z", "fov", "glow"]
+
+@derive(Eq)
+pub struct Object {
+    pub id: u32
+    pub name: str
+    pub parent: u32 = 0
+    pub kind: Kind = .Shape
+    /// Index into `SHAPES`, then `CRAFTED`.
+    pub shape: u32 = 0
+    /// The recipe that reshapes it, as JSON text: its own points and a list of steps. "" for a plain shape.
+    pub made: str = ""
+    /// Worked out from the recipe, the shape and the size. 0 for a plain shape, which every mesh of
+    /// that shape shares; otherwise it names the finished mesh.
+    pub cast: u64 = 0
+    /// The finished mesh's outermost points, in metres from its middle.
+    pub rim: Vec<math.Vec3> = []
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    /// Degrees: about y first, then x, then z.
+    pub turn: math.Vec3 = math.Vec3.ZERO
+    /// Passed on to children.
+    pub scale: math.Vec3 = math.Vec3.ONE
+    /// The shape's own width, height and depth. Children don't inherit it.
+    pub size: math.Vec3 = math.Vec3.ONE
+    /// Where the middle of the shape sits, measured from the pivot.
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub color: u32 = 0xb9c0cc
+    pub rough: f32 = 0.6
+    pub metal: f32 = 0.0
+    pub glow: f32 = 0.0
+    pub fov: f32 = 40.0
+    pub hidden: bool = false
+    /// Surface detail, such as wood grain, that checks for collisions leave alone.
+    pub decor: bool = false
+    pub tracks: Vec<Track>
+    /// In time order.
+    pub pins: Vec<Pin>
+    /// The object this limb's end reaches for whenever no pin holds it, or 0.
+    pub reach: u32 = 0
+    /// When it reaches: from, to, and how long it takes to begin and to let go.
+    pub while_: math.Vec3 = math.Vec3 { x: -1.0, y: 1000000.0, z: 0.15 }
+    /// Which way the limb's knee or elbow points, in the space the limb hangs in. Zero is the usual way:
+    /// knees to the front, elbows to the back.
+    pub bend: math.Vec3 = math.Vec3.ZERO
+    /// The joints that carry this shape's surface, or none for a stiff one.
+    pub skin: Vec<u32> = []
+}
+
+/// A named stretch of the timeline, such as "walk". Games play these by name.
+@derive(Eq)
+pub struct Clip {
+    pub name: str
+    pub from: f32
+    pub to: f32
+}
+
+/// A named moment, such as "face lands". Times can be given by its name.
+@derive(Eq)
+pub struct Beat {
+    pub name: str
+    pub t: f32
+}
+
+@derive(Eq)
+pub struct Doc {
+    pub name: str
+    /// The next id to give out. Ids are never used twice.
+    pub next: u32 = 1
+    /// Seconds.
+    pub length: f32 = 5.0
+    pub ground: bool = true
+    pub light: Light = Light {}
+    pub clips: Vec<Clip>
+    /// In time order.
+    pub beats: Vec<Beat> = []
+    /// Always in id order.
+    pub objects: Vec<Object>
+}
+
+pub fn Doc.new() -> Doc { Doc { name: "Untitled", clips: [], objects: [] } }
+
+/// Binary search: objects are kept in id order.
+pub fn Doc.index(d: Doc, id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.objects.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.objects[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < d.objects.len() && d.objects[lo].id == id { .Some(lo) } else { .None }
+}
+
+/// Puts an object in its place, replacing one with the same id.
+pub fn Doc.put(mut d: Doc, move o: Object) {
+    if d.index(o.id) is .Some(i) {
+        d.objects[i] = move o
+        return
+    }
+    let at = d.objects.len()
+    while at > 0 && d.objects[at - 1].id > o.id { at -= 1 }
+    insert_at(mut d.objects, at, move o)
+}
+
+pub fn Doc.drop(mut d: Doc, id: u32) {
+    if d.index(id) is .Some(i) { remove_at(mut d.objects, i) }
+}
+
+/// Every object below `id`, nearest first.
+pub fn Doc.below(d: Doc, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: u64 = 0
+    let at = id
+    loop {
+        for o in d.objects { if o.parent == at && o.id != at { out.push(o.id) } }
+        if seen >= out.len() { break }
+        at = out[seen]
+        seen += 1
+    }
+    out
+}
+
+/// How far along the change is when a share `u` of the time has passed.
+pub fn Ease.at(e: Ease, u: f32) -> f32 {
+    match e {
+        .Hold => 0.0,
+        .Linear => u,
+        .Smooth | .Rest => u * u * (3.0 - 2.0 * u),
+        .In => u * u,
+        .Out => u * (2.0 - u),
+        .Over => {
+            let k = u - 1.0
+            1.0 + k * k * (2.7 * k + 1.7)
+        }
+        .Bounce => {
+            // A drop, then three smaller hops, each under the same gravity.
+            let g: f32 = 7.5625
+            let c: f32 = 2.75
+            if u < 1.0 / c { g * u * u } else if u < 2.0 / c {
+                let k = u - 1.5 / c
+                g * k * k + 0.75
+            } else if u < 2.5 / c {
+                let k = u - 2.25 / c
+                g * k * k + 0.9375
+            } else {
+                let k = u - 2.625 / c
+                g * k * k + 0.984375
+            }
+        }
+        .Spring => if u <= 0.0 { 0.0 } else if u >= 1.0 { 1.0 } else { 1.0 - std.f32.pow(2.0, -9.0 * u) * std.f32.cos(u * 6.0 * std.f32.PI) },
+    }
+}
+
+// ── Animation ───────────────────────────────────────────────────────────────────────────────
+
+/// A track's value at a time. Before the first key and after the last it holds still.
+pub fn Track.at(k: Track, t: f32) -> f32 {
+    let n = k.keys.len()
+    if n == 0 { return 0.0 }
+    if t <= k.keys[0].t { return k.keys[0].v }
+    if t >= k.keys[n - 1].t { return k.keys[n - 1].v }
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if k.keys[mid].t <= t { lo = mid } else { hi = mid }
+    }
+    let a = k.keys[lo]
+    let b = k.keys[hi]
+    let u = (t - a.t) / (b.t - a.t)
+    if a.ease != .Smooth { return a.v + (b.v - a.v) * a.ease.at(u) }
+    // Smooth runs on through a key when the stretch on the other side is smooth too, slows to a
+    // stop where the motion turns back, and never swings past a key.
+    let long = b.t - a.t
+    let ma: f32 = if lo > 0 && k.keys[lo - 1].ease == .Smooth { flow(k.keys[lo - 1], a, b) } else { 0.0 }
+    let mb: f32 = if hi + 1 < n && b.ease == .Smooth { flow(a, b, k.keys[hi + 1]) } else { 0.0 }
+    let u2 = u * u
+    let u3 = u2 * u
+    if a.tangent is .Some(_) || b.tangent is .Some(_) {
+        // Evaluate the displacement rather than two nearly equal positions.
+        let da = (a.tangent ?? ma) * long
+        let db = (b.tangent ?? mb) * long
+        let dv = b.v - a.v
+        return a.v + u * (da + u * (3.0 * dv - 2.0 * da - db + u * (da + db - 2.0 * dv)))
+    }
+    a.v * (2.0 * u3 - 3.0 * u2 + 1.0) + ma * long * (u3 - 2.0 * u2 + u) + b.v * (3.0 * u2 - 2.0 * u3) + mb * long * (u3 - u2)
+}
+
+/// The speed through the middle one of three keys.
+priv fn flow(a: Key, b: Key, c: Key) -> f32 {
+    let s1 = (b.v - a.v) / (b.t - a.t)
+    let s2 = (c.v - b.v) / (c.t - b.t)
+    if s1 * s2 <= 0.0 { return 0.0 }
+    let all = (c.v - a.v) / (c.t - a.t)
+    let most = std.f32.min(std.f32.abs(s1), std.f32.abs(s2)) * 3.0
+    std.f32.clamp(all, -most, most)
+}
+
+/// Puts a key on a channel, replacing one at the same moment.
+pub fn Object.set_key(mut o: Object, ch: u8, key: Key) {
+    let at: u64 = 0
+    while at < o.tracks.len() && o.tracks[at].ch < ch { at += 1 }
+    if at >= o.tracks.len() || o.tracks[at].ch != ch { insert_at(mut o.tracks, at, Track { ch, keys: [] }) }
+    let i: u64 = 0
+    while i < o.tracks[at].keys.len() && o.tracks[at].keys[i].t < key.t - 0.0005 { i += 1 }
+    if i < o.tracks[at].keys.len() && std.f32.abs(o.tracks[at].keys[i].t - key.t) <= 0.0005 {
+        o.tracks[at].keys[i] = key
+    } else {
+        insert_at(mut o.tracks[at].keys, i, key)
+    }
+}
+
+/// Position, turn and scale at a time.
+@derive(Copy)
+pub struct Pose {
+    pub pos: math.Vec3
+    pub turn: math.Vec3
+    pub scale: math.Vec3
+    pub fov: f32
+    pub glow: f32 = 0.0
+}
+
+pub fn Object.pose(o: Object, t: f32) -> Pose {
+    let p = Pose { pos: o.pos, turn: o.turn, scale: o.scale, fov: o.fov, glow: o.glow }
+    for k in o.tracks {
+        let v = k.at(t)
+        match k.ch {
+            0 => p.pos.x = v,
+            1 => p.pos.y = v,
+            2 => p.pos.z = v,
+            3 => p.turn.x = v,
+            4 => p.turn.y = v,
+            5 => p.turn.z = v,
+            6 => p.scale.x = v,
+            7 => p.scale.y = v,
+            8 => p.scale.z = v,
+            9 => p.fov = v,
+            _ => p.glow = v,
+        }
+    }
+    p
+}
+
+pub const RAD: f32 = 0.017453293
+
+pub fn turn_quat(turn: math.Vec3) -> math.Quat {
+    math.Quat.from_rotation_y(turn.y * RAD).mul(math.Quat.from_rotation_x(turn.x * RAD)).mul(math.Quat.from_rotation_z(turn.z * RAD))
+}
+
+pub fn Pose.matrix(p: Pose) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(p.scale, turn_quat(p.turn), p.pos)
+}
+
+/// Scratch space for `worlds_into`, kept between frames so that a warm frame allocates nothing.
+pub struct Work {
+    pub done: Vec<bool>
+    /// Where each object's parent is in the list, or -1.
+    pub up: Vec<i32>
+    /// Joints a pin or a goal has turned, and how far that carries everything inside them.
+    pub held: Vec<bool>
+    pub moved: Vec<math.Transform>
+}
+pub fn Work.new() -> Work { Work { done: [], up: [], held: [], moved: [] } }
+
+/// Where every object is in the world at time `t`, in the same order as `objects`.
+pub fn Doc.worlds(d: Doc, t: f32, mut out: Vec<math.Transform>) {
+    let k = Work.new()
+    d.worlds_into(t, mut out, mut k)
+}
+
+pub fn Doc.worlds_into(d: Doc, t: f32, mut out: Vec<math.Transform>, mut k: Work) {
+    out.clear()
+    k.done.clear()
+    k.up.clear()
+    let limbs = false
+    let soft = false
+    for o in d.objects {
+        out.push(o.pose(t).matrix())
+        k.done.push(false)
+        k.up.push(if o.parent == 0 { -1 } else if d.index(o.parent) is .Some(p) { p.to_i32() } else { -1 })
+        if o.pins.len() > 0 || o.reach != 0 { limbs = true }
+        if o.skin.len() > 0 { soft = true }
+    }
+    // Parents usually come first, so one pass is enough; a re-parented object takes the long way.
+    for i in 0..d.objects.len() { settle(i, mut out, mut k, 0) }
+    if limbs {
+        k.held.clear()
+        k.moved.clear()
+        for _ in d.objects { k.held.push(false); k.moved.push(math.Transform.IDENTITY) }
+        for i in 0..d.objects.len() { if d.objects[i].pins.len() > 0 || d.objects[i].reach != 0 { hold_pin(d, i, t, out, mut k) } }
+        for i in 0..d.objects.len() { let h = holder(k, i); if h >= 0 { out[i] = k.moved[h.to_u64()].mul(out[i]) } }
+    }
+    if !soft { return }
+    // A skin goes with its first joint; only its surface knows about the rest.
+    for i in 0..d.objects.len() {
+        if d.objects[i].skin.len() == 0 { continue }
+        if d.index(d.objects[i].skin[0]) is .Some(j) { out[i] = out[j].mul(d.rest_world(j).inverse()).mul(d.rest_world(i)) }
+    }
+}
+
+priv fn settle(i: u64, mut out: Vec<math.Transform>, mut k: Work, depth: u32) {
+    if k.done[i] || depth > 200 { return }
+    if k.up[i] >= 0 {
+        let p = k.up[i].to_u64()
+        settle(p, mut out, mut k, depth + 1)
+        out[i] = out[p].mul(out[i])
+    }
+    k.done[i] = true
+}
+
+/// The nearest held joint an object is inside, counting itself, or -1.
+pub fn holder(k: Work, i: u64) -> i64 {
+    let at = i.to_i64()
+    for _ in 0..64 {
+        if at < 0 { return -1 }
+        if k.held[at.to_u64()] { return at }
+        at = k.up[at.to_u64()].to_i64()
+    }
+    -1
+}

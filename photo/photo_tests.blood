@@ -1,0 +1,115 @@
+namespace photo
+
+test "a normal ray crosses glass and a grazing ray reflects inside" {
+    let n = math.Vec3.Y
+    let (dir,through) = interface_ray(n.neg(),n,1.0/1.5,0.5)
+    assert through && dir.dot(n) < -0.9999
+    let (back,internal) = interface_ray(studio.v3(0.8,-0.6,0.0),n,1.5,0.995)
+    assert !internal && back.y > 0.59
+    let tint = attenuation(studio.v3(0.5,0.2,1.0),0.1)
+    assert std.f32.abs(tint.x-0.25) < 0.0001 && tint.z == 1.0
+}
+
+test "fixture samples are occluded only up to their distance" {
+    provide { Rays } {
+        let p: [f32;9] = [-1.0,-1.0,0.0, 1.0,-1.0,0.0, 0.0,1.0,0.0]
+        let ix: [u32;3] = [0,1,2]
+        let id = Rays.open(p,ix)
+        assert id != 0
+        let hit: [f32;6] = [0.0;6]
+        assert Rays.hit(id,0.0,0.0,1.0,0.0,0.0,-1.0,mut hit) == 0
+        assert std.f32.abs(hit[0]-1.0) < 0.00001
+        assert Rays.blocked(id,0.0,0.0,1.0,0.0,0.0,-1.0,0.9) == 0
+        assert Rays.blocked(id,0.0,0.0,1.0,0.0,0.0,-1.0,1.1) != 0
+        Rays.close(id)
+    }
+}
+
+test "procedural surfaces stay normalized across negative texture coordinates" {
+    provide { std.sys.Host } {
+        let bank = maps("")
+        let s = Finish { base: math.Vec3.ONE.scale(0.6), normal: math.Vec3.Y, rough: 0.4, metal: 0.7 }
+        for kind in ["oak","wood","brushed","tile","stone","linen","plaster","fruit","food","paint","leather","plain"] {
+            for i in 0..64 {
+                let h = i.to_f32()-32.0
+                let p = studio.v3(h*0.28,-h*0.004,h*0.237)
+                let v = texture(bank,kind,i.to_u32(),p,s)
+                assert v.base.x >= 0.0 && v.base.x <= 1.0
+                assert v.rough >= 0.03 && v.rough <= 1.0 && v.metal == s.metal
+                assert std.f32.abs(1.0 - v.normal.length_sq()) < 0.0001
+            }
+        }
+    }
+}
+
+test "denoising disabled maps 18 percent grey to a neutral midtone" {
+    provide { Denoise } {
+        let rgb: Vec<f32> = [0.18,0.18,0.18]
+        let rgba = develop(1,1,move rgb,[],[],1.0,false,0.0,0.0)
+        assert rgba.len() == 4 && rgba[3] == 255
+        assert rgba[0] == rgba[1] && rgba[1] == rgba[2] && rgba[0] >= 116 && rgba[0] <= 118
+    }
+}
+
+test "a Skit camera sees the same lit box across parallel chunk boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Rays, Denoise } {
+        let d = studio.read_doc(r#"{"skit":1,"name":"Box","next":3,"ground":false,"objects":[
+            {"id":1,"name":"Cube","kind":"shape","shape":"box","size":[1,1,1]},
+            {"id":2,"name":"Hidden","kind":"shape","shape":"box","pos":[0,0,1.2],"hidden":true}]}"#)?
+        let v = std.json.Value.parse(r##"{"materials":{"Cube":{"color":"#f82817"}},"denoise":false,"grain":0,
+            "lights":[{"z":1.6,"power":2,"radius":0.1}],"camera":{"from":[0,0,2],"look_at":[0,0,0],"fov":58}}"##)?
+        let look = studio.read_look(d,v)?
+        let x: Vec<math.Transform> = []
+        d.worlds(0.0,mut x)
+        let tri = geometry(d,x)
+        for owner in tri.owner { assert owner == 0 }
+        let id = Rays.open(tri.p,tri.ix)
+        assert id != 0
+        let sky = studio.Sky.of(d,0.0,x)
+        let w = World { tri: move tri, id, mats: materials(d,0.0,v), bank: maps(""), lights: lights(v,sky),
+            sky: move sky, ambient: 0.0, sun: 0.0, glass: false, depth: 3 }
+        let film = Film { view: studio.View.new(look.shot.lens,23,23), width: 23, height: 23, samples: 4, aperture: 0.0, focus: 1.0 }
+        let one = Accum {}
+        assert accumulate(w,film,mut one) == 0
+        let a = expose(mut one,film,v,grade(v),false)
+        let next = Accum {}
+        let part = film
+        part.samples = 2
+        assert accumulate(w,part,mut next) == 0
+        assert accumulate(w,film,mut next) == 2
+        let b = expose(mut next,film,v,grade(v),true)
+        assert reuse_count(next,part) == 0
+        part = film
+        part.view.lens.eye.x += 0.1
+        assert reuse_count(next,part) == 0
+        Rays.close(id)
+        let center: u64 = (11*23+11)*4
+        assert a[center] > a[center+1]+50 && a[0] == 0
+        assert a == b
+    }
+}
+
+test "presets preserve framing, use caps, and leave custom settings intact" {
+    let d = studio.read_doc(r#"{"skit":1,"objects":[{"id":1,"name":"Cam","kind":"camera"}],"next":2}"#)?
+    let v = std.json.Value.parse(r#"{"camera":"Cam","width":1600,"height":1110,"samples":40}"#)?
+    let shot = studio.read_look(d,v)?.shot
+    let a = film(shot,v,"draft",false)?
+    let b = film(shot,v,"preview",false)?
+    let c = film(shot,v,"cinema",false)?
+    assert a.width == 640 && a.height == 444 && a.samples == 1
+    assert b.width == 800 && b.height == 555 && b.samples == 4
+    assert c.width == 1600 && c.height == 1110 && c.samples == 40
+    assert film(shot,v,"preview",true)?.height == c.height
+    assert film(shot,v,"custom",false)?.samples == 40
+    assert (try film(shot,v,"unknown",false)).is_err()
+    let tall = shot
+    tall.w = 900
+    tall.h = 1600
+    assert film(tall,v,"draft",false)?.width == 360
+}
+
+test "noise threshold requires full batches and honors the minimum and opt-out" {
+    assert !converged(8,0.0,0.045) && !converged(17,0.0,0.045)
+    assert converged(16,0.0,0.045) && !converged(16,2.0,0.045)
+    assert !converged(32,0.0,0.0)
+}

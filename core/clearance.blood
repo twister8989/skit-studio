@@ -1,0 +1,212 @@
+/// Read-only animated clearance and scale checks for skit-build.
+namespace studio
+
+priv struct Probe {
+    at: u64
+    radius: f32
+    actor: bool
+    offset: math.Vec3 = math.Vec3.ZERO
+    nearest: u64 = 0
+    closest: Approach = Approach {}
+    touches: Vec<u64> = []
+}
+
+priv fn probe_index(d: Doc, list: std.json.Value, at: u64) -> u64 fails { Trouble } {
+    let .Some(x) = list.at_view(at) else { fail trouble("missing object in probe or span") }
+    let id = find(d,x)?
+    d.index(id) ?? fail missing(id)
+}
+
+priv fn read_probes(d: Doc, v: std.json.Value, root: u32) -> Vec<Probe> fails { Trouble } {
+    let .Some(rows) = v.get_view("probes") else { fail trouble("give probes such as [[\"Lens\",0.05]]") }
+    if !rows.is_array() || rows.len() == 0 || rows.len() > 16 { fail trouble("give 1 to 16 probes") }
+    let probes: Vec<Probe> = []
+    for i in 0..rows.len() {
+        let .Some(x) = rows.at_view(i) else { fail trouble("missing probe") }
+        if !x.is_array() || x.len() < 2 || x.len() > 3 { fail trouble("each probe needs [object,radius] and optional local offset") }
+        let at = probe_index(d,x,0)?
+        let .Some(r) = x.at_view(1) else { fail trouble("missing probe radius") }
+        let radius = num(r,"radius")?
+        if radius < 0.0 || radius > 100000.0 { fail trouble("radius must be 0 to 100000 metres") }
+        let offset = math.Vec3.ZERO
+        if x.at_view(2) is .Some(p) {
+            if !p.is_array() { fail trouble("give a local [x,y,z] offset") }
+            offset = vec(p,"offset")?
+        }
+        probes.push(Probe { at, radius, offset, actor: inside(d,at,root) })
+    }
+    probes
+}
+
+priv fn check_path(mut probe: Probe, d: Doc, m: Meshes, obstacles: Vec<Obstacle>,
+                   old: Vec<math.Transform>, w: Vec<math.Transform>, from: f32, t: f32, restart: bool) fails { Trouble } {
+    let q = w[probe.at].transform_point3(probe.offset)
+    let p = if restart { q } else { old[probe.at].transform_point3(probe.offset) }
+    if !std.f32.is_finite(q.length_sq()) { fail trouble("invalid probe position at ${t}s") }
+    let threshold = probe.radius*probe.radius
+    for b in obstacles {
+        if b.actor && probe.actor { continue }
+        let i = b.index
+        let o = d.objects[i]
+        if !probe.actor && inside(d,i,d.objects[probe.at].id) { continue }
+        let limit = std.f32.max(probe.closest.sq,threshold)
+        let hit = if o.skin.len() > 0 {
+            surface_pass(m.posed(d,i,w),math.Transform.IDENTITY,math.Transform.IDENTITY,q,q,limit)
+        } else {
+            rigid_pass(m,b,o,if restart { w[i] } else { old[i] },w[i],p,q,limit)
+        }
+        if hit.sq < probe.closest.sq {
+            probe.nearest = i
+            let time = if restart || o.skin.len() > 0 { t } else { std.f32.lerp(from,t,hit.u) }
+            probe.closest = Approach { sq: hit.sq, u: time }
+        }
+        if hit.sq <= threshold && !probe.touches.contains(i) { probe.touches.push(i) }
+    }
+}
+
+priv fn put_path(mut s: str, d: Doc, p: Probe) fails { Trouble } {
+    s.push("{\"probe\":${std.json.encode(d.objects[p.at].name)},\"r_m\":")
+    put_num(mut s,p.radius)
+    s.push(",\"min\":")
+    if std.f32.is_finite(p.closest.sq) {
+        let o = d.objects[p.nearest]
+        s.push("[")
+        pose_number(mut s,std.f32.sqrt(p.closest.sq)-p.radius)?
+        s.push(",")
+        pose_number(mut s,p.closest.u)?
+        s.push(",${o.id},${std.json.encode(o.name)}]")
+    } else { s.push("null") }
+    s.push(",\"risks\":${p.touches.len()}")
+    if p.touches.len() > 0 {
+        s.push(",\"ids\":[")
+        for j in 0..std.num.min(p.touches.len(),8u64) {
+            if j > 0 { s.push(",") }
+            s.push("${d.objects[p.touches[j]].id}")
+        }
+        s.push("]")
+    }
+    s.push("}")
+}
+
+priv fn axis_lengths(w: math.Transform) -> math.Vec3 {
+    v3(w.x_axis.length(),w.y_axis.length(),w.z_axis.length())
+}
+
+/// Closed interval. Insert samples on both sides of each stepped key to
+/// preserve the short continuous run up to a cut, even between frame times.
+pub fn clearance_report(d: Doc, raw: std.json.Value) -> str fails { Trouble } {
+    let v = clocked(d,raw)?
+    let std.json.Value.Object { keys, .. } = v else { fail trouble("give clearance settings as a JSON object") }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let ok = false
+        for name in ["object","probes","from","to","fps","ignore","decor","scale","span","tolerance"] {
+            if k == name { ok = true }
+        }
+        if !ok { fail trouble("unknown clearance field \"$k\"") }
+    }
+    let id = subject(d,v)?
+    let .Some(root) = d.index(id) else { fail missing(id) }
+    let probes = read_probes(d,v,id)?
+    let from = view_num(v,"from",0.0)?
+    let to = view_num(v,"to",d.length)?
+    let fps = view_num(v,"fps",24.0)?
+    let tolerance = view_num(v,"tolerance",0.001)?
+    if from < 0.0 || to > d.length || to < from || fps <= 0.0 || fps > 1000.0 || (to-from)*fps > 100000.0 {
+        fail trouble("choose 0 <= from <= to within scene, fps in (0,1000] and up to 100000 steps")
+    }
+    if tolerance < 0.0 { fail trouble("tolerance must be nonnegative") }
+    let ignore: Vec<u32> = []
+    if v.get_view("ignore") is .Some(list) {
+        if !list.is_array() { fail trouble("give ignore as a list of object names or ids") }
+        for i in 0..list.len() { ignore.push(d.objects[probe_index(d,list,i)?].id) }
+    }
+    let decor = false
+    if v.get_view("decor") is .Some(x) { decor = x.as_bool() ?? fail trouble("decor must be true or false") }
+    let cuts: Vec<f32> = []
+    for p in probes { cut_times(d,p.at,mut cuts) }
+    let meshes = Meshes.new()
+    meshes.ready(d)
+    let boxes: Vec<math.Aabb> = []
+    for mesh in meshes.all { boxes.push(round_all(mesh.p)) }
+    let obstacles: Vec<Obstacle> = []
+    let skins: u64 = 0
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.kind != .Shape || (!decor && o.decor) || hidden(d,i) { continue }
+        let skip = for top in ignore { if inside(d,i,top) { break true } } else { false }
+        if skip { continue }
+        let mesh = meshes.of(o)
+        if boxes[mesh].is_empty() { fail trouble("no triangles for ${o.name}") }
+        obstacles.push(obstacle(i,mesh,inside(d,i,id),o,boxes[mesh]))
+        if o.skin.len() > 0 { skins += 1 }
+        cut_times(d,i,mut cuts)
+    }
+    let times: Vec<f32> = [from,to]
+    for i in 1..std.f32.ceil((to-from)*fps).to_u64() {
+        let t = from+i.to_f32()/fps
+        if t < to { times.push(t) }
+    }
+    for t in cuts {
+        if t > from && t <= to {
+            times.push(std.f32.from_bits(t.to_bits()-1))
+            times.push(t)
+        }
+    }
+    std.slice.sort_f32(mut times.view_of_mut())
+    let work = Work.new()
+    let w: Vec<math.Transform> = []
+    let old: Vec<math.Transform> = []
+    d.worlds_into(from,mut old,mut work)
+    let scale = axis_lengths(old[root])
+    if v.get_view("scale") is .Some(x) { scale = vec(x,"scale")? }
+    if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 { fail trouble("expected positive reference scale") }
+    let left = root
+    let right = root
+    let span: f32 = 0.0
+    if v.get_view("span") is .Some(list) {
+        if !list.is_array() || list.len() < 2 || list.len() > 3 { fail trouble("give span as [left,right] or [left,right,metres]") }
+        left = probe_index(d,list,0)?
+        right = probe_index(d,list,1)?
+        span = old[left].translation.distance(old[right].translation)
+        if list.at_view(2) is .Some(x) { span = num(x,"span")? }
+        if span <= 0.0 || left == right { fail trouble("span needs different pivots and a positive reference distance") }
+    }
+    let drift = Extremum {}
+    let error = Extremum {}
+    let count: u64 = 0
+    let breaks: u64 = 0
+    let last: f32 = -1.0
+    for t in times {
+        if t == last { continue }
+        let restart = count == 0 || cuts.contains(t)
+        if count > 0 && restart { breaks += 1 }
+        count += 1
+        d.worlds_into(t,mut w,mut work)
+        let delta = axis_lengths(w[root]).div(scale).sub(math.Vec3.ONE).abs()
+        observe(mut drift,std.f32.max(delta.x,std.f32.max(delta.y,delta.z))*100.0,t,false)
+        if span > 0.0 {
+            let length = w[left].translation.distance(w[right].translation)
+            observe(mut error,std.f32.abs(length/span-1.0)*100.0,t,false)
+        }
+        for j in 0..probes.len() { check_path(mut probes[j],d,meshes,obstacles,old,w,last,t,restart)? }
+        std.mem.swap(mut old,mut w)
+        last = t
+    }
+    let ok = drift.value <= tolerance*100.0 && error.value <= tolerance*100.0
+    let s = "{\"samples\":$count,\"cuts\":$breaks,\"sampled_skins\":$skins,\"scale_ok\":$ok,\"reference\":"
+    put_vec(mut s,scale)
+    extreme(mut s,"scale_error_pct",drift)?
+    if span > 0.0 {
+        s.push(",\"span_m\":")
+        pose_number(mut s,span)?
+        extreme(mut s,"span_error_pct",error)?
+    }
+    s.push(",\"paths\":[")
+    for i in 0..probes.len() {
+        if i > 0 { s.push(",") }
+        put_path(mut s,d,probes[i])?
+    }
+    s.push("]}")
+    s
+}

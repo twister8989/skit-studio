@@ -1,0 +1,66 @@
+namespace capture
+
+priv fn options(args: Vec<str>) -> Options fails { studio.Trouble } {
+    let o = Options {}
+    let scaled = false
+    let i: u64 = 2
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if i >= args.len() { fail bad("missing value for $key") }
+        if key == "--scale" || key == "--distance" {
+            if scaled { fail bad("choose one scale method") }
+            if key == "--distance" {
+                if i+2 >= args.len() { fail bad("--distance needs two point IDs and metres") }
+                o.anchors = .Some((integer(args[i])?,integer(args[i+1])?))
+                i += 2
+            }
+            o.scale = number(args[i])?
+            scaled = true
+        } else if key == "--points" { o.limit = integer(args[i])? }
+        else if key == "--cameras" { o.cameras = integer(args[i])? }
+        else if key == "--cell" { o.cell = number(args[i])? }
+        else if key == "--radius" { o.radius = number(args[i])? }
+        else { fail bad("unknown option $key") }
+        i += 1
+    }
+    if !scaled || o.scale <= 0.0 { fail bad("set positive --scale or --distance") }
+    if o.limit < 1 || o.limit > 8192 || o.cameras < 1 || o.cameras > 128 { fail bad("expected 1–8192 points and 1–128 cameras") }
+    if o.cell < 0.001 || o.cell > 100.0 || o.radius < o.cell || o.radius > 10000.0 { fail bad("check cell and radius in metres") }
+    o
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { studio.Trouble } {
+    let data = std.sys.Fs.read_regular_bounded(path,67108864) ?? fail bad("cannot read $path (64 MiB limit)")
+    std.bytes.Bytes.into_str(move data) ?? fail bad("invalid UTF-8 in $path")
+}
+
+priv fn convert(args: Vec<str>) -> str needs { std.sys.Fs } fails { studio.Trouble } {
+    if args.len() < 2 || !args[1].ends_with(".skit") {
+        fail bad("usage: skit-capture model-dir output.skit (--scale metres_per_unit | --distance id_a id_b metres) [--points n --cell m --radius m --cameras n]")
+    }
+    let o = options(args)?
+    let dir = args[0]
+    let d = import_model(read("$dir/cameras.txt")?,read("$dir/images.txt")?,read("$dir/points3D.txt")?,o)?
+    let text = ""
+    studio.put_doc(mut text,d)
+    try { std.sys.Fs.write_atomic(args[1],std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail bad("cannot write Skit document")
+    }
+    let n: u64 = 0
+    for obj in d.objects { if obj.kind == .Camera { n += 1 } }
+    "{\"output\":${std.json.encode(args[1])},\"cameras\":$n,\"points\":${d.objects.len()-2-n}}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let result = convert(std.os.args())?
+            std.sys.Stdio.write_out("$result\n")?
+            0u8
+        } catch {
+            studio.Trouble { msg } => { std.sys.Stdio.eprintln(msg); 1u8 },
+            std.sys.IoError { .. } => 1u8
+        }
+    }
+}

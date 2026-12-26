@@ -1,0 +1,249 @@
+namespace review
+
+priv fn report(o: Options, s: Scan) -> str {
+    let picks: Vec<Issue> = []
+    scan_report(o,s,mut picks)
+}
+
+priv fn compare(o: Options, a: Scan, b: Scan) -> (str,u8) {
+    let picks: Vec<Issue> = []
+    compare_report(o,a,b,mut picks)
+}
+
+priv fn solid(width: u64, gray: u8) -> Frame {
+    let f = Frame { w: width, h: 18 }
+    for _ in 0..width*18 {
+        f.pixels.push(gray)
+        f.pixels.push(gray)
+        f.pixels.push(gray)
+        f.pixels.push(255)
+    }
+    measure(mut f)
+    f
+}
+
+test "interval, padding, fractional fps and cut validation" {
+    let o = options(["frames","99","--start","48","--digits","5","--fps","23.976","--cuts","52,77","--top","0","--trace"])?
+    assert path(o,49) == "frames/00049.png"
+    assert o.fps == 23.976 && o.top == 0 && o.trace
+    assert (try options(["frames","0"])).is_err()
+    assert (try options(["frames","2","--start","10","--cuts","10"])).is_err()
+    assert (try options(["frames","10","--cuts","5,3"])).is_err()
+    assert (try options(["frames","10","--cuts","10"])).is_err()
+    assert (try options(["frames","10","--jobs","0"])).is_err()
+    assert (try options(["frames","10","--fps","nan"])).is_err()
+    assert (try options(["frames","10","--fps","0"])).is_err()
+}
+
+test "read real PNG bytes, reject bad CRC and invalid PNG" {
+    let source = solid(17,69)
+    let png = image.png_encode(image.Image { w: 17, h: 18, pixels: move source.pixels })?
+    let good = Frame { data: png.clone() }
+    decode(mut good)
+    assert good.row.status == .Ok && good.row.mean == 69.0
+    png[29] = png[29]^1u8
+    let broken = Frame { data: move png }
+    decode(mut broken)
+    assert broken.row.status == .Png
+    let empty = Frame {}
+    decode(mut empty)
+    assert empty.row.status == .Png
+}
+
+test "consistent pan or fade has no warnings, detect a single returning flash once" {
+    let s = Scan {}
+    for i in 0u64..40 { append(mut s,solid(32,(50+i).to_u8()),false) }
+    let counts = [0u64;12]
+    assert ranked(s.rows,mut counts).len() == 0
+    append(mut s,solid(32,180),false)
+    append(mut s,solid(32,91),false)
+    let issues = ranked(s.rows,mut counts)
+    assert issues.len() == 1 && issues[0].kind == 5 && issues[0].peak == 40
+    assert s.rows[40].pulse == 90.0 && s.rows[40].area == 100.0
+    let o = options(["x","42","--trace","--start","8","--fps","25"])?
+    let result = report(o,s)
+    assert std.json.Value.parse(result)?.is_object()
+    assert result.contains(r#""kind":"flicker","frame":48,"sec":1.92"#)
+}
+
+test "unexpected jump versus a declared edit and a hold" {
+    let blind = Scan {}
+    let known = Scan {}
+    let levels = [62u8,63,64,160,161,162,162,162]
+    for i in 0..levels.len() {
+        append(mut blind,solid(33,levels[i]),false)
+        append(mut known,solid(33,levels[i]),i == 3)
+    }
+    let counts = [0u64;12]
+    let hits = ranked(blind.rows,mut counts)
+    assert hits.len() == 2 && counts[6] == 1 && counts[4] == 2
+    assert hits[0].first == 6 && hits[0].end == 8 && hits[1].peak == 3
+    let action = report(options(["x","8","--cuts","3"])?,known)
+    assert action.contains(r#""counts":{"duplicate":2}"#) && action.contains(r#""steps":6"#)
+}
+
+test "missing, malformed or wrong size frames fence both comparisons" {
+    let s = Scan {}
+    append(mut s,solid(20,10),false)
+    append(mut s,Frame { row: Row { status: .Missing } },false)
+    append(mut s,solid(20,210),false)
+    append(mut s,Frame { row: Row { status: .Png } },false)
+    append(mut s,solid(20,210),false)
+    append(mut s,solid(30,90),false)
+    append(mut s,solid(20,20),false)
+    let o = options(["x","7","--top","1","--trace"])?
+    let result = report(o,s)
+    assert std.json.Value.parse(result)?.is_object()
+    assert s.valid == 4 && result.contains(r#""steps":0"#)
+    assert result.contains(r#""counts":{"missing":1,"bad_png":1,"size":1}"#)
+    assert result.contains(r#""events":3,"ranked":[{"kind":"missing","frame":1,"sec":0.042}]"#)
+}
+
+test "shadow and highlight detail and single-channel clipping use individual pixels" {
+    let s = Scan {}
+    append(mut s,solid(64,0),false)
+    append(mut s,solid(64,255),true)
+    let f = solid(64,90)
+    for i in 0..64u64*9 { f.pixels[4*i] = 255 }
+    f.tiles = []
+    measure(mut f)
+    append(mut s,move f,true)
+    assert s.rows[0].black == 100.0 && s.rows[1].white == 100.0
+    assert s.rows[2].clipped == 50.0 && s.rows[2].white == 0.0
+    let counts = [0u64;12]
+    assert ranked(s.rows,mut counts).len() == 3
+    assert counts[7] == 1 && counts[8] == 1 && counts[9] == 1
+}
+
+test "two steps of movement in one filename and a near hold inside smooth motion" {
+    let s = Scan {}
+    for gray in [50u8,54,58,62,70,74,78,82,83,87,91,95] { append(mut s,solid(20,gray),false) }
+    let counts = [0u64;12]
+    let hits = ranked(s.rows,mut counts)
+    assert hits.len() == 2 && counts[10] == 2
+    assert hits[0].peak == 4 && hits[1].peak == 8
+}
+
+test "a local light flashes, a moving background does not" {
+    for sweep in [false,true] {
+        let s = Scan {}
+        for i in 0u64..3 {
+            let f = solid(32,if sweep { (40+30*i).to_u8() } else { 70u8 })
+            for j in 0u64..54 {
+                let v = if i == 1 { 96u8 } else { 70u8 }
+                for k in 0u64..3 { f.pixels[4*j+k] = v }
+            }
+            f.tiles = []
+            measure(mut f)
+            append(mut s,move f,false)
+        }
+        assert s.rows[1].pulse > 2.0 && s.rows[1].area >= 9.0
+        assert flash(s.rows[1]) != sweep
+    }
+}
+
+test "transient white specks are counted, persistent highlights and edits are ignored" {
+    for mode in 0u64..3 {
+        let s = Scan {}
+        for i in 0u64..3 {
+            let f = solid(96,55)
+            if i == 1 || mode == 1 {
+                for j in 1u64..11 {
+                    let p = 4*(4*96+3*j)
+                    for k in 0u64..3 { f.pixels[p+k] = 255 }
+                }
+                f.tiles = []
+                measure(mut f)
+            }
+            append(mut s,move f,mode == 2 && i == 2)
+        }
+        let counts = [0u64;12]
+        let _ = ranked(s.rows,mut counts)
+        if mode == 0 { assert s.rows[1].sparks == 10 && counts[11] == 1 }
+        else { assert counts[11] == 0 }
+    }
+}
+
+test "one stray frame in three compared by appearance even at equal mean exposure" {
+    let s = Scan {}
+    for n in 0u64..3 {
+        let f = solid(32,40)
+        let start = if n == 1 { 288u64 } else { 0u64 }
+        for y in start..start+288 {
+            for k in 0u64..3 { f.pixels[4*y+k] = 180 }
+        }
+        f.tiles = []
+        measure(mut f)
+        append(mut s,move f,false)
+    }
+    let result = report(options(["x","3"])?,s)
+    assert result.contains(r#""counts":{"jump":1}"#)
+    assert result.contains(r#""kind":"jump","frame":1"#)
+    assert result.contains(r#""returns":true"#)
+}
+
+test "a narrow bright object sweeps past with constant exposure" {
+    let s = Scan {}
+    for n in 0u64..3 {
+        let f = solid(32,50)
+        for j in 0u64..18 {
+            for k in 0u64..3 { f.pixels[4*(j*32+5*n)+k] = 210 }
+        }
+        f.tiles = []
+        measure(mut f)
+        append(mut s,move f,false)
+    }
+    assert s.rows[1].pulse > 4.0 && !flash(s.rows[1])
+    let counts = [0u64;12]
+    assert ranked(s.rows,mut counts).len() == 0
+}
+
+test "compare ranks newly introduced findings and resolved clipping on different image sizes" {
+    let o = options(["new","4","--against","prior","--start","12","--reject-new","--trace"])?
+    let a = Scan {}
+    let b = Scan {}
+    for i in 0u64..4 {
+        append(mut a,solid(40,if i == 1 { 255u8 } else { 100u8+i.to_u8() }),false)
+        append(mut b,solid(32,100u8+i.to_u8()),false)
+    }
+    let (fixed,ok) = compare(o,a,b)
+    assert ok == 0 && std.json.Value.parse(fixed)?.is_object()
+    assert fixed.contains(r#""white_pct":[100,0]"#)
+    assert fixed.contains(r#""new":[],"gone":[{"#)
+    assert fixed.contains(r#""frame":13"#)
+    let (regressed,code) = compare(o,b,a)
+    assert code == 3 && regressed.contains(r#""white_pct":[0,100]"#)
+    let soft = options(["new","4","--against","prior","--top","0"])?
+    let (short,soft_code) = compare(soft,b,a)
+    assert soft_code == 0 && short.contains(r#""new":[],"gone":[]"#) && !short.contains("trace")
+}
+
+test "compare only counts overlapping frames once and splits runs on either side" {
+    let o = options(["b","5","--reject-new","--against","a"])?
+    let a = Scan {}
+    let b = Scan {}
+    for i in 0u64..5 {
+        append(mut a,solid(32,if i == 2 { 255u8 } else { 120u8 }),true)
+        append(mut b,solid(32,255),true)
+    }
+    let (same,code) = compare(o,b,b)
+    assert code == 0 && same.contains(r#""retained":5,"new_runs":0"#)
+    for i in 0u64..5 { a.rows[i].cut = false; b.rows[i].cut = false }
+    let (changed,bad) = compare(o,a,b)
+    assert bad == 3 && changed.contains(r#""retained":1,"new_runs":2"#)
+    assert changed.contains(r#""range":[0,2]"#) && changed.contains(r#""range":[3,5]"#)
+}
+
+test "a gap is never counted as an improvement" {
+    let o = options(["b","1","--against","a"])?
+    assert (try options(["x","1","--against",""])).is_err()
+    assert (try options(["x","1","--reject-new"])).is_err()
+    assert (try options(["x","1","--against","a","--against","b"])).is_err()
+    let a = Scan {}
+    let b = Scan {}
+    append(mut a,solid(32,255),false)
+    append(mut b,Frame { row:Row { status:.Missing } },false)
+    let (result,code) = compare(o,a,b)
+    assert code == 1 && std.json.Value.parse(result)?.is_object()
+    assert result.contains("missing") && !result.contains("gone")
+}

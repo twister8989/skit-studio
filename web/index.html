@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Skit studio</title>
+<meta name="description" content="Build, animate and export 3D scenes in the Skit browser studio.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1b1a21);--soft:light-dark(#f1eff4,#26242e);--line:light-dark(#dcd8e2,#39363f);--ink:light-dark(#1d1a26,#f1eff5);--dim:light-dark(#655f72,#a39db0);--hot:#ff5a3c;--hotink:light-dark(#c8351a,#ff8a72);--ai:light-dark(#007e6e,#3fd0ba)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+button{border:0;background:none;padding:0;cursor:pointer;border-radius:8px}
+button:disabled{opacity:.35;cursor:default}
+:focus-visible{outline:2px solid var(--hot);outline-offset:1px}
+input,select,textarea{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:6px 8px;width:100%}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<style>
+#app{height:100%;display:grid;grid-template:48px minmax(0,1fr) auto/minmax(0,1fr) 308px}
+header{grid-column:1/-1;display:flex;align-items:center;gap:6px;padding:0 10px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+header b{font-weight:700;font-size:19px;letter-spacing:-.02em;color:var(--hotink)}
+#title{width:130px;border-color:transparent;font-weight:500;flex:0 1 130px}
+header>*{flex:none}#export{width:84px;border-color:transparent;padding:6px 2px}#export:hover{background:var(--line)}#title{flex:0 1 130px;min-width:76px}header .sp{flex:1}
+@media(max-width:480px){header b{display:none}.ic{padding:0 6px}header .sp{display:none}}
+.set{display:flex;flex:none;background:var(--soft);border-radius:10px;padding:3px;gap:2px}
+.set button,.ic{min-width:34px;height:34px;padding:0 9px;display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:none}
+.set button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.set button:not([aria-pressed=true]):hover,.ic:hover{background:var(--line)}
+svg.i{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+</style>
+<div id="app">
+<header>
+  <b>Skit</b>
+  <input id="title" aria-label="Scene name" value="Untitled">
+  <div class="set" id="modes" role="group" aria-label="Handles"></div>
+  <button class="ic" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo"><svg class="i" viewBox="0 0 24 24"><path d="M8 5 4 9l4 4M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+  <button class="ic" id="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><svg class="i" viewBox="0 0 24 24"><path d="m16 5 4 4-4 4M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+  <span class="sp"></span>
+  <button class="ic" id="new">New</button>
+  <button class="ic" id="open">Open</button>
+  <button class="ic" id="save" title="Download the scene as a .skit file (Ctrl+S)">Save</button>
+  <select id="export" aria-label="Export"><option value="">Export</option><option value="glb">Game model (.glb)</option><option value="video">Video of the scene</option><option value="png">Picture of this moment</option></select>
+  <input type="file" id="file" accept=".skit,.json" hidden>
+</header>
+
+<style>
+#view{position:relative;background:#dfe0dd;overflow:hidden;touch-action:none}
+#gl{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;outline-offset:-3px}
+#shapes{position:absolute;left:10px;top:10px;display:grid;gap:3px;background:var(--bg);border-radius:12px;padding:4px;max-height:calc(100% - 20px);overflow-y:auto;scrollbar-width:none;box-shadow:0 2px 10px #0002}
+#shapes button{width:36px;height:36px;display:grid;place-items:center;flex:none}
+#shapes button:hover{background:var(--soft)}
+#views{position:absolute;right:10px;top:10px;display:flex;gap:4px}
+#views select{width:auto;box-shadow:0 2px 10px #0002;height:36px}
+#hint{position:absolute;left:62px;bottom:10px;right:10px;color:#3b3745;font-size:13px;pointer-events:none}
+#toast{position:absolute;left:50%;top:14px;translate:-50% 0;max-width:min(440px,calc(100% - 130px));background:var(--ink);color:var(--bg);padding:9px 14px;border-radius:10px;opacity:0;transition:opacity .15s;pointer-events:none;font-size:14px}
+#toast.on{opacity:1}
+</style>
+<main id="view">
+  <canvas id="gl" tabindex="0" aria-label="3D view. Drag to look around, click an object to select it."></canvas>
+  <div id="shapes" role="group" aria-label="Add a shape"></div>
+  <div id="views"><select id="cam" aria-label="View"></select></div>
+  <div id="hint">Drag to look around. Shift-drag to pan, scroll to zoom.</div>
+  <div id="toast" role="status"></div>
+</main>
+
+<style>
+aside{grid-row:2/4;grid-column:2;border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+#tabs{display:flex;border-bottom:1px solid var(--line);flex:none}
+#tabs button{flex:1;height:42px;border-radius:0;color:var(--dim);font-size:14px}
+#tabs button[aria-selected=true]{color:var(--ink);font-weight:500;box-shadow:inset 0 -3px var(--hot)}
+.tab{flex:1;overflow-y:auto;padding:14px;min-height:0}
+.tab[hidden]{display:none}
+.row{display:grid;grid-template-columns:62px repeat(3,minmax(0,1fr));gap:5px;align-items:center;margin-bottom:7px}
+.row label{color:var(--dim);font-size:14px}
+.row input{padding:6px 5px;text-align:right;font-variant-numeric:tabular-nums}
+.row .wide{grid-column:2/-1;text-align:left}
+.row input[type=color]{height:34px;padding:3px}
+.row input[type=range]{accent-color:var(--hot);padding:0;border:0;grid-column:2/-1}
+.keyed input{border-color:var(--hot)}
+.btn{background:var(--soft);padding:8px 12px;min-height:36px}.btn:hover{background:var(--line)}
+.btn.go{background:var(--ai);color:light-dark(#fff,#0c2520);font-weight:500}
+.acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.empty{color:var(--dim);margin:0 0 10px}
+.li{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:6px 8px;min-height:34px}
+.li:hover{background:var(--soft)}.li[aria-current=true]{background:var(--ink);color:var(--bg)}
+.li i{width:12px;height:12px;border-radius:4px;flex:none}
+.li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li small{margin-left:auto;color:var(--dim);flex:none}.li[aria-current=true] small{color:inherit}
+#storage{padding:9px 14px;border-top:1px solid var(--line);font-size:13px;color:var(--dim)}
+#storage label{display:flex;align-items:center;gap:7px;cursor:pointer}
+#storage input{width:16px;height:16px;margin:0;accent-color:var(--hot)}
+#storage p{margin:3px 0 0}
+#team{flex-direction:column;display:flex}#team[hidden]{display:none}#team h3{font-size:14px;font-weight:500;color:var(--dim);margin:14px 0 6px}
+#who{display:grid;gap:6px}#who div{display:flex;gap:8px;align-items:baseline}#who b{font-weight:500}#who small{color:var(--dim);margin-left:auto}#who small.on{color:var(--ai)}
+#jobs p,#posts p{margin:0 0 7px;overflow-wrap:anywhere}#jobs .ok{color:var(--dim)}#jobs small,#posts b{color:var(--dim);font-weight:500}#posts .me b{color:var(--hotink)}
+#posts{flex:1;overflow-y:auto;min-height:80px}#tell{display:grid;gap:6px;flex:none}#tell textarea{resize:none;height:62px}
+#ruler em.beat{color:var(--hotink);top:0;font-size:12px;background:var(--bg);padding:0 3px;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:1}
+</style>
+<aside>
+  <div id="tabs" role="tablist"></div>
+  <section class="tab" id="object" role="tabpanel" hidden></section>
+  <section class="tab" id="scene" role="tabpanel" hidden></section>
+  <section class="tab" id="steps" role="tabpanel" hidden></section>
+  <section class="tab" id="team" role="tabpanel" hidden>
+    <div id="who"></div><h3>Jobs</h3><div id="jobs"></div><h3>Messages</h3><div id="posts"></div>
+    <form id="tell"><textarea id="word" aria-label="Message the agents" placeholder="Make the mug red, and slow down the fall"></textarea><button class="btn go">Send to everyone</button></form>
+  </section>
+  <div id="storage" hidden>
+    <label><input type="checkbox" id="autosave" autocomplete="off" aria-describedby="storage-help">Autosave in this browser</label>
+    <p id="storage-help">Use Save to download a .skit file.</p>
+  </div>
+</aside>
+
+<style>
+#time{grid-column:1;border-top:1px solid var(--line);height:176px;display:flex;flex-direction:column;min-height:0}
+#bar{display:flex;align-items:center;gap:6px;padding:6px 10px;flex:none;overflow-x:auto;scrollbar-width:none}
+#bar>*{flex:none;white-space:nowrap}
+#play{background:var(--hot);color:#2a0b04;width:44px;height:36px;display:grid;place-items:center;flex:none}
+#now{font-variant-numeric:tabular-nums;font-weight:500;width:58px;flex:none}
+#bar label{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:14px;flex:none}
+#bar input[type=number]{width:62px}#bar input[type=checkbox]{width:18px;height:18px;accent-color:var(--hot)}
+#bar select{width:auto}
+#curves{flex:1;display:grid;grid-template:minmax(0,1fr)/104px minmax(0,1fr);min-height:0;overflow:hidden}#curves[hidden]{display:none}#pickch{padding:4px 8px;overflow-y:auto;font-size:14px}#pickch button{display:flex;gap:7px;align-items:center;width:100%;height:26px;color:var(--dim)}#pickch button[aria-pressed=true]{color:var(--ink)}#pickch i{width:12px;height:3px;border-radius:2px}#pickch button[aria-pressed=false] i{opacity:.3}
+#cv{width:100%;height:100%;display:block;touch-action:none;outline-offset:-3px}#time.tall{height:264px}.btn[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+#rows{flex:1;overflow-y:auto;position:relative;user-select:none;touch-action:pan-y}
+.tr{display:grid;grid-template-columns:112px minmax(0,1fr);height:28px;border-top:1px solid var(--line)}
+.tr>span{padding:4px 8px;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tr.on>span{color:var(--hotink);font-weight:500}
+.step{display:grid;grid-template-columns:auto 1fr auto;gap:4px 8px;align-items:center;padding:8px 10px;margin:0 0 6px;border-radius:10px;background:var(--soft)}
+.step b{font-weight:600;text-transform:capitalize}.step span{color:var(--dim)}.step .nums{grid-column:1/-1;display:flex;gap:6px;align-items:center}.step .nums small{min-width:34px;color:var(--dim)}.step .nums small:empty{display:none}.step .nums input{flex:1;min-width:0}
+.step .x{grid-column:3;grid-row:1;width:28px;height:28px;border-radius:8px;color:var(--dim);font-size:18px;line-height:1}.step .x:hover{background:var(--line);color:var(--ink)}
+.seg{display:flex;gap:4px;padding:4px;border-radius:10px;background:var(--soft);margin-bottom:8px}.seg button{flex:1;padding:7px 0;border-radius:7px}.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.lane{position:relative;margin-right:14px;touch-action:none}
+.lane button{position:absolute;top:7px;width:13px;height:13px;margin-left:-6.5px;rotate:45deg;border-radius:3px;background:var(--dim)}
+.lane button::after{content:"";position:absolute;inset:-8px -5px}
+.lane button.pin{rotate:none;height:5px;top:11px;margin:0;border-radius:3px;opacity:.55}
+.tr.on .lane button{background:var(--ink)}.lane button.pick{background:var(--hot)!important}
+#ruler{height:22px;border-top:0;position:sticky;top:0;background:var(--bg);z-index:2}
+#ruler em{position:absolute;font-style:normal;font-size:13px;color:var(--dim);translate:-50% 0;pointer-events:none}
+#head{position:absolute;top:0;bottom:0;width:2px;background:var(--hot);pointer-events:none;z-index:3;margin-left:-1px}
+#head::before{content:"";position:absolute;top:0;left:-5px;border:6px solid transparent;border-top:8px solid var(--hot)}
+@media(max-width:759px){
+ #app{grid-template:48px minmax(200px,1fr) auto minmax(150px,34%)/minmax(0,1fr)}
+ aside{grid-row:4;grid-column:1;border-left:0;border-top:1px solid var(--line)}
+ #time{height:130px}.tab{padding:10px}#hint{display:none}#shapes{grid-auto-flow:column;overflow:auto;right:10px;max-width:calc(100% - 20px);width:max-content}#shapes button{width:38px}#views{top:auto;bottom:10px}.tr{grid-template-columns:84px minmax(0,1fr)}
+}
+</style>
+<section id="time" aria-label="Timeline">
+  <div id="bar">
+    <button id="play" aria-label="Play" title="Play (space)"><svg class="i" viewBox="0 0 24 24" style="fill:currentColor"><path d="M7 5v14l11-7z"/></svg></button>
+    <span id="now">0.00s</span>
+    <button class="btn" id="setkey" title="Record where the selected object is (K)">Set key</button>
+    <select id="ease" aria-label="How this key moves to the next" title="How this key moves to the next"><option>smooth</option><option>linear</option><option>in</option><option>out</option><option>overshoot</option><option>bounce</option><option>spring</option><option>rest</option><option>hold</option></select>
+    <button class="btn" id="delkey" title="Delete the picked key">Delete key</button>
+    <button class="btn" id="curvesbtn" aria-pressed="false" title="Show how the selected object's numbers change (C)">Curves</button>
+    <label title="Moving things records a key by itself"><input type="checkbox" id="auto">Auto key</label>
+    <label>Length <input type="number" id="len" min="0.5" max="600" step="0.5" value="5">s</label>
+  </div>
+  <div id="rows"></div>
+  <div id="curves" hidden><div id="pickch"></div><canvas id="cv" tabindex="0" aria-label="Curves of the selected object. Drag a point to change its time and value."></canvas></div>
+</section>
+</div>
+<script src="engine.js"></script>
+<script src="studio.js"></script>
+</body>
+</html>

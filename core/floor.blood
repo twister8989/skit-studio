@@ -1,0 +1,101 @@
+namespace studio
+
+/// Deterministic PCG output for stagger, tone and roughness variation.
+@overflow(wrap)
+priv fn board_sample(mut state: u32) -> f32 {
+    state = state * 747796405 + 2891336453
+    let x = ((state >> ((state >> 28) + 4)) ^ state) * 277803737
+    ((x ^ (x >> 22)) >> 8).to_f32() * (1.0 / 16777216.0)
+}
+
+priv fn board_tone(color: u32, gain: f32) -> u32 {
+    let c: u32 = 0
+    for shift in [16u32,8u32,0u32] {
+        let value = ((color >> shift) & 255).to_f32()*gain
+        c = c*256 + std.f32.clamp(value+0.5,0.0,255.0).to_u32()
+    }
+    c
+}
+
+priv fn floor_option(v: std.json.Value, key: str, base: f32, low: f32, high: f32) -> f32 fails { Trouble } {
+    let value = opt_num(v,key,base)?
+    if value < low || value > high { fail trouble("floor $key must be between $low and $high") }
+    value
+}
+
+/// A local XZ rectangle with its origin at the centre of the top surface.
+/// Each board is an ordinary editable box. The backing closes the gaps.
+priv fn floor_boards(d: Doc, v: std.json.Value) -> Vec<Cmd> fails { Trouble } {
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let ok = for key in ["op","size","name","parent","pos","turn","material","color","rough","metal",
+                        "seed","boardWidth","boardLength","thickness","gap","bevel","variation"] {
+                if k == key { break true }
+            } else { false }
+            if !ok { fail trouble("unknown floor field \"$k\"") }
+        }
+    }
+    let dim = v.get_view("size") ?? fail trouble("floor needs size [width,depth] in metres")
+    if !dim.is_array() || dim.len() != 2 { fail trouble("floor size is [width,depth] in metres") }
+    let width = num(dim.at_view(0) ?? fail trouble("floor width missing"),"width")?
+    let depth = num(dim.at_view(1) ?? fail trouble("floor depth missing"),"depth")?
+    if width < 0.05 || depth < 0.05 || width > 100.0 || depth > 100.0 {
+        fail trouble("floor width and depth should each be between 0.05 and 100 metres")
+    }
+    let request = if v.get_view("name") is .Some(x) { text(x,"name")? } else { "Floor" }
+    if request.trim() == "" || request.len() > 192 { fail trouble("give the floor a name of 1–192 bytes") }
+    let name = d.free_name(request,0)
+    let parent = if v.get_view("parent") is .Some(x) { find(d,x)? } else { 0u32 }
+    let pos = if v.get_view("pos") is .Some(x) { vec(x,"pos")? } else { math.Vec3.ZERO }
+    let turn = if v.get_view("turn") is .Some(x) { vec(x,"turn")? } else { math.Vec3.ZERO }
+    let material = if v.get_view("material") is .Some(x) { text(x,"material")? } else { "oak" }
+    let (base,r,m) = finish_preset(material)?
+    let color = if v.get_view("color") is .Some(x) { read_color(x)? } else { base }
+    let rough = floor_option(v,"rough",r,0.0,1.0)?
+    let metal = floor_option(v,"metal",m,0.0,1.0)?
+    let variation = floor_option(v,"variation",0.12,0.0,0.5)?
+    let seed = if v.get_view("seed") is .Some(x) { x.as_u64() ?? fail trouble("use a nonnegative integer seed") } else { 1u64 }
+    if seed > 4294967295 { fail trouble("use a 32-bit unsigned seed") }
+    let state = seed.to_u32()
+    let wide = floor_option(v,"boardWidth",0.17,0.04,5.0)?
+    let long = floor_option(v,"boardLength",1.5,0.10,10.0)?
+    let thick = floor_option(v,"thickness",0.014,0.004,0.25)?
+    let gap = floor_option(v,"gap",0.001,0.0,0.01)?
+    let bevel = floor_option(v,"bevel",0.0006,0.0,std.f32.min(0.003,thick*0.2))?
+    let made = if bevel == 0.0 { "" } else { "{\"steps\":[{\"bevel\":$bevel}]}" }
+    let rows = std.f32.max(1.0,std.f32.round(width/wide)).to_u32()
+    if rows > 1024 || d.next > 0xffff_fbfd { fail trouble("too many floor boards") }
+    // Interior gaps only. Fit both outer edges to the requested dimensions.
+    let pitch = (width+gap)/rows.to_f32()
+    let id = d.next
+    let out: Vec<Cmd> = []
+    out.push(Cmd.Add(Object { id, name:name.clone(), kind:.Group, parent, pos, turn, tracks:[], pins:[] }))
+    if gap > 0.0 {
+        out.push(Cmd.Add(Object { id:0, name:"$name joints", parent:id, pos:v3(0.0,-thick-0.001,0.0),
+            size:v3(width,0.002,depth), color:board_tone(color,0.4), rough:0.82, tracks:[], pins:[] }))
+    }
+    let count: u32 = 0
+    for i in 0..rows {
+        let x = -width*0.5 + (pitch-gap)*0.5 + i.to_f32()*pitch
+        let start: f32 = 0.0
+        let j: u32 = 0
+        while start < depth {
+            count += 1
+            if count > 1024 { fail trouble("floor exceeds 1024 boards. Increase boardWidth or boardLength") }
+            // Alternate short and long starts. Absorb narrow final slivers.
+            let cut = if j > 0 { 0.9 } else if i % 2 == 0 { 0.28 } else { 0.71 }
+            let end = start + long*(cut + 0.2*board_sample(mut state))
+            if depth <= long || depth-end < gap + long*0.23 { end = depth }
+            let tone = board_tone(color,1.0 + variation*(2.0*board_sample(mut state)-1.0))
+            let sheen = std.f32.clamp(rough+variation*0.6*(board_sample(mut state)-0.5),0.0,1.0)
+            let plank = Object { id:0, name:"$name plank ${i+1}.${j+1}", parent:id,
+                pos:v3(x,-thick*0.5,(start+end-depth)*0.5), size:v3(pitch-gap,thick,end-start),
+                made:made.clone(), color:tone, rough:sheen, metal, tracks:[], pins:[] }
+            out.push(Cmd.Add(move plank))
+            start = end+gap
+            j += 1
+        }
+    }
+    move out
+}

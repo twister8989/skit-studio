@@ -1,0 +1,21 @@
+{"part":{"name":"Cork board","kind":"model","about":"Cork board with pinned notes","tags":["notice","wall","office"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.9,0.6816,0.0411],"count":18},"skit":1,"name":"Cork board","next":20,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Cork board","kind":"group"},
+{"id":2,"name":"Cork board body","kind":"group","parent":1,"pos":[-0.0,0.34077668,-0.00961165],"scale":[0.4368932,0.4368932,0.4368932]},
+{"id":3,"name":"Cork","kind":"shape","shape":"box","parent":2,"size":[1.9,1.4,0.03],"color":"#7c5a3c","rough":0.98},
+{"id":4,"name":"Cork frame","kind":"shape","shape":"box","steps":[{"cut":"box","size":[1.88,1.38,0.3]},{"bevel":0.01}],"parent":2,"pos":[0,0,0.01],"size":[2.06,1.56,0.07],"color":"#3b2c24"},
+{"id":5,"name":"Pinned 1","kind":"group","parent":2,"pos":[-0.5,0.53,0.024],"turn":[0,0,4]},
+{"id":6,"name":"Pinned 2","kind":"group","parent":2,"pos":[0.12,0.48,0.024],"turn":[0,0,-6]},
+{"id":7,"name":"Pinned 3","kind":"group","parent":2,"pos":[0.55,0.25,0.024],"turn":[0,0,3]},
+{"id":8,"name":"Pinned 4","kind":"group","parent":2,"pos":[-0.05,-0.17,0.024],"turn":[0,0,8]},
+{"id":9,"name":"Pinned 5","kind":"group","parent":2,"pos":[-0.62,-0.3,0.024],"turn":[0,0,-5]},
+{"id":10,"name":"Pinned 1 paper","kind":"shape","shape":"box","parent":5,"pos":[0,-0.33,0],"size":[0.55,0.72,0.006],"color":"#b7ae9b","rough":0.95},
+{"id":11,"name":"Pinned 1 pin","kind":"shape","shape":"ball","parent":5,"pos":[0,0,0.02],"size":[0.05,0.05,0.05],"color":"#a8473f","rough":0.4},
+{"id":12,"name":"Pinned 2 paper","kind":"shape","shape":"box","parent":6,"pos":[0,-0.18,0],"size":[0.42,0.42,0.006],"color":"#a88a3c","rough":0.95},
+{"id":13,"name":"Pinned 2 pin","kind":"shape","shape":"ball","parent":6,"pos":[0,0,0.02],"size":[0.05,0.05,0.05],"color":"#3f6b8f","rough":0.4},
+{"id":14,"name":"Pinned 3 paper","kind":"shape","shape":"box","parent":7,"pos":[0,-0.3,0],"size":[0.5,0.66,0.006],"color":"#a9a596","rough":0.95},
+{"id":15,"name":"Pinned 3 pin","kind":"shape","shape":"ball","parent":7,"pos":[0,0,0.02],"size":[0.05,0.05,0.05],"color":"#a8473f","rough":0.4},
+{"id":16,"name":"Pinned 4 paper","kind":"shape","shape":"box","parent":8,"pos":[0,-0.18,0],"size":[0.42,0.42,0.006],"color":"#8f5f5a","rough":0.95},
+{"id":17,"name":"Pinned 4 pin","kind":"shape","shape":"ball","parent":8,"pos":[0,0,0.02],"size":[0.05,0.05,0.05],"color":"#3f6b8f","rough":0.4},
+{"id":18,"name":"Pinned 5 paper","kind":"shape","shape":"box","parent":9,"pos":[0,-0.12,0],"size":[0.36,0.3,0.006],"color":"#7f95a5","rough":0.95},
+{"id":19,"name":"Pinned 5 pin","kind":"shape","shape":"ball","parent":9,"pos":[0,0,0.02],"size":[0.05,0.05,0.05],"color":"#a8473f","rough":0.4}
+]}

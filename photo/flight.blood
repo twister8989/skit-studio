@@ -1,0 +1,198 @@
+/// A deterministic film pass for animation. Primary and secondary visibility use Skit
+/// Photo's Embree scene and interpolated normals. Use the studio's analytic materials
+/// for temporally stable direct lighting, plus waves, reflected scenery and air.
+namespace photo
+
+@derive(Copy)
+priv struct Atmosphere {
+    fog: math.Vec3
+    haze: f32
+    water: bool
+    level: f32
+    clock: f32
+    energy: f32
+    reflected: f32
+    sun_disk: f32
+}
+
+@derive(Copy)
+priv struct AirPixel {
+    c: math.Vec3 = math.Vec3.ZERO
+    depth: f32 = 10000.0
+}
+
+priv fn sky_light(w: World, ray: math.Vec3, a: Atmosphere) -> math.Vec3 {
+    let glow = std.f32.max(0.0,1.0-ray.dot(w.sky.to))
+    let intensity = a.sun_disk*(0.0008/(glow+0.0005)+4.0*(1.0-std.f32.smoothstep(0.0005,0.0006,glow)))
+    w.sky.back(ray.y).scale(a.energy).add(w.sky.sun.scale(intensity))
+}
+
+priv fn weather(w: World, ray: math.Vec3, a: Atmosphere, distance: f32, base: math.Vec3) -> math.Vec3 {
+    let far = std.f32.max(0.0,distance-4.0)
+    let haze = 1.0-std.f32.exp(-far*a.haze)
+    let soft = std.f32.max(0.0,ray.dot(w.sky.to))
+    base.lerp(a.fog.add(w.sky.sun.scale(a.sun_disk*0.10*soft*soft*soft*soft)),haze)
+}
+
+priv fn jet(w: World, origin: math.Vec3, dir: math.Vec3, a: Atmosphere) -> AirPixel needs { Rays } {
+    let ray = dir
+    let start = origin
+    let pixel = AirPixel {}
+    let shine = 1.0
+    let hit: [f32;6] = [0.0;6]
+    for k in 0..2 {
+        let face = Rays.hit(w.id,start.x,start.y,start.z,ray.x,ray.y,ray.z,mut hit)
+        if face == 0xffffffff {
+            pixel.c = pixel.c.add(sky_light(w,ray,a).scale(shine))
+            break
+        }
+        let p = start.add(ray.scale(hit[0]))
+        let ng = studio.unit(studio.v3(hit[3],hit[4],hit[5]))
+        if ng.dot(ray)>0.0 { ng = ng.neg() }
+        let j = face.to_u64()*3
+        let n = studio.unit(w.tri.normal[w.tri.ix[j]].scale(1.0-hit[1]-hit[2]).add(w.tri.normal[w.tri.ix[j+1]].scale(hit[1])).add(w.tri.normal[w.tri.ix[j+2]].scale(hit[2])))
+        if n.dot(ng)<0.0 { n = n.neg() }
+        if n.dot(ray)>0.0 { n = ng }
+        let m = w.mats[w.tri.owner[face]]
+        let s = m.surface
+        let lake = a.water && k == 0 && std.f32.abs(p.y-a.level)<0.035 && n.y>0.9 && s.base.x<0.16 && m.emission<0.2
+        if lake {
+            let t = a.clock
+            let f = 1.0/(1.0+hit[0]*0.022)
+            let u = std.f32.sin(p.x*3.4+p.z*3.7+t*2.2)+std.f32.sin(p.z*1.4+p.x*0.95+t*1.35)*1.5
+            let v = std.f32.sin(p.x*8.6-p.z*11.2+u+t*3.2)+std.f32.sin(p.z*19.3+p.x*3.3+t*2.9)
+            n = studio.unit(studio.v3(f*(v*0.017+u*0.012),1.0,f*(v*0.035+u*0.032)))
+            s.rough = 0.20
+        }
+        start = p.add(ng.scale(0.0006))
+        let visible = if k == 0 && n.dot(w.sky.to)>0.0 && w.sun>0.0 && Rays.blocked(w.id,start.x,start.y,start.z,w.sky.to.x,w.sky.to.y,w.sky.to.z,500.0)!=0 { 0.0 } else { w.sun }
+        let lit = w.sky.shade(p,s.base,n,ray.neg(),s.rough,s.metal,m.emission,visible)
+        let nv = std.f32.clamp(-ray.dot(n),0.0,1.0)
+        let f = 1.0-nv
+        let weight = if k>0 { 0.0 } else if lake { 0.24+0.65*f*f*f } else { a.reflected*std.f32.max(0.0,1.0-1.65*s.rough)*(0.28*s.metal+0.24*f*f*f) }
+        if k == 0 { pixel.depth = hit[0] }
+        if k == 0 && !lake && s.metal<0.88 {
+            lit = lit.add(studio.v3(0.19,0.36,0.5).mul(s.base).scale(f*f*0.35))
+        }
+        let out = weather(w,ray,a,hit[0],limit(lit,10.0))
+        pixel.c = pixel.c.add(out.scale(shine*(1.0-weight)))
+        if weight < 0.017 { break }
+        shine = weight
+        ray = ray.add(n.scale(2.0*nv))
+    }
+    pixel
+}
+
+priv fn air_sample(w: World, c: Film, a: Atmosphere, i: u32) -> AirPixel needs { Rays } {
+    let v = c.view
+    let l = v.lens
+    let x = (i%c.width).to_f32()+0.5-v.cx
+    let y = v.cy-0.5-(i/c.width).to_f32()
+    let center = l.fwd.add(l.right.scale(x/v.focal)).add(l.up.scale(y/v.focal))
+    if c.samples == 1 { return jet(w,l.eye,studio.unit(center),a) }
+    let pixel = AirPixel {}
+    let n = std.num.min(c.samples,4u32)
+    let ox: [f32;4] = [0.125,-0.125,0.375,-0.375]
+    let oy: [f32;4] = [-0.375,0.375,0.125,-0.125]
+    for k in 0..n {
+        let u = if n == 2 { if k == 0 { 0.25 } else { -0.25 } } else { ox[k] }
+        let t = if n == 2 { u } else { oy[k] }
+        let d = center.add(l.right.scale(u/v.focal)).add(l.up.scale(t/v.focal))
+        let s = jet(w,l.eye,studio.unit(d),a)
+        pixel.c = pixel.c.add(s.c)
+        pixel.depth = std.f32.min(pixel.depth,s.depth)
+    }
+    pixel.c = pixel.c.scale(1.0/n.to_f32())
+    pixel
+}
+
+/// Local contact darkening with opposite pairs. On a smooth slope the offsets cancel.
+priv fn contact(pixels: Vec<AirPixel>, i: u64, w: u64, x: u64) -> f32 {
+    let d = pixels[i].depth
+    if d>60.0 || i<8*w || i+8*w>=pixels.len() || x<8 || x+8>=w { return 1.0 }
+    let occlusion = 0.0
+    for j in [2u64,2*w,w*3+3,w*3-3,7*w+2,7u64] {
+        let a = (d-pixels[i-j].depth)/d
+        let b = (d-pixels[i+j].depth)/d
+        let l = std.f32.clamp(a*34.0,-1.0,1.0)
+        let r = std.f32.clamp(b*34.0,-1.0,1.0)
+        let fade = 1.0-std.f32.smoothstep(0.03,0.16,std.f32.min(std.f32.abs(a),std.f32.abs(b)))
+        occlusion += std.f32.max(0.0,l+r)*fade
+    }
+    1.0-std.f32.min(0.50,occlusion*0.074)
+}
+
+/// Bidirectional rotating signal. Approximate the light scattered along each ray by
+/// its closest approach to the cone axis, clipped against the first visible surface.
+@derive(Copy)
+priv struct Signal {
+    p: math.Vec3 = math.Vec3.ZERO
+    d: math.Vec3 = math.Vec3.ZERO
+    power: f32 = 0.0
+    radius: f32 = 0.5
+    spread: f32 = 0.065
+}
+
+priv fn signal_from(v: std.json.Value, time: f32) -> Signal {
+    if v.get_view("signal") is .Some(b) {
+        let dt = time-number(b,"start",0.0)
+        let az = 0.017453293*(number(b,"angle",0.0)+dt*number(b,"speed",45.0))
+        let axis = studio.v3(std.f32.cos(az),0.0,std.f32.sin(az))
+        let pulse = std.f32.smoothstep(0.0,0.21,dt)*(1.0+1.9*(1.0-std.f32.smoothstep(0.23,0.75,dt)))
+        return Signal { p: studio.v3(number(b,"x",0.0),number(b,"y",0.0),number(b,"z",0.0)), d: axis, power: pulse*number(b,"power",0.8), radius: number(b,"radius",0.5), spread: number(b,"spread",0.065) }
+    }
+    Signal {}
+}
+
+priv fn scattering(y: Signal, eye: math.Vec3, ray: math.Vec3, z: f32) -> math.Vec3 {
+    let r = y.p.sub(eye)
+    let f = ray.dot(y.d)
+    let tilt = std.f32.max(0.001,1.0-f*f)
+    let offset = r.dot(y.d)
+    let t = std.f32.clamp((r.dot(ray)-f*offset)/tilt,0.0,z)
+    let u = t*f-offset
+    let len = std.f32.abs(u)
+    let w = std.f32.max(0.001,y.radius+y.spread*len)
+    let q = ray.scale(t).sub(r).sub(y.d.scale(u))
+    let dist = q.dot(q)/(w*w)
+    let core = (1.0-std.f32.smoothstep(0.27,1.21,dist))*0.68+0.32/(1.0+0.55*dist)
+    let reach = std.f32.smoothstep(0.1,2.1,t)*std.f32.min(3.0,1.0/std.f32.sqrt(tilt))
+    let amount = core*reach/((1.0+0.09*len)*(1.0+0.09*len))
+    let center = ray.scale(std.f32.clamp(r.dot(ray),0.0,z)).sub(r)
+    let haze = 1.2/(1.0+center.dot(center)*0.88)
+    studio.v3(1.0,0.645,0.245).scale(y.power*(haze+amount))
+}
+
+priv fn fly(w: World, c: Film, v: std.json.Value, g: Grade, time: f32) -> Vec<u8> needs { Rays, std.tasks.Tasks } {
+    let sky = w.sky.low
+    let mist = if v.get_view("mist") is .Some(col) { color(col,0x9edbfa) } else { sky }
+    let a = Atmosphere { fog: mist, haze: number(v,"density",0.012), energy: number(v,"skyEnergy",1.0), clock: time, level: number(v,"waterY",0.0), water: flag(v,"ocean"), reflected: number(v,"mirror",0.80), sun_disk: number(v,"disk",0.42) }
+    let beam = signal_from(v,time)
+    let width = c.width.to_u64()
+    let height = c.height.to_u64()
+    let pixels = Vec.filled(width*height,AirPixel {})
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(),128,|tile: u64, mut chunk: [AirPixel]| -> () {
+        for i in 0..chunk.len() {
+            let index = (tile*128+i).to_u32()
+            let pixel = air_sample(w,c,a,index)
+            if beam.power>0.0 {
+                let frame = c.view
+                let l = frame.lens
+                let x = (index%c.width).to_f32()+0.5-frame.cx
+                let y = frame.cy-0.5-(index/c.width).to_f32()
+                let d = studio.unit(l.fwd.add(l.right.scale(x/frame.focal)).add(l.up.scale(y/frame.focal)))
+                pixel.c = pixel.c.add(scattering(beam,l.eye,d,pixel.depth))
+            }
+            chunk[i] = pixel
+        }
+    })
+    let rgb: Vec<f32> = Vec.with_capacity(3*width*height)
+    for i in 0..pixels.len() {
+        let x = i%width
+        let ax = x.to_f32()/c.width.to_f32()-0.5
+        let ay = (i/width).to_f32()/c.height.to_f32()-0.5
+        let vig = 1.0-0.47*(ax*ax+ay*ay)
+        pack(mut rgb,pixels[i].c.scale(vig*contact(pixels,i,width,x)))
+    }
+    finish_rgb(c.width,c.height,move rgb,g.exposure,g.bloom,g.grain)
+}

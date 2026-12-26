@@ -1,0 +1,96 @@
+/// The command-line session serializes device submissions. Pixel workers only
+/// inspect immutable result buffers and use Embree for remaining shading rays.
+namespace photo
+
+priv struct RayDevice {
+    requested:str=""
+    attempted:bool=false
+    id:u64=0
+    identity:u64=0
+    fallback:str=""
+    rays:u64=0
+    primary:u64=0
+    shadows:u64=0
+    uploads:u64=0
+}
+
+priv fn ray_options(v:std.json.Value) -> RayDevice fails { studio.Trouble } {
+    if v.get_view("rayDevice") is .None { return RayDevice {} }
+    let name=word(v,"rayDevice")
+    if name!="cpu" && name!="auto" && name!="vulkan" && name!="software" {
+        fail studio.Trouble { msg:"rayDevice must be cpu, auto, vulkan or software" }
+    }
+    let device=RayDevice { attempted:name=="cpu", requested:name }
+    let refit=if v.get_view("refit") is .Some(x) { x.as_bool() ?? true } else { true }
+    if !device.attempted && (!flag(v,"feature") || !refit || flag(v,"instances")) {
+        device.fallback="configuration"
+        device.attempted=true
+    }
+    move device
+}
+
+priv fn start_rays(mut a:RayDevice) needs { Rays } {
+    if a.attempted || a.requested=="" { return }
+    a.attempted=true
+    a.id=Rays.vk_open(if a.requested=="software" { 1 } else { 0 })
+    if a.id==0 { a.fallback="unavailable"; return }
+    a.identity=Rays.vk_identity(a.id)
+}
+
+priv fn ray_catalog() -> Vec<str> needs { Rays } {
+    let names:Vec<str>=["cpu"]
+    for k in 0..2u32 {
+        let handle=Rays.vk_open(k)
+        if handle!=0 {
+            names.push(if k==0 { "vulkan" } else { "software" })
+            Rays.vk_close(handle)
+        }
+    }
+    move names
+}
+
+@derive(Copy)
+priv struct DeviceCounts { rays:u64, primary:u64, shadows:u64, uploads:u64 }
+
+priv fn snapshot(a:RayDevice) -> DeviceCounts {
+    DeviceCounts { rays:a.rays,primary:a.primary,shadows:a.shadows,uploads:a.uploads }
+}
+
+priv fn ray_receipt(a:RayDevice,q:str,prior:DeviceCounts) -> str {
+    if a.requested=="" { return "" }
+    if q=="draft" { return ",\"rayDevice\":\"off\",\"deviceRays\":0" }
+    let traced=a.rays-prior.rays
+    let chosen=if a.id==0 {
+        if traced>0 { "mixed" } else { "cpu" }
+    } else if a.requested=="software" { "software" } else { "vulkan" }
+    let detail=if traced>0 { ",\"devicePrimary\":${a.primary-prior.primary},\"deviceShadows\":${a.shadows-prior.shadows},\"deviceUploads\":${a.uploads-prior.uploads}" } else { "" }
+    let why=if a.fallback!="" { ",\"rayFallback\":${std.json.encode(a.fallback)}" } else { "" }
+    ",\"rayDevice\":${std.json.encode(chosen)},\"deviceRays\":$traced${detail}${why}"
+}
+
+priv fn stop_rays(mut a:RayDevice) needs { Rays } {
+    if a.id!=0 { Rays.vk_close(a.id); a.id=0 }
+    a.identity=0
+}
+
+/// A failed build or dispatch invalidates the complete exposure. Release
+/// the failed backend before retracing from the first shutter slice.
+priv fn feature(mut scene:Studio,d:studio.Doc,v:std.json.Value,shot:studio.Shot,c:Film,g:Grade) -> Vec<u8>
+    needs { std.sys.Fs,Rays,Denoise,std.tasks.Tasks } fails { studio.Trouble } {
+    start_rays(mut scene.accel)
+    let prior=snapshot(scene.accel)
+    let active=scene.accel.id!=0
+    try { feature_pass(mut scene,d,v,shot,c,g)? } catch {
+        studio.Trouble { msg } => {
+            if !active || scene.accel.id!=0 { fail studio.Trouble { msg } }
+            scene.accel.rays=prior.rays
+            scene.accel.primary=prior.primary
+            scene.accel.shadows=prior.shadows
+            scene.accel.uploads=prior.uploads
+            scene.store=store_options(v)?
+            scene.negative_time= -1.0
+            scene.accum.clean.clear()
+            feature_pass(mut scene,d,v,shot,c,g)?
+        }
+    }
+}

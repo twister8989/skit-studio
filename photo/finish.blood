@@ -1,0 +1,175 @@
+/// Final photographic response for packed RGB, linear sRGB primaries.
+namespace photo
+
+pub extern service Denoise {
+    priv fn catalog(mut ids: [i32]) = "skit_oidn_catalog"
+    priv fn select_backend(device:i32) = "skit_oidn_select"
+    priv fn target() -> i32 = "skit_oidn_target"
+    priv fn cpu_version() -> i32 = "skit_oidn_cpu_version"
+    priv fn filter(w: u32, h: u32, color: [f32], albedo: [f32], normal: [f32], mut output: [f32]) -> i32 = "skit_oidn";
+}
+
+@inline
+priv fn film_luma(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+@inline
+priv fn guide_dist(v: Vec<f32>, i: u64, j: u64) -> f32 {
+    let u = v[i] - v[j]
+    let w = v[i+1] - v[j+1]
+    let t = v[i+2] - v[j+2]
+    u*u + w*w + t*t
+}
+
+/// Two small edge-aware passes when the optional OIDN runtime is absent.
+priv fn guided_pass(w: u64, h: u64, rgb: Vec<f32>, a: Vec<f32>, n: Vec<f32>, stride: u64) -> Vec<f32> {
+    let out = Vec.filled(rgb.len(), 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let i = 3 * (y*w+x)
+            let r = rgb[i]; let g = rgb[i+1]; let b = rgb[i+2]
+            let sum: f32 = 1.0
+            let lum = film_luma(r,g,b)
+            for v in 0..3u64 {
+                if y + v*stride < stride { continue }
+                let yy = y + v*stride - stride
+                if yy >= h { continue }
+                for u in 0..3u64 {
+                    if x + u*stride < stride || (u == 1 && v == 1) { continue }
+                    let xx = x + u*stride - stride
+                    if xx >= w { continue }
+                    let j = 3 * (yy*w+xx)
+                    let diff = guide_dist(a,i,j)*95.0 + guide_dist(n,i,j)*24.0
+                    if diff > 8.0 { continue }
+                    let l = film_luma(rgb[j],rgb[j+1],rgb[j+2])
+                    let delta = (lum-l)/(0.04+lum+l)
+                    let wt = std.f32.exp(-diff-11.0*delta*delta) * (if u == 1 || v == 1 { 0.75 } else { 0.4 })
+                    sum += wt
+                    r += wt*rgb[j]
+                    g += wt*rgb[j+1]
+                    b += wt*rgb[j+2]
+                }
+            }
+            out[i] = r/sum; out[i+1] = g/sum; out[i+2] = b/sum
+        }
+    }
+    out
+}
+
+/// Recursive separable diffusion costs the same for both tight and wide halos.
+priv fn lens_blur(mut v: Vec<f32>, w: u64, h: u64, radius: f32) {
+    let k = std.f32.exp(-1.0/std.f32.max(0.5, radius))
+    let row = w*3
+    for y in 0..h {
+        let a = y*row
+        for x in 3..row {
+            let i = a+x
+            v[i] = std.f32.lerp(v[i], v[i-3], k)
+        }
+        for x in 3..row {
+            let i = a+row-1-x
+            v[i] = std.f32.lerp(v[i], v[i+3], k)
+        }
+    }
+    let size = v.len()
+    for i in row..size { v[i] = std.f32.lerp(v[i], v[i-row], k) }
+    for i in row..size {
+        let j = size-1-i
+        v[j] = std.f32.lerp(v[j], v[j+row], k)
+    }
+}
+
+/// Spread the energy of exposed highlights before display mapping.
+/// Limit the contribution of extremely bright sources to avoid broad veiling.
+priv fn glare(mut rgb: Vec<f32>, w: u64, h: u64, bloom: f32) {
+    let flare = Vec.filled(rgb.len(), 0.0f32)
+    for p in 0..w*h {
+        let j = p*3
+        let l = film_luma(rgb[j],rgb[j+1],rgb[j+2])
+        if l < 0.9 { continue }
+        let ratio = bloom * (l-0.9) / (l*(1.0+l*0.025))
+        for c in 0..3u64 { flare[j+c] = ratio * rgb[j+c] }
+    }
+    let d = std.num.min(w,h).to_f32()
+    lens_blur(mut flare, w,h,d*0.006)
+    for j in 0..rgb.len() { rgb[j] += flare[j]*0.48 }
+    lens_blur(mut flare, w,h,d*0.018)
+    for j in 0..rgb.len() { rgb[j] += flare[j]*0.35 }
+    lens_blur(mut flare, w,h,d*0.042)
+    for j in 0..rgb.len() { rgb[j] += flare[j]*0.17 }
+}
+
+/// AgX-inspired display transform, with a custom sigmoid in log exposure.
+/// A diffuse 18% grey card at unit exposure maps to code value 117.
+@inline
+priv fn film_channel(linear: f32, grey: f32) -> f32 {
+    let v = std.f32.max(0.0, std.f32.lerp(linear, grey, 0.15))
+    let ev = std.f32.log2(std.f32.max(v, 0.00001) / 0.18)
+    let gain = 0.79 + 0.085 * std.f32.smoothstep(0.0, 4.0, ev)
+    std.f32.clamp(1.018 / (1.0 + 1.17*std.f32.exp2(-ev * gain)) - 0.01, 0.0, 1.0)
+}
+
+@inline
+priv fn film_byte(c: f32, l: f32, dither: f32) -> u8 {
+    (std.f32.clamp(l + (c-l)*1.25 + dither, 0.0, 1.0)*255.0+0.5).to_u8()
+}
+
+/// A stable triangular dither shared by all channels.
+@inline
+priv fn film_grain(pixel: u32) -> f32 {
+    let v = pixel.wrapping_mul(0x9e3779b9u32)
+    v = (v ^ (v >> 16)).wrapping_mul(0x7feb352du32)
+    v = (v ^ (v >> 15)).wrapping_mul(0x846ca68bu32)
+    v = v ^ (v >> 16)
+    ((v >> 16).to_f32() - (v & 65535).to_f32()) * (2.44949 / 65535.0)
+}
+
+pub fn develop(w: u32, h: u32, move rgb: Vec<f32>, albedo: Vec<f32>, normals: Vec<f32>, exposure: f32, denoise: bool, bloom: f32, grain: f32) -> Vec<u8> needs { Denoise } {
+    let clean = clean_rgb(w,h,move rgb,albedo,normals,denoise)
+    finish_rgb(w,h,move clean,exposure,bloom,grain)
+}
+
+/// Denoising operates on linear samples and is independent of the print settings.
+priv fn clean_rgb(w: u32, h: u32, move rgb: Vec<f32>, albedo: Vec<f32>, normals: Vec<f32>, denoise: bool) -> Vec<f32> needs { Denoise } {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let pixels = width*height
+    assert pixels > 0 && rgb.len() == pixels*3
+    if denoise {
+        assert albedo.len() == rgb.len() && normals.len() == rgb.len()
+        let clean = Vec.filled(rgb.len(), 0.0f32)
+        if run_denoiser(w,h,rgb,albedo,normals,mut clean) {
+            rgb = move clean
+        } else {
+            clean = guided_pass(width,height,rgb,albedo,normals,1)
+            rgb = guided_pass(width,height,clean,albedo,normals,2)
+        }
+    }
+    move rgb
+}
+
+priv fn finish_rgb(w: u32, h: u32, move rgb: Vec<f32>, exposure: f32, bloom: f32, grain: f32) -> Vec<u8> {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let pixels = width*height
+    for i in 0..rgb.len() {
+        let v = rgb[i]*exposure
+        rgb[i] = if std.f32.is_finite(v) { std.f32.clamp(v,0.0,100000.0) } else { 0.0 }
+    }
+    if bloom > 0.0 { glare(mut rgb,width,height,bloom) }
+    let rgba = Vec.filled(pixels*4, 255u8)
+    for i in 0..pixels {
+        let j = i*3
+        let l = film_luma(rgb[j],rgb[j+1],rgb[j+2])
+        let r = film_channel(rgb[j],l)
+        let g = film_channel(rgb[j+1],l)
+        let b = film_channel(rgb[j+2],l)
+        let y = film_luma(r,g,b)
+        let d = grain*film_grain(i.to_u32())*std.f32.min(1.0, 6.0*std.f32.min(y,1.0-y))
+        rgba[i*4] = film_byte(r,y,d)
+        rgba[i*4+1] = film_byte(g,y,d)
+        rgba[i*4+2] = film_byte(b,y,d)
+    }
+    rgba
+}

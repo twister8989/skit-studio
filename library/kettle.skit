@@ -1,0 +1,13 @@
+{"part":{"name":"Kettle","kind":"model","about":"Enamel stovetop kettle with a curved walnut bail and polished whistle","tags":["kitchen","tea","water","appliance","pot","coffee"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.258,0.242,0.201],"count":10},"skit":1,"name":"Kettle","next":12,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Kettle","kind":"group"},
+{"id":2,"name":"Kettle assembly body","kind":"group","parent":1,"pos":[-0.028518863,-0.0,-0.0],"scale":[1.0253177,1.0253177,1.0253177]},
+{"id":3,"name":"Kettle body","kind":"shape","shape":"lathe","profile":[[0,0],[0.08,0],[0.092,0.008],[0.098,0.035],[0.095,0.073],[0.082,0.106],[0.061,0.125],[0.05,0.128],[0,0.128]],"sides":36,"parent":2,"size":[0.196,0.128,0.196],"center":[0,0.064,0],"color":"#b24e3b","rough":0.24,"metal":0.15},
+{"id":4,"name":"Kettle base","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003}],"parent":2,"pos":[0,0.005,0],"size":[0.181,0.009,0.181],"color":"#343c39","rough":0.34,"metal":0.66},
+{"id":5,"name":"Kettle flange","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.127,0],"size":[0.119,0.006,0.119],"color":"#c69456","rough":0.24,"metal":0.8},
+{"id":6,"name":"Kettle lid","kind":"shape","shape":"lathe","profile":[[0,0.13],[0.055,0.13],[0.048,0.137],[0.016,0.145],[0,0.145]],"parent":2,"size":[0.11,0.015000001,0.11],"center":[0,0.13749999,0],"color":"#ae4937","rough":0.17},
+{"id":7,"name":"Kettle knob","kind":"shape","shape":"cylinder","steps":[{"bevel":0.005}],"parent":2,"pos":[0,0.152,0],"size":[0.031,0.019,0.031],"color":"#54392a","rough":0.35},
+{"id":8,"name":"Kettle handle","kind":"shape","shape":"sweep","path":[[-0.077,0.086,0],[-0.082,0.159,0],[-0.058,0.212,0],[0,0.227,0],[0.058,0.212,0],[0.082,0.159,0],[0.077,0.086,0]],"thick":0.018,"sides":12,"curve":true,"parent":2,"size":[0.18357286,0.15096301,0.018],"center":[-7.450581e-9,0.1605185,0],"color":"#70472d","rough":0.42},
+{"id":9,"name":"Kettle spout","kind":"shape","shape":"sweep","path":[[0.067,0.055,0],[0.107,0.072,0],[0.13,0.124,0]],"thick":0.04,"sides":12,"curve":true,"parent":2,"size":[0.08774709,0.09517117,0.04],"center":[0.10482027,0.08352364,0],"color":"#a4aeae","rough":0.26,"metal":0.8},
+{"id":10,"name":"Kettle whistle","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004}],"parent":2,"pos":[0.13,0.127,0],"turn":[0,0,-23],"size":[0.047,0.018,0.047],"color":"#303436","rough":0.22,"metal":0.42},
+{"id":11,"name":"Kettle tab","kind":"shape","shape":"box","steps":[{"bevel":0.002}],"parent":2,"pos":[0.114,0.143,0],"turn":[0,0,-25],"size":[0.052,0.005,0.012],"color":"#c29052","rough":0.3,"metal":0.72}
+]}

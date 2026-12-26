@@ -1,0 +1,55 @@
+/// Native contact sheets. Work from the worker's private snapshot, sharing its meshes
+/// read-only across frames. Completed frames go straight into their final positions.
+namespace skit
+
+pub fn render_look(mut s: studio.Session, mut m: studio.Meshes, args: std.json.Value) -> studio.Answer needs { std.tasks.Tasks } {
+    try {
+        let v = studio.clocked(s.doc, args)?
+        if v.get_view("try") is .Some(c) { let _ = s.run_value(c.to_owned(), "you", 0, false)? }
+        let l = studio.read_look(s.doc, v)?
+        m.ready(s.doc)
+        l.isolate(mut s.doc)
+        l.answer(render_picture(s.doc, m, l, v))
+    } catch { studio.Trouble { msg } => studio.Answer { text: "$msg.", pic: .None, bad: true } }
+}
+
+priv fn render_picture(d: studio.Doc, m: studio.Meshes, l: studio.Look, v: std.json.Value) -> studio.Picture needs { std.tasks.Tasks } {
+    let lanes = std.num.min(4u64, std.tasks.Tasks.width())
+    if lanes <= 1 { return studio.picture(d, m, l, v) }
+    let samples = l.shot.w * l.shot.h * l.shot.fine * l.shot.fine
+    // Keep the existing frame-buffer limit. When just one frame fits, put
+    // the other workers on shading rows of that frame instead.
+    let workers = std.num.min(lanes, 4000000u64 / samples.to_u64())
+    if l.times.len() == 1 {
+        if samples < 131072 || l.shot.mode != .Beauty { return studio.picture(d, m, l, v) }
+        return bands(d, m, l, l.shot_at(d, .None, 0), studio.SheetShadows {}, lanes)
+    }
+    let cam = studio.sheet_camera(d, v)
+    let shared = l.shadows(d, m)
+    if workers <= 1 {
+        let pic = l.sheet()
+        for i in 0..l.times.len() {
+            l.paste(mut pic, bands(d, m, l, l.shot_at(d, cam, i), shared, lanes), i)
+        }
+        return pic
+    }
+    let sheet = std.sync.Mutex.new<studio.Picture>(l.sheet())
+    std.tasks.for_n_unordered(l.times.len(), workers, { i => place_frame(sheet, l, l.sheet_frame(d, m, cam, i, shared), i) })
+    std.sync.Mutex.into_inner(move sheet)
+}
+
+priv fn place_frame(sheet: std.sync.Mutex<studio.Picture>, l: studio.Look, frame: studio.Picture, i: u64) {
+    std.sync.Mutex.with(sheet, { mut pic => l.paste(mut pic, frame, i) })
+}
+
+/// Share one shadow map and defer depth testing to row workers on large frames.
+/// Gather in row order and draw names, trails and time labels only once.
+priv fn bands(d: studio.Doc, m: studio.Meshes, l: studio.Look, s: studio.Shot, shared: studio.SheetShadows, lanes: u64) -> studio.Picture needs { std.tasks.Tasks } {
+    let r = studio.band_plan(d, m, s, shared)
+    let n = r.band_count(lanes)
+    let h = s.h.to_u64()
+    let strips = std.tasks.for_n_bounded(n, lanes, { i => r.band(d, m, (h * i / n).to_u32(), (h * (i + 1) / n).to_u32()) })
+    let rgba = Vec.with_capacity_u8(h * s.w.to_u64() * 4)
+    for strip in strips { rgba.push_bytes(strip.view_of()) }
+    l.annotate(d, s, r.finish_frame(d, m, move rgba))
+}

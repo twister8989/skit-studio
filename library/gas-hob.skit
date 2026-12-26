@@ -1,0 +1,14 @@
+{"part":{"name":"Gas hob","kind":"model","about":"Four black iron pan supports over a steel cooktop and five front controls","tags":["kitchen","appliance","cooktop","stove","range","burner","oven"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.61,0.089,0.516],"count":11},"skit":1,"name":"Gas hob","next":13,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Gas hob","kind":"group"},
+{"id":2,"name":"Gas hob body","kind":"group","parent":1},
+{"id":3,"name":"Gas hob deck","kind":"shape","shape":"box","steps":[{"bevel":0.008}],"parent":2,"pos":[0,0.021,0],"size":[0.61,0.042,0.516],"color":"#989fa4","rough":0.26,"metal":0.84},
+{"id":4,"name":"Gas hob cooktop","kind":"shape","shape":"box","steps":[{"bevel":0.003}],"parent":2,"pos":[0,0.043,-0.031],"size":[0.593,0.007,0.429],"color":"#3b3e42","rough":0.17,"metal":0.6},
+{"id":5,"name":"Gas hob cup","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003},{"repeat":2,"by":[0.292,0,0]},{"repeat":2,"by":[0,0,0.212]}],"parent":2,"pos":[-0.146,0.052,-0.137],"size":[0.118,0.013,0.118],"color":"#868585","rough":0.22,"metal":0.7},
+{"id":6,"name":"Gas hob ring","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003},{"repeat":2,"by":[0.292,0,0]},{"repeat":2,"by":[0,0,0.212]}],"parent":2,"pos":[-0.146,0.066,-0.137],"size":[0.095,0.018,0.095],"color":"#161b20","rough":0.36,"metal":0.63},
+{"id":7,"name":"Gas hob frame","kind":"shape","shape":"box","steps":[{"bevel":0.003},{"repeat":3,"by":[0,0,0.206]}],"parent":2,"pos":[0,0.063,-0.236],"size":[0.57,0.028,0.013],"color":"#252627","rough":0.53,"metal":0.58},
+{"id":8,"name":"Gas hob side","kind":"shape","shape":"box","steps":[{"bevel":0.003},{"repeat":3,"by":[0.28,0,0]}],"parent":2,"pos":[-0.28,0.063,-0.03],"size":[0.013,0.028,0.42],"color":"#262529","rough":0.47,"metal":0.63},
+{"id":9,"name":"Gas hob forks","kind":"shape","shape":"box","steps":[{"bevel":0.004},{"repeat":2,"by":[0.179,0,0]},{"repeat":2,"by":[0.292,0,0]},{"repeat":2,"by":[0,0,0.209]}],"parent":2,"pos":[-0.236,0.076,-0.135],"size":[0.102,0.026,0.013],"color":"#252526","rough":0.58,"metal":0.62},
+{"id":10,"name":"Gas hob prongs","kind":"shape","shape":"box","steps":[{"bevel":0.004},{"repeat":2,"by":[0,0,0.133]},{"repeat":2,"by":[0.292,0,0]},{"repeat":2,"by":[0,0,0.209]}],"parent":2,"pos":[-0.146,0.076,-0.202],"size":[0.013,0.026,0.075],"color":"#252526","rough":0.58,"metal":0.62},
+{"id":11,"name":"Gas hob dials","kind":"shape","shape":"cylinder","steps":[{"bevel":0.004},{"repeat":5,"by":[0.06,0,0]}],"parent":2,"pos":[-0.12,0.056,0.223],"size":[0.039,0.035,0.039],"color":"#282d30","rough":0.25,"metal":0.38},
+{"id":12,"name":"Gas hob guides","kind":"shape","shape":"box","steps":[{"repeat":5,"by":[0.06,0,0]}],"parent":2,"pos":[-0.12,0.074,0.213],"size":[0.003,0.002,0.013],"color":"#ffe8c6"}
+]}

@@ -1,0 +1,4 @@
+{"part":{"name":"Leaf","kind":"model","about":"Single leaf","tags":["plant","nature","tree"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.0902,0.12,0.008],"count":1},"skit":1,"name":"Leaf","next":3,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Leaf","kind":"group"},
+{"id":2,"name":"Leaf shape","kind":"shape","shape":"outline","outline":[[0,0],[0.25,0.2],[0.3,0.5],[0,1],[-0.3,0.5],[-0.25,0.2]],"depth":0.06,"curve":true,"steps":[{"bevel":0.02},{"bend":"y","by":50}],"parent":1,"pos":[-0.011775011,-0.0,-0.0],"scale":[0.13348629,0.13348629,0.13348629],"size":[0.6333333,1,0.06],"center":[1.4901161e-8,0.5,0],"color":"#5ab04f"}
+]}

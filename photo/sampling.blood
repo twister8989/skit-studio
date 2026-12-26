@@ -1,0 +1,28 @@
+/// Additional, per-pixel tests for feature shots. Both the decision and the
+/// running sum stay local to a pixel so partial replays are deterministic.
+namespace photo
+
+/// A low luma variance is not enough to call a pixel flat. Adjacent samples
+/// can straddle two surfaces of similar brightness. Compare pre-light albedo,
+/// normal and relative ray distance against the previous weighted sum.
+@inline
+priv fn crosses_detail(p:Plate,q:Plate,weight:f32) -> bool {
+    if weight<=0.0 { return false }
+    if std.f32.abs(q.z*weight-p.z)>0.06*std.f32.max(p.z,0.001*weight) { return true }
+    let square=weight*weight
+    if q.n.scale(weight).sub(p.n).length_sq()>0.0625*square { return true }
+    q.albedo.scale(weight).sub(p.albedo).length_sq()>0.016*square
+}
+
+/// Once a flat, quiet pixel completes four samples, one per temporal stratum
+/// is enough. Keep the production pilot on mixed footprints. A decision can
+/// only affect future intervals, never the weights of samples already seen.
+@inline
+priv fn guided_budget(p:Plate,noise:f32,n:u32) -> u32 {
+    if p.rays==4 && !p.edge && noise>0.0 && n>1 {
+        let limit=noise*noise*3.0
+        if p.variance<limit*0.40 { return 1 }
+        if p.variance<limit { return (n+1)/2 }
+    }
+    temporal_budget(p,noise,n)
+}

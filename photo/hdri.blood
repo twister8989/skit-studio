@@ -1,0 +1,118 @@
+/// Local Radiance RGBE panoramas. Decode once, then filter in linear light.
+namespace photo
+
+priv struct Panorama {
+    width: u64 = 0
+    height: u64 = 0
+    turns: f32 = 0.0
+    pixels: Vec<math.Vec3> = []
+}
+
+priv fn hdr_line(data: [u8], mut at: u64) -> str fails { studio.Trouble } {
+    let start = at
+    while at < data.len() && at < 16384 && data[at] != 10 { at += 1 }
+    if at >= data.len() || at >= 16384 { fail studio.Trouble { msg: "invalid or oversized HDR header" } }
+    let line = std.text.from_utf8_slice(data[start..at]) ?? fail studio.Trouble { msg: "invalid HDR header" }
+    at += 1
+    line.trim().clone()
+}
+
+priv fn rgbe(r: u8, g: u8, b: u8, e: u8) -> math.Vec3 {
+    if e == 0 { return math.Vec3.ZERO }
+    // The mantissas are unsigned bytes. RGBE uses a biased base-two exponent.
+    let scale = if e <= 9 { std.f32.pow(2.0,e.to_f32()-136.0) }
+        else { std.f32.from_bits((e.to_u32()-9) << 23) }
+    studio.v3(r.to_f32(),g.to_f32(),b.to_f32()).scale(scale)
+}
+
+/// Read one of four planar RLE channels, rejecting zero or cross-row runs.
+priv fn hdr_channel(data: [u8], mut at: u64, mut row: Vec<u8>, first: u64, w: u64) fails { studio.Trouble } {
+    let x = first
+    while x < first+w {
+        if at >= data.len() { fail studio.Trouble { msg: "truncated HDR scanline" } }
+        let code = data[at].to_u64()
+        at += 1
+        let count = if code > 128 { code-128 } else { code }
+        let size = if code > 128 { 1u64 } else { count }
+        if count == 0 || x+count > first+w || at+size > data.len() {
+            fail studio.Trouble { msg: "invalid HDR run" }
+        }
+        for i in 0..count { row[x+i] = data[if code > 128 { at } else { at+i }] }
+        at += size
+        x += count
+    }
+}
+
+priv fn decode_panorama(data: [u8], heading: f32) -> Panorama fails { studio.Trouble } {
+    let at: u64 = 0
+    let magic = hdr_line(data,mut at)?
+    if magic != "#?RADIANCE" && magic != "#?RGBE" { fail studio.Trouble { msg: "expected a Radiance HDR file" } }
+    let format = false
+    loop {
+        let line = hdr_line(data,mut at)?
+        if line == "" { break }
+        if line == "FORMAT=32-bit_rle_rgbe" { format = true }
+    }
+    let dims = std.text.split_whitespace(hdr_line(data,mut at)?)
+    if !format || dims.len() != 4 || dims[0] != "-Y" || dims[2] != "+X" {
+        fail studio.Trouble { msg: "expected RGBE HDR with -Y +X orientation" }
+    }
+    let h = std.num.parse_u64(dims[1]) ?? 0
+    let w = std.num.parse_u64(dims[3]) ?? 0
+    if h == 0 || h > 2048 || w != 2*h {
+        fail studio.Trouble { msg: "expected a 2:1 HDR panorama up to 4096 by 2048" }
+    }
+    let pixels: Vec<math.Vec3> = Vec.with_capacity(w*h)
+    let row: Vec<u8> = Vec.filled(4*w,0)
+    for _ in 0..h {
+        if at+4 > data.len() { fail studio.Trouble { msg: "truncated HDR row" } }
+        if w >= 8 && data[at] == 2 && data[at+1] == 2 && data[at+2] < 128 {
+            if data[at+2].to_u64()*256 + data[at+3].to_u64() != w {
+                fail studio.Trouble { msg: "invalid HDR scanline width" }
+            }
+            at += 4
+            for c in 0..4 { hdr_channel(data,mut at,mut row,c*w,w)? }
+            for x in 0..w { pixels.push(rgbe(row[x],row[x+w],row[x+2*w],row[x+3*w])) }
+        } else {
+            if at+4*w > data.len() { fail studio.Trouble { msg: "truncated flat HDR row" } }
+            for _ in 0..w {
+                if data[at] == 1 && data[at+1] == 1 && data[at+2] == 1 {
+                    fail studio.Trouble { msg: "unsupported legacy HDR repeat marker" }
+                }
+                pixels.push(rgbe(data[at],data[at+1],data[at+2],data[at+3]))
+                at += 4
+            }
+        }
+    }
+    Panorama { width: w, height: h, turns: heading/360.0, pixels: move pixels }
+}
+
+priv fn panorama(v: std.json.Value) -> Panorama needs { std.sys.Fs } fails { studio.Trouble } {
+    if v.get_view("hdri") is .None { return Panorama {} }
+    let path = word(v,"hdri")
+    if path == "" || path.contains("\x00") { fail studio.Trouble { msg: "hdri must be a local HDR path" } }
+    let data = std.sys.Fs.read_regular_bounded(path,41943040) ?? fail studio.Trouble { msg: "could not read local HDR (40 MiB max)" }
+    decode_panorama(data.view_of(),std.f32.clamp(number(v,"hdriHeading",0.0),-360000.0,360000.0))?
+}
+
+/// The image centre faces -Z at heading zero. Wrap longitude, clamp latitude.
+priv fn sample_panorama(p: Panorama, d: math.Vec3) -> math.Vec3 {
+    let azimuth = if d.x == 0.0 && d.z == 0.0 { 0.0 } else { std.f32.atan2(d.x,-d.z) }
+    let u = 0.5 + azimuth/(2.0*std.f32.PI) - p.turns
+    let x = (1.0 + (u-std.f32.floor(u)))*p.width.to_f32() - 0.5
+    let v = std.f32.acos(std.f32.clamp(d.y,-1.0,1.0))/std.f32.PI
+    let y = std.f32.clamp(v*p.height.to_f32()-0.5,0.0,(p.height-1).to_f32())
+    let i = x.to_u64() % p.width
+    let j = (i+1) % p.width
+    let a = y.to_u64()*p.width
+    let b = std.num.min(y.to_u64()+1,p.height-1)*p.width
+    let t = x-std.f32.floor(x)
+    let top = p.pixels[a+i].lerp(p.pixels[a+j],t)
+    let bottom = p.pixels[b+i].lerp(p.pixels[b+j],t)
+    top.lerp(bottom,y-std.f32.floor(y))
+}
+
+priv fn environment(w: World, d: math.Vec3) -> math.Vec3 {
+    if w.hdri.width == 0 { return w.sky.back(d.y).scale(w.ambient) }
+    sample_panorama(w.hdri,d).scale(w.ambient)
+}

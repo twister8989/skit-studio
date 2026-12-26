@@ -1,0 +1,47 @@
+namespace photo
+
+test "Vulkan tracing is lazy, opt-in and limited to supported feature geometry" {
+    let defaults=ray_options(std.json.Value.parse("{}")?)?
+    assert defaults.requested=="" && defaults.id==0
+    assert ray_receipt(defaults,"cinema",snapshot(defaults))==""
+    let cpu=ray_options(std.json.Value.parse(r#"{"rayDevice":"cpu"}"#)?)?
+    assert cpu.attempted && cpu.id==0 && cpu.fallback==""
+    for option in ["auto","vulkan","software"] {
+        let input=std.json.Value.parse("{\"feature\":true,\"rayDevice\":\"$option\"}")?
+        let a=ray_options(input)?
+        assert !a.attempted && a.requested==option && a.id==0
+    }
+    for raw in [r#"{"rayDevice":"auto"}"#,r#"{"feature":true,"instances":true,"rayDevice":"vulkan"}"#,
+                r#"{"feature":true,"refit":false,"rayDevice":"vulkan"}"#] {
+        let a=ray_options(std.json.Value.parse(raw)?)?
+        assert a.attempted && a.id==0 && a.fallback=="configuration"
+    }
+    let bad=std.json.Value.parse(r#"{"rayDevice":"cuda"}"#)?
+    assert (try ray_options(bad)).is_err()
+}
+
+test "the visibility and intersection ABI keeps face bits and clipped ranges" {
+    let packed:Vec<f32>=[]
+    append_ray(mut packed,studio.v3(1.0,-2.0,0.1),math.Vec3.Z,17.25)
+    assert packed.len()==8 && packed[0]==1.0 && packed[1]== -2.0 && packed[2]==0.1
+    assert packed[3]==0.00002 && packed[6]==1.0 && packed[7]==17.25
+    packed[0]=std.f32.from_bits(0xffffffff)
+    assert load_hit(packed,0).face==0xffffffff
+    packed[0]=std.f32.from_bits(8197)
+    let hit=load_hit(packed,0)
+    assert hit.supplied && hit.face==8197 && hit.hit[0]==packed[1] && hit.hit[5]==packed[6]
+}
+
+test "device counters distinguish current request and prior session traffic" {
+    let a=RayDevice { id:1, requested:"vulkan", rays:77, primary:52, shadows:7, uploads:2 }
+    let prior=snapshot(a)
+    a.rays+=16
+    a.primary+=7
+    a.shadows+=3
+    a.uploads+=1
+    let fields=std.json.Value.parse("{\"ok\":true${ray_receipt(a,"cinema",prior)}}")?
+    assert word(fields,"rayDevice")=="vulkan" && number(fields,"deviceRays",0.0)==16.0
+    assert number(fields,"devicePrimary",0.0)==7.0 && number(fields,"deviceShadows",0.0)==3.0
+    assert number(fields,"deviceUploads",0.0)==1.0
+    assert ray_receipt(a,"draft",prior)==",\"rayDevice\":\"off\",\"deviceRays\":0"
+}

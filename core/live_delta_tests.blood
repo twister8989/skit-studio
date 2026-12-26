@@ -1,0 +1,25 @@
+namespace studio
+
+test "live deltas mirror edits, facts and deletions, then rebase after undo" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[{"op":"add","shape":"group","name":"Set"},{"op":"add","shape":"box","name":"Box","parent":"Set"}]"#, "a", 0, false)?
+    let d = Doc.new()
+    let state = s.live_state(23, 0)
+    assert d.mirror(std.bytes.of_str(state))? && d == s.doc
+    let rev = s.rev
+    assert s.live_state(23, rev) == ""
+    let _ = s.run_json(r#"{"op":"move","object":"Box","by":[0,1,0]}"#, "b", 0, false)?
+    let _ = s.run_json(r#"[{"op":"beat","name":"jump","time":2},{"op":"key","object":"Box","time":"jump","pos.z":1}]"#, "b", 0, false)?
+    let delta = s.live_state(23, rev)
+    assert delta.contains("\"base\":") && !delta.contains("\"Set\"")
+    assert d.mirror(std.bytes.of_str(delta))? && d == s.doc
+    rev = s.rev
+    s.say_all("hello")
+    assert !d.mirror(std.bytes.of_str(s.live_state(23, rev)))? && d == s.doc
+    let _ = s.run_json(r#"{"op":"delete","object":"Set"}"#, "b", 0, false)?
+    assert d.mirror(std.bytes.of_str(s.live_state(23, rev)))? && d == s.doc
+    rev = s.rev
+    assert s.undo()
+    let full = s.live_state(23, rev)
+    assert !full.contains("\"base\":") && d.mirror(std.bytes.of_str(full))? && d == s.doc
+}

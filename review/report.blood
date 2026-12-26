@@ -1,0 +1,203 @@
+namespace review
+
+priv fn fmt(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out,x,3)
+    out
+}
+
+// Limit the baseline to four comparable steps on each side, stopping at
+// cuts and unreadable frames. Include both ends of short shots.
+priv fn baseline(rows: Vec<Row>, i: u64) -> f64 {
+    let neighbors: Vec<f64> = []
+    let j = i
+    while j > 0 && j+4 > i {
+        j -= 1
+        if rows[j].change < 0.0 { break }
+        neighbors.push(rows[j].change)
+    }
+    j = i+1
+    while j < rows.len() && j <= i+4 {
+        if rows[j].change < 0.0 { break }
+        neighbors.push(rows[j].change)
+        j += 1
+    }
+    if neighbors.len() == 0 { return 0.0 }
+    std.slice.sort_f64(mut neighbors.view_of_mut())
+    neighbors[neighbors.len()/2]
+}
+
+priv const KINDS: [str;12] = ["missing","unreadable","bad_png","size","duplicate","flicker","jump","black_pct","white_pct","channel_pct","cadence","sparks"]
+
+priv fn flash(r: Row) -> bool {
+    // Reject a patch of moving highlights in a rapidly changing image.
+    std.f64.abs(r.pulse) >= std.num.max(2.0,0.25*r.change) && r.area >= 3.0 &&
+        r.pulse*r.excursion >= 0.25*r.pulse*r.pulse
+}
+
+priv fn jump(rows: Vec<Row>, i: u64) -> bool {
+    if rows[i].returns { return true }
+    if i > 0 && rows[i-1].returns { return false }
+    rows[i].change >= 10.0 && rows[i].change > 3.0*baseline(rows,i)+2.0
+}
+
+// A double step or near hold can survive consecutive filenames. Require
+// three nearly uniform steps on BOTH sides of the outlier.
+priv fn cadence(rows: Vec<Row>, i: u64) -> bool {
+    let step = rows[i].change
+    if i < 3 || i+3 >= rows.len() || step <= 0.0 { return false }
+    let low: f64 = 256.0
+    let high: f64 = 0.0
+    for j in i-3..i+4 {
+        if j == i { continue }
+        low = std.num.min(low,rows[j].change)
+        high = std.num.max(high,rows[j].change)
+    }
+    low >= 0.4 && high <= 1.4*low && (step >= 1.7*high || step <= 0.25*low)
+}
+
+priv fn strength(rows: Vec<Row>, i: u64, kind: u64) -> f64 {
+    let x = rows[i]
+    if x.status != .Ok {
+        if (kind == 0 && x.status == .Missing) || (kind == 1 && x.status == .Read) ||
+            (kind == 2 && x.status == .Png) || (kind == 3 && x.status == .Size) { return 1000.0 }
+        return 0.0
+    }
+    if kind == 4 && x.duplicate { return 500.0 }
+    if kind == 5 && flash(x) { return 20.0+std.f64.abs(x.pulse) }
+    if (kind == 6 || kind == 10) && i > 0 && !flash(x) && !flash(rows[i-1]) {
+        if kind == 6 && jump(rows,i) { return 20.0+x.change }
+        if kind == 10 && cadence(rows,i) && !jump(rows,i) { return 15.0+x.change }
+    }
+    if kind == 7 && x.black >= 10.0 { return x.black }
+    if kind == 8 && x.white >= 3.0 { return x.white }
+    if kind == 9 && x.clipped >= 20.0 && x.white < 3.0 { return x.clipped*0.5 }
+    if kind == 11 && x.sparks >= 5 && x.per_mp >= 20.0 { return 20.0+std.num.min(200.0,x.per_mp) }
+    0.0
+}
+
+@derive(Copy)
+priv struct Issue {
+    kind: u64
+    first: u64
+    end: u64
+    peak: u64
+    score: f64
+}
+
+priv fn ranked(rows: Vec<Row>, mut counts: [u64;12]) -> Vec<Issue> {
+    let repeated = [0u64;12]
+    changes([],rows,mut counts,mut repeated)
+}
+
+// With an earlier scan, return only the runs that did not already exist.
+priv fn changes(before: Vec<Row>, rows: Vec<Row>, mut counts: [u64;12], mut repeated: [u64;12]) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    for kind in 0..KINDS.len() {
+        let i: u64 = 0
+        while i < rows.len() {
+            let score = strength(rows,i,kind)
+            if score == 0.0 { i += 1; continue }
+            if before.len() > 0 && strength(before,i,kind) > 0.0 {
+                repeated[kind] += 1
+                i += 1
+                continue
+            }
+            let hit = Issue { kind: kind, first: i, end: i+1, peak: i, score: score }
+            i += 1
+            while i < rows.len() && !rows[i].cut {
+                let next = strength(rows,i,kind)
+                if next == 0.0 || (before.len() > 0 && strength(before,i,kind) > 0.0) { break }
+                if next > hit.score { hit.score = next; hit.peak = i }
+                i += 1
+            }
+            hit.end = i
+            counts[kind] += i-hit.first
+            out.push(hit)
+        }
+    }
+    std.slice.sort_by(mut out.view_of_mut(),|a: Issue, b: Issue| -> std.Ordering {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if a.first < b.first { .Less } else if a.first > b.first { .Greater } else { .Equal }
+    })
+    out
+}
+
+priv fn detail(o: Options, rows: Vec<Row>, hit: Issue) -> str {
+    let x = rows[hit.peak]
+    let n = o.start+hit.peak
+    let kind = hit.kind
+    let item = "{\"kind\":\"${KINDS[kind]}\",\"frame\":$n,\"sec\":${fmt(n.to_f64()/o.fps)}"
+    if hit.end > hit.first+1 { item.push(",\"range\":[${o.start+hit.first},${o.start+hit.end}]") }
+    if kind == 5 { item.push(",\"pulse\":${fmt(x.pulse)},\"area_pct\":${fmt(x.area)}") }
+    if kind == 6 && x.returns { item.push(",\"change\":${fmt(x.change)},\"returns\":true") }
+    else if kind == 6 || kind == 10 { item.push(",\"change\":${fmt(x.change)},\"nearby\":${fmt(baseline(rows,hit.peak))}") }
+    if kind == 11 { item.push(",\"pixels\":${x.sparks},\"per_mp\":${fmt(x.per_mp)}") }
+    if kind >= 7 && kind <= 9 {
+        let value = if kind == 7 { x.black } else if kind == 8 { x.white } else { x.clipped }
+        item.push(",\"pct\":${fmt(value)}")
+    }
+    item.push("}")
+    item
+}
+
+priv fn scan_report(o: Options, s: Scan, mut picks: Vec<Issue>) -> str {
+    let rows = s.rows.view_of()
+    let counts = [0u64;12]
+    let issues = ranked(s.rows,mut counts)
+    choose(o,issues,mut picks)
+    if o.brief {
+        return "{\"frames\":${o.count},\"valid\":${s.valid},\"events\":${issues.len()},\"ranked\":${findings(o,s.rows,issues)}}"
+    }
+    let steps: Vec<f64> = []
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let worst: u64 = 0
+    let dark: u64 = 0
+    let bright: u64 = 0
+    let clip: u64 = 0
+    let pulse: u64 = 0
+    let first = true
+    for i in 0..rows.len() {
+        let x = rows[i]
+        if x.status != .Ok { continue }
+        if x.change >= 0.0 { steps.push(x.change) }
+        if first || x.change > rows[worst].change { worst = i }
+        if first || x.mean < rows[lo].mean { lo = i }
+        if first || x.mean > rows[hi].mean { hi = i }
+        if first || x.black > rows[dark].black { dark = i }
+        if first || x.white > rows[bright].white { bright = i }
+        if first || x.clipped > rows[clip].clipped { clip = i }
+        if first || std.f64.abs(x.pulse) > std.f64.abs(rows[pulse].pulse) { pulse = i }
+        first = false
+    }
+    let r = "{\"start\":${o.start},\"frames\":${o.count},\"valid\":${s.valid},\"fps\":${std.json.encode(o.fps)},\"size\":[${s.w},${s.h}],\"cuts\":${std.json.encode(o.cuts)},\"steps\":${steps.len()}"
+    if s.valid > 0 {
+        r.push(",\"mean_y\":[${fmt(rows[lo].mean)},${fmt(rows[hi].mean)}]")
+        r.push(",\"black_pct\":[${o.start+dark},${fmt(rows[dark].black)}],\"white_pct\":[${o.start+bright},${fmt(rows[bright].white)}],\"channel_pct\":[${o.start+clip},${fmt(rows[clip].clipped)}]")
+        r.push(",\"pulse\":[${o.start+pulse},${fmt(rows[pulse].pulse)}]")
+    }
+    if steps.len() > 0 {
+        std.slice.sort_f64(mut steps.view_of_mut())
+        let n = steps.len()
+        r.push(",\"motion\":{\"p50\":${fmt(steps[(n-1)/2])},\"p95\":${fmt(steps[(95*n-1)/100])},\"peak\":[${o.start+worst},${fmt(rows[worst].change)}]}")
+    }
+    r.push(",\"counts\":{")
+    let sep = ""
+    for i in 0..KINDS.len() {
+        if counts[i] > 0 { r.push("$sep\"${KINDS[i]}\":${counts[i]}"); sep = "," }
+    }
+    r.push("},\"events\":${issues.len()},\"ranked\":${findings(o,s.rows,issues)}")
+    if o.trace {
+        r.push(",\"trace\":[")
+        for i in 0..rows.len() {
+            let x = rows[i]
+            if i > 0 { r.push(",") }
+            if x.status != .Ok { r.push("null"); continue }
+            r.push("[${fmt(x.change)},${fmt(x.mean)},${fmt(x.pulse)},${fmt(x.area)},${fmt(x.black)},${fmt(x.white)},${fmt(x.clipped)},${x.sparks}]")
+        }
+        r.push("]")
+    }
+    r.push("}")
+    r
+}

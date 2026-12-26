@@ -1,0 +1,79 @@
+/// A command-line process owns one immutable shot. A driver error permanently
+/// demotes its denoiser for the remaining requests. Ray traversal is selected separately.
+namespace photo
+
+priv fn backend_name(t:i32) -> str {
+    if t==1 { return "cpu" }
+    if t==2 { return "sycl" }
+    if t==3 { return "cuda" }
+    if t==4 { return "hip" }
+    "guided"
+}
+
+priv fn devices() -> [i32;4] needs { Denoise } {
+    let ids=[0i32;4]
+    Denoise.catalog(mut ids)
+    ids
+}
+
+priv fn print_devices() -> u8 needs { std.sys.Stdio, Denoise, Rays } {
+    let names:Vec<str> = []
+    for i in devices() { if i!=0 { names.push(backend_name(i)) } }
+    let result="{\"renderer\":\"cpu\",\"rayDevices\":${std.json.encode(ray_catalog())},\"default\":\"cpu\",\"oidn\":${std.json.encode(names)},\"fallback\":\"guided\"}"
+    std.sys.Stdio.write_out("$result\n") ?? return 1
+    0
+}
+
+priv fn requested_backend(v:std.json.Value) -> i32 fails { studio.Trouble } {
+    if v.get_view("denoiseDevice") is .None { return 1 }
+    let name=word(v,"denoiseDevice")
+    if name=="auto" { return -1 }
+    for i in [1i32,2,3,4] { if name==backend_name(i) { return i } }
+    fail studio.Trouble { msg:"denoiseDevice must be cpu, auto, sycl, cuda or hip" }
+}
+
+/// OIDN orders physical devices by estimated speed. For automatic mode keep
+/// its preference order, including CPUs. Explicit choices never switch GPUs.
+priv fn choose_backend(request:i32,ids:[i32;4]) -> i32 {
+    if request==1 { return 1 }
+    for id in ids {
+        if id>0 && (request== -1 || id==request) { return id }
+    }
+    1
+}
+
+priv fn configure_device(v:std.json.Value) needs { Denoise } fails { studio.Trouble } {
+    let request=requested_backend(v)?
+    let id=if request==1 { 1i32 } else { choose_backend(request,devices()) }
+    Denoise.select_backend(id)
+}
+
+priv fn denoise_id() -> i32 needs { Denoise } { Denoise.target() }
+
+priv fn demote_device(t:i32) needs { Denoise } {
+    Denoise.select_backend(if t>1 { 1i32 } else { 0i32 })
+}
+
+priv fn denoise_enabled(v:std.json.Value,quality:str) -> bool {
+    if quality=="draft" { return false }
+    if flag(v,"feature") { return optics(v,0.0).clean>0.0 }
+    if flag(v,"flight") { return false }
+    if v.get_view("denoise") is .Some(x) { return x.as_bool() ?? true }
+    true
+}
+
+priv fn device_receipt(v:std.json.Value,quality:str) -> str needs { Denoise } {
+    if v.get_view("denoiseDevice") is .None { return "" }
+    let actual=if denoise_enabled(v,quality) { backend_name(denoise_id()) } else { "off" }
+    ",\"denoiseDevice\":${std.json.encode(actual)}"
+}
+
+priv fn run_denoiser(w:u32,h:u32,rgb:Vec<f32>,albedo:Vec<f32>,normals:Vec<f32>,mut clean:Vec<f32>) -> bool needs { Denoise } {
+    for _ in 0..2 {
+        let t=denoise_id()
+        if t==0 { break }
+        if Denoise.filter(w,h,rgb,albedo,normals,mut clean)==1 { return true }
+        demote_device(t)
+    }
+    false
+}

@@ -1,0 +1,414 @@
+namespace photo
+
+@derive(Copy)
+priv struct Pixel {
+    radiance: math.Vec3 = math.Vec3.ZERO
+    albedo: math.Vec3 = math.Vec3.ZERO
+    normal: math.Vec3 = math.Vec3.ZERO
+}
+
+@inline
+@overflow(wrap)
+priv fn rand(mut r: u32) -> f32 {
+    r = r * 747796405 + 2891336453
+    let x = ((r >> ((r >> 28) + 4)) ^ r) * 277803737
+    ((x ^ (x >> 22)) >> 8).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Hold the same tangent frame for every sample on a fixed disk.
+@derive(Copy)
+priv struct DiskFrame {
+    x: math.Vec3
+    y: math.Vec3
+}
+
+@inline
+priv fn disk_frame(n: math.Vec3) -> DiskFrame {
+    let x = studio.unit(n.cross(if std.f32.abs(n.y) > 0.98 { math.Vec3.X } else { math.Vec3.Y }))
+    DiskFrame { x, y: n.cross(x) }
+}
+
+@inline
+priv fn disk_sample(frame: DiskFrame, mut r: u32) -> math.Vec3 {
+    let phi = 6.283185307 * rand(mut r)
+    let (s,c) = std.f32.sin_cos(phi)
+    frame.x.scale(c).add(frame.y.scale(s))
+}
+
+@inline
+priv fn disk(n: math.Vec3, mut r: u32) -> math.Vec3 {
+    disk_sample(disk_frame(n),mut r)
+}
+
+@inline
+priv fn peak(a: math.Vec3) -> f32 { std.f32.max(a.x, std.f32.max(a.y, a.z)) }
+
+@inline
+priv fn limit(a: math.Vec3, cap: f32) -> math.Vec3 {
+    let p = peak(a)
+    if p > cap { a.scale(cap/p) } else { a }
+}
+
+@inline
+priv fn fresnel(f: math.Vec3, vh: f32) -> math.Vec3 {
+    let t = 1.0 - std.f32.clamp(vh, 0.0, 1.0)
+    f.lerp(math.Vec3.ONE, t*t*t*t*t)
+}
+
+@inline
+priv fn smith(nv: f32, a2: f32) -> f32 {
+    2.0 * nv / (nv + std.f32.sqrt(a2 + (1.0-a2)*nv*nv))
+}
+
+@derive(Copy)
+priv struct BSDF {
+    n: math.Vec3
+    v: math.Vec3
+    nv: f32
+    f: math.Vec3
+    diffuse: math.Vec3
+    a2: f32
+    reflectance: f32
+    axis: math.Vec3 = math.Vec3.ZERO
+    stretch: f32 = 1.0
+    sheen: f32 = 0.0
+}
+
+/// KHR_materials_anisotropy roughens the direction across the grooves.
+/// Project the same vertical axis as the procedural brushing in surface.blood.
+priv fn brush(mut b: BSDF, alpha: f32, strength: f32) {
+    let n = b.n
+    let top = std.f32.abs(n.y) > std.f32.max(std.f32.abs(n.x),std.f32.abs(n.z))
+    let axis = if top { math.Vec3.Z } else { math.Vec3.Y }
+    b.axis = studio.unit(axis.sub(n.scale(n.dot(axis))))
+    b.stretch = 1.0 + (1.0-alpha)*strength*strength/alpha
+}
+
+@inline
+priv fn masking(b: BSDF, d: math.Vec3, nd: f32) -> f32 {
+    if b.stretch == 1.0 { return smith(nd,b.a2) }
+    let t = d.dot(b.axis)
+    let slope = b.a2*(1.0-nd*nd+(b.stretch*b.stretch-1.0)*t*t)
+    2.0*nd/(nd+std.f32.sqrt(nd*nd+slope))
+}
+
+@inline
+priv fn distribution(b: BSDF, h: math.Vec3, nh: f32) -> f32 {
+    let t = (b.a2 - 1.0)*nh*nh + 1.0
+    if b.stretch == 1.0 { return b.a2/(std.f32.PI*t*t) }
+    let u = h.dot(b.axis)/b.stretch
+    let v = h.dot(b.n.cross(b.axis))
+    t = u*u + v*v + b.a2*nh*nh
+    b.a2/(std.f32.PI*b.stretch*t*t)
+}
+
+/// Charlie fibre lobe with roughness sqrt(0.5) and Ashikhmin visibility.
+/// Integrating over azimuth leaves y*(1-(x+y)/2)/(x+y-xy). Midpoint
+/// quadrature over y conservatively bounds this concave function from above.
+priv fn sheen_albedo(x: f32) -> f32 {
+    let e: f32 = 0.0
+    for y in [0.125f32,0.375f32,0.625f32,0.875f32] {
+        e += y*(1.0-0.5*(x+y))/(x+y-x*y)
+    }
+    0.25*e
+}
+
+/// Return the attenuation of the underlying material and pi times the fibre BRDF.
+/// Both directions contribute to attenuation to preserve reciprocity.
+@inline
+priv fn fibres(b: BSDF, nl: f32, nh: f32) -> (f32, f32) {
+    let scale = 1.0 - b.sheen*sheen_albedo(std.f32.min(b.nv,nl))
+    let velvet = 0.5*b.sheen*std.f32.max(0.0,1.0-nh*nh)/(nl+b.nv-nl*b.nv)
+    (scale,velvet)
+}
+
+/// Cosine sampling cancels the cosine and pi for both diffuse and sheen.
+@inline
+priv fn diffuse_weight(b: BSDF, d: math.Vec3) -> math.Vec3 {
+    if b.sheen == 0.0 { return b.diffuse }
+    let (scale,velvet) = fibres(b,b.n.dot(d),b.n.dot(studio.unit(b.v.add(d))))
+    b.diffuse.scale(scale).add(math.Vec3.ONE.scale(velvet))
+}
+
+/// Cook-Torrance with GGX and Smith masking. Includes the light cosine.
+priv fn direct(b: BSDF, l: math.Vec3) -> math.Vec3 {
+    let nl = b.n.dot(l)
+    if nl <= 0.0 { return math.Vec3.ZERO }
+    let h = studio.unit(b.v.add(l))
+    let nh = std.f32.max(0.0,b.n.dot(h))
+    let d = distribution(b,h,nh)
+    let spec = fresnel(b.f,h.dot(b.v)).scale(d*masking(b,b.v,b.nv)*masking(b,l,nl)/(4.0*b.nv))
+    let base = b.diffuse.scale(nl/std.f32.PI).add(spec)
+    if b.sheen == 0.0 { return base }
+    let (scale,velvet) = fibres(b,nl,nh)
+    base.scale(scale).add(math.Vec3.ONE.scale(velvet*nl/std.f32.PI))
+}
+
+/// Transmittance through glass is the specified linear colour per 5 cm.
+/// Shadow rays use a straight-line approximation through bounded layers.
+priv fn attenuation(color: math.Vec3, length: f32) -> math.Vec3 {
+    let e = 20.0*length
+    studio.v3(std.f32.pow(color.x,e),std.f32.pow(color.y,e),std.f32.pow(color.z,e))
+}
+
+priv fn visibility(w: World, origin: math.Vec3, l: math.Vec3, distance: f32) -> math.Vec3 needs { Rays } {
+    if !w.glass {
+        if Rays.blocked(w.id,origin.x,origin.y,origin.z,l.x,l.y,l.z,distance) == 0 { return math.Vec3.ONE }
+        return math.Vec3.ZERO
+    }
+    let tr = math.Vec3.ONE
+    let p = origin
+    let remaining = distance
+    let hit: [f32;1] = [0.0;1]
+    let inside: u32 = 0xffffffff
+    for i in 0..12 {
+        let face = Rays.shadow(w.id,p.x,p.y,p.z,l.x,l.y,l.z,remaining,mut hit)
+        if face == 0xffffffff { return tr }
+        let object = w.tri.owner[face]
+        let material = w.mats[object]
+        if material.ior < 1.0 { return math.Vec3.ZERO }
+        if inside == object {
+            tr = tr.mul(attenuation(material.surface.base,hit[0]))
+            inside = 0xffffffff
+        } else { inside = object }
+        let f = (material.ior-1.0)/(material.ior+1.0)
+        tr = tr.scale(1.0-f*f)
+        remaining -= hit[0]+0.00005
+        p = p.add(l.scale(hit[0]+0.00005))
+    }
+    math.Vec3.ZERO
+}
+
+/// Smooth dielectric interface, including total internal reflection.
+priv fn interface_ray(d: math.Vec3, n: math.Vec3, eta: f32, u: f32) -> (math.Vec3, bool) {
+    let c = std.f32.clamp(-d.dot(n),0.0,1.0)
+    let sin2 = eta*eta*(1.0-c*c)
+    if sin2 < 1.0 {
+        let ct = std.f32.sqrt(1.0-sin2)
+        let rs = (eta*c-ct)/(eta*c+ct)
+        let rp = (eta*ct-c)/(eta*ct+c)
+        if u >= 0.5*(rs*rs+rp*rp) { return (d.scale(eta).add(n.scale(eta*c-ct)), true) }
+    }
+    (d.add(n.scale(2.0*c)), false)
+}
+
+/// Evaluate fixture selection weights in packs of eight. Keep the prefix
+/// sum scalar and ordered, so the stochastic choice is reproducible.
+@derive(Copy)
+priv struct LightPack {
+    x: simd<f32,8>
+    y: simd<f32,8>
+    z: simd<f32,8>
+    radius: simd<f32,8>
+    down: simd<f32,8>
+    power: simd<f32,8>
+}
+
+priv struct Fixtures {
+    lamps: Vec<Lamp>
+    packs: Vec<LightPack>
+}
+
+priv fn fixtures(move lamps: Vec<Lamp>) -> Fixtures {
+    let packs: Vec<LightPack> = []
+    for group in 0..((lamps.len()+7)/8) {
+        let x: [f32;8] = [0.0;8]
+        let y: [f32;8] = [0.0;8]
+        let z: [f32;8] = [0.0;8]
+        let radius: [f32;8] = [0.0;8]
+        let down: [f32;8] = [0.0;8]
+        let power: [f32;8] = [0.0;8]
+        for lane in 0..8 {
+            let idx = group*8+lane
+            if idx >= lamps.len() { break }
+            let l = lamps[idx]
+            x[lane] = l.at.x
+            y[lane] = l.at.y
+            z[lane] = l.at.z
+            radius[lane] = l.radius
+            down[lane] = l.down
+            power[lane] = l.power
+        }
+        packs.push(LightPack { x: std.simd.f32x8.from_array(x), y: std.simd.f32x8.from_array(y),
+            z: std.simd.f32x8.from_array(z), radius: std.simd.f32x8.from_array(radius),
+            down: std.simd.f32x8.from_array(down), power: std.simd.f32x8.from_array(power) })
+    }
+    Fixtures { lamps: move lamps, packs: move packs }
+}
+
+@inline
+priv fn lanes(x: f32) -> simd<f32,8> { std.simd.f32x8.splat(x) }
+
+@inline
+priv fn weights(b: BSDF, o: math.Vec3, gloss: f32, light: LightPack) -> [f32;8] {
+    let zero = lanes(0.0)
+    let one = lanes(1.0)
+    let x = light.x-lanes(o.x)
+    let y = light.y-lanes(o.y)
+    let z = light.z-lanes(o.z)
+    let nd = x*lanes(b.n.x) + y*lanes(b.n.y) + z*lanes(b.n.z) + light.radius
+    if std.simd.boolx8.bitmask(nd>zero) == 0 { return [0.0;8] }
+    let vd = x*lanes(b.v.x) + y*lanes(b.v.y) + z*lanes(b.v.z)
+    let d2 = x*x + y*y + z*z + light.radius*light.radius + lanes(0.000001)
+    let inv = one/std.simd.f32x8.sqrt(d2)
+    let facing = one - light.down + light.down*std.simd.f32x8.max(zero,y*inv)
+    let nh = lanes(b.nv)+(nd-light.radius)*inv
+    let nh2 = std.simd.f32x8.clamp(nh*nh/(lanes(2.0)*(one+vd*inv)),0.0,1.0)
+    let a2 = lanes(b.a2)+lanes(0.25)*light.radius*light.radius/d2
+    let q = one + (a2-one)*nh2
+    let spec = std.simd.f32x8.min(lanes(150.0),lanes(gloss)*a2/(lanes(4.0)*q*q*lanes(b.nv+0.05)))
+    let w = light.power*facing*(nd*inv+spec)/d2
+    std.simd.f32x8.to_array(std.simd.f32x8.select(nd>zero,w,zero))
+}
+
+/// Choose a fixture in proportion to estimated incident irradiance, then
+/// sample its luminous disk. Test actual visibility for the selected point.
+priv fn illuminate(w: World, b: BSDF, o: math.Vec3, mut r: u32) -> math.Vec3 needs { Rays } {
+    let sum = math.Vec3.ZERO
+    if w.sun > 0.0 {
+        let l = studio.unit(w.sky.to.add(disk(w.sky.to,mut r).scale(0.0046*std.f32.sqrt(rand(mut r)))))
+        if b.n.dot(l) > 0.0 {
+            sum = w.sky.sun.mul(direct(b,l)).mul(visibility(w,o,l,1.0e15)).scale(w.sun)
+        }
+    }
+    if w.lights.lamps.len() == 0 { return sum }
+    let total: f32 = 0.0
+    // Broadening the lobe by each light's angular extent reduces variance on
+    // metal and polished stone. This approximation only changes selection odds.
+    let gloss = b.reflectance/(0.05+peak(b.diffuse))
+    let cdf: [f32; 64] = [0.0; 64]
+    for i in 0..w.lights.packs.len() {
+        let wt = weights(b,o,gloss,w.lights.packs[i])
+        for lane in 0..8 {
+            total += wt[lane]
+            cdf[i*8+lane] = total
+        }
+    }
+    if total <= 0.0 { return sum }
+    let target = rand(mut r)*total
+    let k: u64 = 0
+    while k+1 < w.lights.lamps.len() && cdf[k] <= target { k += 1 }
+    let prob = (cdf[k] - if k == 0 { 0.0 } else { cdf[k-1] }) / total
+    if prob <= 0.0 { return sum }
+    let lamp = w.lights.lamps[k]
+    let offset = lamp.at.sub(o)
+    let frame = if lamp.down == 1.0 {
+        DiskFrame { x: math.Vec3.Z.neg(), y: math.Vec3.X.neg() }
+    } else { disk_frame(studio.unit(offset)) }
+    let delta = offset.add(disk_sample(frame,mut r).scale(lamp.radius*std.f32.sqrt(rand(mut r))))
+    let dist = delta.length()
+    if dist < 0.0001 { return sum }
+    let l = delta.scale(1.0/dist)
+    let end = dist - 0.0001
+    if b.n.dot(l) <= 0.0 { return sum }
+    let trans = visibility(w,o,l,end)
+    if peak(trans) == 0.0 { return sum }
+    let fall = (1.0-lamp.down + lamp.down*std.f32.max(l.y,0.0)) / (dist*dist + lamp.radius*lamp.radius)
+    sum.add(direct(b,l).mul(lamp.tint).mul(trans).scale(lamp.power * fall/prob))
+}
+
+priv fn trace(w: World, origin: math.Vec3, direction: math.Vec3, mut r: u32, mut px: Pixel) needs { Rays } {
+    trace_from(w,origin,direction,true,mut r,mut px)
+}
+
+priv fn trace_from(w: World, origin: math.Vec3, direction: math.Vec3, primary: bool, mut r: u32, mut px: Pixel) needs { Rays } {
+    let d = direction
+    let o = origin
+    let weight = math.Vec3.ONE
+    let hit: [f32;6] = [0.0;6]
+    let specular = primary
+    let guide = true
+    let medium: u32 = 0xffffffff
+    for bounce in 0..w.depth {
+        let face = Rays.hit(w.id,o.x,o.y,o.z,d.x,d.y,d.z,mut hit)
+        if face == 0xffffffff {
+            let env = environment(w,d)
+            px.radiance = px.radiance.add(weight.mul(env))
+            if guide { px.albedo = px.albedo.add(env) }
+            break
+        }
+        let p = o.add(d.scale(hit[0]))
+        let ng = studio.unit(studio.v3(hit[3],hit[4],hit[5]))
+        if ng.dot(d) > 0.0 { ng = ng.neg() }
+        let j = face.to_u64()*3
+        let n0 = w.tri.normal[w.tri.ix[j]]
+        let n1 = w.tri.normal[w.tri.ix[j+1]]
+        let n2 = w.tri.normal[w.tri.ix[j+2]]
+        let n = studio.unit(n0.scale(1.0-hit[1]-hit[2]).add(n1.scale(hit[1])).add(n2.scale(hit[2])))
+        if n.dot(ng) < 0.0 { n = n.neg() }
+        if n.dot(d) > -0.0001 { n = ng }
+        let m = w.mats[w.tri.owner[face]]
+        let s = m.surface
+        s.normal = n
+        if bounce < 2 { s = shade_texture(w.bank,m.pattern,p,s) }
+        if s.normal.dot(d) < -0.0001 { n = s.normal }
+        if medium != 0xffffffff {
+            weight = weight.mul(attenuation(w.mats[medium].surface.base,hit[0]))
+        }
+        if m.ior >= 1.0 {
+            let leaving = medium == w.tri.owner[face]
+            let (dir, crossing) = interface_ray(d,n,if leaving { m.ior } else { 1.0/m.ior },rand(mut r))
+            if crossing { medium = if leaving { 0xffffffff } else { w.tri.owner[face] } }
+            d = dir
+            o = p.add(ng.scale(if crossing { -0.00005 } else { 0.00005 }))
+            specular = true
+            continue
+        }
+        if guide {
+            guide = false
+            px.albedo = px.albedo.add(s.base)
+            px.normal = px.normal.add(n)
+        }
+        if m.emission > 0.0 && (specular || !m.fixture) {
+            px.radiance = px.radiance.add(limit(weight.mul(s.base).scale(m.emission), if bounce == 0 { 40.0 } else { 9.0 }))
+        }
+        let nv = std.f32.max(0.0001,-n.dot(d))
+        let f = studio.v3(0.04,0.04,0.04).lerp(s.base,s.metal)
+        let a = std.f32.max(0.006,s.rough*s.rough)
+        let b = BSDF { n, v: d.neg(), nv, f, diffuse: s.base.scale(0.96*(1.0-s.metal)), a2: a*a, reflectance: peak(fresnel(f,nv)), sheen: m.sheen }
+        if m.anisotropy > 0.0 { brush(mut b,a,m.anisotropy) }
+        o = p.add(ng.scale(0.00005))
+        let direct = illuminate(w,b,o,mut r)
+        px.radiance = px.radiance.add(limit(weight.mul(direct), if bounce == 0 { 18.0 } else { 4.0 }))
+        if bounce+1 == w.depth { break }
+        let ps = std.f32.clamp(0.10 + 0.82*s.metal + 0.65*b.reflectance,0.12,0.98)
+        if rand(mut r) < ps {
+            let u = rand(mut r)
+            let nh = std.f32.sqrt((1.0-u)/(1.0+(b.a2-1.0)*u))
+            let h = n.scale(nh).add(disk(n,mut r).scale(std.f32.sqrt(std.f32.max(0.0,1.0-nh*nh))))
+            // Stretch the sampled GGX slopes using the same alphas as distribution().
+            if b.stretch != 1.0 {
+                h = studio.unit(h.add(b.axis.scale((b.stretch-1.0)*h.dot(b.axis))))
+                nh = n.dot(h)
+                if nh <= 0.0 { break }
+            }
+            let vh = b.v.dot(h)
+            if vh <= 0.0 { break }
+            d = h.scale(2.0*vh).sub(b.v)
+            let nl = d.dot(n)
+            if nl <= 0.0 { break }
+            weight = weight.mul(fresnel(f,vh)).scale(masking(b,b.v,nv)*masking(b,d,nl)*vh/(ps*nv*nh))
+            if b.sheen > 0.0 { weight = weight.scale(1.0-b.sheen*sheen_albedo(std.f32.min(nv,nl))) }
+            specular = false
+        } else {
+            let u = rand(mut r)
+            d = n.scale(std.f32.sqrt(1.0-u)).add(disk(n,mut r).scale(std.f32.sqrt(u)))
+            let ratio: f32 = 1.0
+            if bounce == 0 && w.guide_id != 0 {
+                let (dir, correction) = guided_direction(w.guide_id,p,n,d,mut r)
+                if correction <= 0.0 { break }
+                d = dir
+                ratio = correction
+            }
+            weight = weight.mul(diffuse_weight(b,d)).scale(ratio/(1.0-ps))
+            specular = false
+        }
+        if d.dot(ng) <= 0.0 { break }
+        if peak(weight) < 0.00001 { break }
+        if bounce >= 2 || peak(weight) < 0.10 {
+            let survive = std.f32.clamp(peak(weight),0.05,0.9)
+            if rand(mut r) > survive { break }
+            weight = weight.scale(1.0/survive)
+        }
+    }
+}

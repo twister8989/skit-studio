@@ -1,0 +1,88 @@
+namespace studio
+
+test "floor fits all outer edges and keeps interior gaps uniform" {
+    let s = Session.new()
+    let src = r#"[{"op":"add","shape":"group","name":"Apartment"},
+        {"op":"floor","parent":"Apartment","name":"Deck","pos":[1,2,3],"turn":[0,90,0],"size":[1,2.4],
+         "material":"walnut","seed":0,"boardWidth":0.25,"boardLength":0.85,"gap":0.002,"thickness":0.02}]"#
+    let _ = s.run_json(src,"a",0,true)?
+    assert s.doc.objects.len() == 0
+    let _ = s.run_json(src,"a",0,false)?
+    let items = s.doc.objects
+    assert items.len() > 11 && items[1].parent == items[0].id && items[1].turn.y == 90.0 && items[1].pos == v3(1.0,2.0,3.0)
+    assert items[2].name == "Deck joints" && items[2].parent == items[1].id
+    let row = 0u32
+    let left: f32 = -0.5
+    let right: f32 = 0.0
+    let front: f32 = -1.2
+    for i in 3..items.len() {
+        let plank = items[i]
+        assert plank.parent == items[1].id && plank.cast != 0 && plank.pos.y+plank.size.y*0.5 == 0.0
+        if i == 3 || plank.pos.x != items[i-1].pos.x {
+            if i > 3 { assert std.f32.abs(front-1.2)<0.00001; left = right+0.002 }
+            assert std.f32.abs(plank.pos.x-plank.size.x*0.5-left)<0.00001
+            right = plank.pos.x+plank.size.x*0.5
+            front = -1.2
+            row += 1
+        } else { front += 0.002 }
+        assert std.f32.abs(plank.pos.z-plank.size.z*0.5-front)<0.00001
+        front = plank.pos.z+plank.size.z*0.5
+    }
+    assert row == 4 && std.f32.abs(right-0.5)<0.00001 && std.f32.abs(front-1.2)<0.00001
+    let built = s.doc.clone()
+    let saved = ""
+    put_doc(mut saved,built)
+    assert read_doc(saved)? == built
+    let replay = Session.new()
+    for batch in s.done {
+        for c in batch.cmds {
+            let line = ""
+            put_cmd(mut line,c)
+            let _ = replay.run_json(line,"a",0,false)?
+        }
+    }
+    assert replay.doc == built
+    assert s.undo() && s.doc.objects.len() == 0 && s.redo() && s.doc == built
+    let _ = s.run_json(r#"{"op":"edit","object":"Deck plank 1.1","material":"brass"}"#,"a",0,false)?
+    assert s.doc.objects[3].metal == 0.97 && s.doc.objects[4].metal == 0.0
+}
+
+test "floor seed and finish overrides are deterministic" {
+    let src = r#"{"op":"floor","size":[0.5,3],"material":"ash","seed":4294967295}"#
+    let a = Session.new()
+    let b = Session.new()
+    let _ = a.run_json(src,"a",0,false)?
+    let _ = b.run_json(src,"b",0,false)?
+    assert a.doc == b.doc
+    let c = Session.new()
+    let _ = c.run_json(src.replace("4294967295","1"),"c",0,false)?
+    assert c.doc.objects[2].size.z != a.doc.objects[2].size.z
+    let d = Session.new()
+    let _ = d.run_json(r##"{"op":"floor","size":[0.15,0.15],"gap":0,"bevel":0,"variation":0,"color":"#246","rough":0.25,"metal":0.4}"##,"d",0,false)?
+    assert d.doc.objects.len() == 2 && d.doc.objects[1].cast == 0 && d.doc.objects[1].color == 0x224466
+    assert d.doc.objects[1].rough == 0.25 && d.doc.objects[1].metal == 0.4
+}
+
+test "floor rejects malformed or oversized requests atomically" {
+    let s = Session.new()
+    for key in [r#""seed":-1"#,r#""seed":4294967296"#,r#""seed":1.25"#,r#""material":"fog""#,r#""gap":-0.01"#,
+                r#""thickness":0"#,r#""bevel":1"#,r#""boardWidth":0.00001"#,r#""variation":47"#,r#""boardLenth":0.25"#] {
+        let src = "[{\"op\":\"add\",\"name\":\"test\"},{\"op\":\"floor\",\"size\":[1,1],$key}]"
+        assert (try s.run_json(src,"a",0,false)).is_err()
+        assert s.doc.objects.len() == 0
+    }
+    assert (try s.run_json(r#"{"op":"floor","size":[1,2,3]}"#,"a",0,false)).is_err()
+    assert (try s.run_json(r#"{"op":"floor","size":[99,50],"boardWidth":0.04}"#,"a",0,false)).is_err()
+}
+
+test "floor and ordinary shapes share editable material presets" {
+    let s = Session.new()
+    let _ = s.run_json(r##"[{"op":"add","name":"A","material":"Warm-Brass","color":"#123"},
+        {"op":"add","name":"B","material":"ceramic","metal":0.25,"rough":0.4}]"##,"a",0,false)?
+    assert s.doc.objects[0].color == 0x112233 && s.doc.objects[0].rough == 0.31 && s.doc.objects[0].metal == 0.92
+    assert s.doc.objects[1].color == 0xe4e3da && s.doc.objects[1].rough == 0.4 && s.doc.objects[1].metal == 0.25
+    let _ = s.run_json(r#"{"op":"edit","object":"A","material":"oak","rough":0.2}"#,"a",0,false)?
+    assert s.doc.objects[0].color == 0xab8056 && s.doc.objects[0].rough == 0.2 && s.doc.objects[0].metal == 0.0
+    assert (try s.run_json(r#"{"op":"add","shape":"group","material":"steel"}"#,"a",0,false)).is_err()
+    assert (try s.run_json(r#"{"op":"edit","object":"A","material":"fog"}"#,"a",0,false)).is_err()
+}

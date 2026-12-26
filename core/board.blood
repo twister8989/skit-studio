@@ -1,0 +1,536 @@
+/// The team's board: messages to one another, a shared list of jobs, and a way to wait for news
+/// without asking again and again.
+namespace studio
+
+/// A message. Nobody named in `to` means everybody.
+pub struct Post {
+    pub from: str
+    pub to: Vec<str>
+    pub text: str
+    /// Objects it is about, so nobody changes one before reading it.
+    pub about: Vec<u32>
+    /// Written by the board itself, about a job.
+    pub auto: bool = false
+    /// The job it offers to anyone, so that it goes quiet once somebody has taken it.
+    pub offer: u64 = 0
+    /// How much had happened when it was written.
+    pub after: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Open, Doing, Done }
+
+pub struct Job {
+    pub text: str
+    pub from: str
+    /// Whose it is, or "" if anyone may take it.
+    pub owner: str
+    /// Jobs that have to be done first, by number.
+    pub needs: Vec<u32>
+    pub about: Vec<u32> = []
+    /// The part of the film it covers, or all of it.
+    pub from_time: f32 = -1.0
+    pub to_time: f32 = 1.0e9
+    pub stage: Stage = .Open
+    pub said: str = ""
+}
+
+pub struct Board { pub posts: Vec<Post>, pub jobs: Vec<Job> }
+pub fn Board.new() -> Board { Board { posts: [], jobs: [] } }
+
+priv fn Session.mine(s: Session, i: u64, who: str) -> bool {
+    let p = s.board.posts[i]
+    if p.from == who || (p.to.len() > 0 && !p.to.contains(who)) { return false }
+    p.offer == 0 || (s.board.jobs[p.offer - 1].owner == "" && s.ready(p.offer - 1))
+}
+
+/// Has something been posted for this one that they haven't read?
+pub fn Session.has_mail(s: Session, who: str) -> bool {
+    let from: u64 = 0
+    for h in s.crew { if h.name == who { from = h.read } }
+    for i in from..s.board.posts.len() { if s.mine(i, who) { return true } }
+    false
+}
+/// The same, but only something a person or an agent wrote.
+pub fn Session.has_letter(s: Session, who: str) -> bool {
+    let from: u64 = 0
+    for h in s.crew { if h.name == who { from = h.read } }
+    for i in from..s.board.posts.len() { if !s.board.posts[i].auto && s.mine(i, who) { return true } }
+    false
+}
+/// Is everybody waiting, or gone? Then waiting longer won't help.
+pub fn Session.all_idle(s: Session) -> bool {
+    let n: u32 = 0
+    for h in s.crew { if h.name == "you" { continue }; if !h.gone && !h.idle { return false }; n += 1 }
+    n > 1
+}
+/// Marks someone as waiting.
+pub fn Session.rest(mut s: Session, who: str) { let i = s.hand(who); s.crew[i].idle = true }
+/// Have the others changed anything in these since this one last heard?
+pub fn Session.stirred(s: Session, who: str, ids: [u32]) -> bool {
+    if ids.len() == 0 { return false }
+    let from: u64 = 0
+    for h in s.crew { if h.name == who { from = h.seen } }
+    for i in from..s.news.len() {
+        if s.news[i].who == who { continue }
+        for x in s.news[i].ids { if s.doc.index(x) is .Some(k) { for y in ids { if inside(s.doc, k, y) { return true } } } }
+    }
+    false
+}
+
+priv fn Session.show_post(s: Session, i: u64) -> str {
+    let p = s.board.posts[i]
+    let out = p.show(s.doc)
+    if p.auto || p.about.len() == 0 { return out }
+    // An old note about something that has changed since may no longer be true.
+    let late: Vec<str> = []
+    for q in p.after..s.news.len() {
+        for x in s.news[q].ids {
+            let .Some(k) = s.doc.index(x) else { continue }
+            for a in p.about { if inside(s.doc, k, a) { if s.doc.index(a) is .Some(j) { if !late.contains(s.doc.objects[j].name) { late.push(s.doc.objects[j].name.clone()) } } } }
+        }
+    }
+    if late.len() > 0 { out.push(" (${list_of(late)} ${if late.len() == 1 { "has" } else { "have" }} changed since this was written)") }
+    out
+}
+
+priv fn Post.show(p: Post, d: Doc) -> str {
+    let out: str = if p.auto { "" } else { "${called(p.from)}${if p.to.len() > 0 { " to ${std.text.join(p.to, ", ")}" } else { "" }}: " }
+    out.push(p.text)
+    let names: Vec<str> = []
+    for x in p.about { if d.index(x) is .Some(k) { names.push(d.objects[k].name.clone()) } }
+    if names.len() > 0 { out.push(" [about ${list_of(names)}]") }
+    out
+}
+
+priv fn Session.put_up(mut s: Session, from: str, move to: Vec<str>, move text: str, move about: Vec<u32>, auto: bool) {
+    s.board.posts.push(Post { from: from.clone(), to: move to, text: move text, about: move about, auto, after: s.news.len() })
+    // The live page redraws its panel.
+    s.rev += 1
+}
+priv fn Session.offer(mut s: Session, j: u64) { let n = s.board.posts.len(); s.board.posts[n - 1].offer = j }
+
+/// Jobs on a group include everything inside. Compare both ways, since either
+/// the parent or the child might be claimed first.
+priv fn jobs_overlap(d: Doc, a: Job, b: Job) -> bool {
+    if a.about.len() == 0 || b.about.len() == 0 || separate_times((a.from_time, a.to_time), (b.from_time, b.to_time)) { return false }
+    for x in a.about {
+        for y in b.about {
+            if x == y { return true }
+            if d.index(x) is .Some(i) { if inside(d, i, y) { return true } }
+            if d.index(y) is .Some(i) { if inside(d, i, x) { return true } }
+        }
+    }
+    false
+}
+
+/// Only active jobs reserve a place. An open job can't hold up its own prerequisites.
+priv fn Session.blocker(s: Session, job: Job) -> Option<u64> {
+    if job.about.len() == 0 { return .None }
+    for i in 0..s.board.jobs.len() {
+        if s.board.jobs[i].stage == .Doing && jobs_overlap(s.doc, job, s.board.jobs[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Session.ready(s: Session, j: u64) -> bool {
+    for n in s.board.jobs[j].needs { if n > 0 && n.to_u64() <= s.board.jobs.len() { if s.board.jobs[n.to_u64() - 1].stage != .Done { return false } } }
+    s.blocker(s.board.jobs[j]) is .None
+}
+
+priv fn Session.job_line(s: Session, j: u64) -> str {
+    let k = s.board.jobs[j]
+    let state: str = match k.stage {
+        .Done => "done by ${called(k.owner)}",
+        .Doing => "${called(k.owner)} is on it",
+        .Open => if k.owner == "" { "open, anyone can take it" } else { "for ${called(k.owner)}" },
+    }
+    if k.stage == .Open {
+        let left: Vec<str> = []
+        for n in k.needs { if n > 0 && n.to_u64() <= s.board.jobs.len() { if s.board.jobs[n.to_u64() - 1].stage != .Done { left.push("#$n") } } }
+        if s.blocker(k) is .Some(i) { left.push("#${i + 1} (${called(s.board.jobs[i].owner)} is on the same part)") }
+        if left.len() > 0 { state.push(", waiting for ${list_of(left)}") }
+    }
+    "#${j + 1} ${k.text}${when_text(k.from_time, k.to_time)} ($state)${if k.said != "" { ": ${k.said}" } else { "" }}"
+}
+
+priv fn Session.free_hands(s: Session, who: str) -> str {
+    let free: Vec<str> = []
+    for h in s.crew { if h.idle && h.name != who { free.push(called(h.name)) } }
+    if free.len() == 0 { return "" }
+    " ${list_of(free)} ${if free.len() == 1 { "is" } else { "are" }} free right now."
+}
+
+pub fn Session.read_board(s: Session, who: str, all: bool) -> str {
+    let out: str = "TEAM\n"
+    for h in s.crew {
+        if h.name == "you" && h.seen == 0 && s.news.len() == 0 { continue }
+        let doing: Vec<str> = []
+        for j in 0..s.board.jobs.len() { if s.board.jobs[j].owner == h.name && s.board.jobs[j].stage == .Doing { doing.push("#${j + 1}") } }
+        let last: str = ""
+        for x in s.news { if x.who == h.name { last = x.text.clone() } }
+        out.push("- ${called(h.name)}${if h.name == who { " (you)" } else { "" }}: ${if h.gone { "finished" } else if h.idle { "waiting, free to help" } else if doing.len() > 0 { "on ${list_of(doing)}" } else { "working" }}${if last != "" { "; last change: $last" } else { "" }}\n")
+    }
+    out.push("\nJOBS\n")
+    let done: u32 = 0
+    for j in 0..s.board.jobs.len() { if s.board.jobs[j].stage == .Done && !all { done += 1 } else { out.push("${s.job_line(j)}\n") } }
+    if done > 0 { out.push("and $done done (all: true shows them)\n") }
+    if s.board.jobs.len() == 0 { out.push("none yet\n") }
+    out.push("\nMESSAGES\n")
+    let n = s.board.posts.len()
+    let first: u64 = if all || n < 14 { 0 } else { n - 14 }
+    if first > 0 { out.push("($first earlier ones: all: true shows them)\n") }
+    for i in first..n { if !s.board.posts[i].auto { let t = s.show_post(i); out.push("- ${if all { t } else { cut(t, 180) }}\n") } }
+    out
+}
+
+priv fn who_list(s: Session, v: std.json.Value, me: str) -> Vec<str> fails { Trouble } {
+    let out: Vec<str> = []
+    let raw: Vec<str> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { raw.push(text(x, "to")?) } } } else { raw.push(text(v, "to")?) }
+    for r in raw {
+        let low = std.text.ascii_lower_str(r.trim())
+        if low == "all" || low == "everyone" || low == "" { continue }
+        let name = if low == "you" || low == "person" || low == "the person" { "you" } else { r.trim() }.clone()
+        for h in s.crew { if std.text.ascii_lower_str(h.name) == low { name = h.name.clone() } }
+        if name != me && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn stretch(v: std.json.Value) -> (f32, f32) fails { Trouble } {
+    let a = view_num(v, "from_time", -1.0)?
+    let b = view_num(v, "to_time", 1.0e9)?
+    if (v.get_view("from_time") is .Some(_) && a < 0.0) || b < 0.0 || b < a { fail trouble("a job needs nonnegative times with from_time no later than to_time") }
+    (a, b)
+}
+
+priv fn Session.job_at(s: Session, v: std.json.Value) -> u64 fails { Trouble } {
+    let .Some(x) = v.get_view("job") else { fail trouble("say which \"job\" by its number") }
+    let n: u64 = 0
+    if x.as_u64() is .Some(q) { n = q } else { n = std.num.parse_u64(text(x, "job")?.replace("#", "")) ?? 0 }
+    if n == 0 || n > s.board.jobs.len() { fail trouble("there is no job #$n; read the board for the list") }
+    n - 1
+}
+
+pub fn Session.tool_board(mut s: Session, raw: std.json.Value, who: str) -> str fails { Trouble } {
+    // Beats work as times in jobs too.
+    let v = clocked(s.doc, raw)?
+    let act = if v.get_view("action") is .Some(x) { text(x, "action")? } else { "read" }
+    let all = if v.get_view("all") is .Some(x) { x.as_bool() ?? false } else { false }
+    if act == "read" { return s.read_board(who, all) }
+    // The waiting itself happens in the server, which only gets here once there is news or time is up.
+    if act == "wait" {
+        let jobs: str = ""
+        for j in 0..s.board.jobs.len() { if s.board.jobs[j].stage == .Open && s.board.jobs[j].owner == "" && s.ready(j) { jobs.push("${s.job_line(j)}\n") } }
+        let idle = s.all_idle()
+        return "${if s.has_mail(who) || s.stirred(who, s.named(v)) { "" } else if idle { "Everyone is waiting, so nobody will wake you. Do something useful, ask for what you need, or finish up.\n" } else { "Nothing new for you yet.\n" }}${if jobs != "" { "Jobs you could take:\n$jobs" } else { "" }}"
+    }
+    let about: Vec<u32> = []
+    if v.get_view("about") is .Some(x) { if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(y) { about.push(find(s.doc, y)?) } } } else { about.push(find(s.doc, x)?) } }
+    if act == "post" {
+        let .Some(x) = v.get_view("text") else { fail trouble("a post needs \"text\"") }
+        let to: Vec<str> = if v.get_view("to") is .Some(y) { who_list(s, y, who)? } else { [] }
+        let absent: Vec<str> = []
+        for t in to { let here = t == "you"; for h in s.crew { if h.name == t && !h.gone { here = true } }; if !here { absent.push(t.clone()) } }
+        s.put_up(who, move to, text(x, "text")?, move about, false)
+        return "Posted.${if absent.len() > 0 { " ${list_of(absent)} isn't here now, and will see it on joining." } else { "" }}${s.free_hands(who)}"
+    }
+    if act == "plan" {
+        // The whole list at once; "needs" counts from the first job in this plan.
+        let .Some(l) = v.get_view("jobs") else { fail trouble("a plan needs \"jobs\": a list of {text, for, needs, about}") }
+        if !l.is_array() || l.len() == 0 { fail trouble("\"jobs\" is a list of {text, for, needs, about}") }
+        let first = s.board.jobs.len()
+        let fresh: Vec<Job> = []
+        for i in 0..l.len() {
+            let .Some(jr) = l.at_view(i) else { continue }
+            let j = clocked(s.doc, jr)?
+            let .Some(x) = j.get_view("text") else { fail trouble("job ${i + 1} in the plan needs \"text\"") }
+            let owner: str = ""
+            if j.get_view("for") is .Some(y) { let w = who_list(s, y, "")?; if w.len() > 0 { owner = w[0].clone() } }
+            let needs: Vec<u32> = []
+            if j.get_view("needs") is .Some(n) {
+                for q in 0..n.len() {
+                    if n.at_view(q) is .Some(y) {
+                        let k = y.as_u64() ?? 0
+                        if k == 0 || k > l.len() || k == i + 1 { fail trouble("job ${i + 1} needs #$k, which isn't another job in this plan. Jobs count from 1") }
+                        needs.push((first + k).to_u32())
+                    }
+                }
+            }
+            let ids: Vec<u32> = []
+            if j.get_view("about") is .Some(y) { if y.is_array() { for q in 0..y.len() { if y.at_view(q) is .Some(z) { ids.push(find(s.doc, z)?) } } } else { ids.push(find(s.doc, y)?) } }
+            let (a, b) = stretch(j)?
+            fresh.push(Job { text: text(x, "text")?, from: who.clone(), owner: move owner, needs: move needs, about: move ids, from_time: a, to_time: b })
+        }
+        // A ring of jobs that wait for each other would never start.
+        let clear: Vec<bool> = []
+        for _ in fresh { clear.push(false) }
+        for _ in fresh {
+            let progress = false
+            for i in 0..fresh.len() {
+                if clear[i] { continue }
+                let ok = true
+                for n in fresh[i].needs { if !clear[n.to_u64() - 1 - first] { ok = false; break } }
+                if ok { clear[i] = true; progress = true }
+            }
+            if !progress { break }
+        }
+        for i in 0..clear.len() { if !clear[i] { fail trouble("job ${i + 1} can never start: the jobs it needs are waiting for it in turn") } }
+        let n = fresh.len()
+        // None of these new jobs are active yet, so only check against the old ones.
+        let now: u32 = 0
+        for j in fresh { if j.needs.len() == 0 && s.blocker(j) is .None { now += 1 } }
+        s.board.jobs.append_move(move fresh)
+        s.put_up(who, [], "${called(who)} put up a plan of $n jobs, #${first + 1} to #${first + n}. $now ready to claim", [], true)
+        return "$n jobs are up, #${first + 1} to #${first + n}; $now ready to claim.${s.free_hands(who)}"
+    }
+    if act == "next" { return s.next_job(who) }
+    if act == "job" {
+        let .Some(x) = v.get_view("text") else { fail trouble("a job needs \"text\": what should be done") }
+        let owner: str = ""
+        if v.get_view("for") is .Some(y) { let l = who_list(s, y, "")?; if l.len() > 0 { owner = l[0].clone() } }
+        let needs: Vec<u32> = []
+        if v.get_view("needs") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(y) { let n = (y.as_u64() ?? 0).to_u32(); if n == 0 || n.to_u64() > s.board.jobs.len() { fail trouble("job #$n doesn't exist yet, so nothing can need it") }; needs.push(n) } } }
+        let what = text(x, "text")?
+        let span = stretch(v)?
+        s.board.jobs.push(Job { text: what.clone(), from: who.clone(), owner: owner.clone(), needs: move needs, about: about.clone(), from_time: span.0, to_time: span.1 })
+        let n = s.board.jobs.len()
+        s.rev += 1
+        let line: str = if owner == "" { "${called(who)} asks if anyone can take #$n: $what" } else { "${called(who)} has a job for you, #$n: $what" }
+        if !s.ready(n - 1) { line.push(" (not ready yet; you'll hear when it is)") }
+        // A job nobody can start yet is announced when it can.
+        if owner != who && (owner != "" || s.ready(n - 1)) { s.put_up(who, if owner == "" { [] } else { [owner.clone()] }, move line, move about, true); if owner == "" { s.offer(n) } }
+        return "Job #$n is up.${s.free_hands(who)}"
+    }
+    if act == "leave" {
+        let note = if v.get_view("text") is .Some(x) { ": ${text(x, "text")?}" } else { "" }
+        let left: Vec<str> = []
+        for j in 0..s.board.jobs.len() { if s.board.jobs[j].owner == who && s.board.jobs[j].stage != .Done { s.board.jobs[j].owner = ""; s.board.jobs[j].stage = .Open; left.push("#${j + 1}") } }
+        s.put_up(who, [], "${called(who)} has finished and left$note${if left.len() > 0 { ". ${list_of(left)} ${if left.len() == 1 { "is" } else { "are" }} open to anyone again" } else { "" }}", [], true)
+        return "Goodbye.${if left.len() > 0 { " Your open jobs are up for anyone to take." } else { "" }}"
+    }
+    let j = s.job_at(v)?
+    if act == "take" || act == "done" || act == "drop" {
+        let k = s.board.jobs[j]
+        if k.stage == .Done { fail trouble("#${j + 1} is already done") }
+        // A planner can release an unclaimed assignment if its owner never arrives.
+        let unassign = act == "drop" && k.stage == .Open && k.from == who
+        if !unassign && k.owner != "" && k.owner != who {
+            if k.stage == .Doing { fail trouble("${called(k.owner)} is already on #${j + 1}") }
+            fail trouble("#${j + 1} is for ${called(k.owner)}. Ask them to drop it, or use next for another job")
+        }
+        if act != "drop" && k.stage == .Open && !s.ready(j) { fail trouble("This job is not ready: ${s.job_line(j)}. Use next for another job") }
+    }
+    if act == "take" {
+        if s.board.jobs[j].stage == .Doing { return "#${j + 1} is already yours." }
+        s.board.jobs[j].owner = who.clone()
+        s.board.jobs[j].stage = .Doing
+        s.rev += 1
+        let from = s.board.jobs[j].from.clone()
+        if from != who { s.put_up(who, [from.clone()], "${called(who)} took #${j + 1}: ${s.board.jobs[j].text}", [], true) }
+        return "#${j + 1} is yours."
+    }
+    if act == "drop" {
+        s.board.jobs[j].owner = ""
+        s.board.jobs[j].stage = .Open
+        s.put_up(who, [], "${called(who)} let go of #${j + 1}, so anyone can take it: ${s.board.jobs[j].text}", [], true)
+        s.offer(j + 1)
+        return "#${j + 1} is open again."
+    }
+    if act == "done" {
+        let active = s.board.jobs[j].stage == .Doing
+        if v.get_view("text") is .Some(x) { s.board.jobs[j].said = text(x, "text")? }
+        s.board.jobs[j].stage = .Done
+        s.board.jobs[j].owner = who.clone()
+        s.rev += 1
+        let said = s.board.jobs[j].said.clone()
+        let asked = s.board.jobs[j].from.clone()
+        if asked != who { s.put_up(who, [asked.clone()], "${called(who)} finished #${j + 1}: ${if said == "" { s.board.jobs[j].text } else { said }}", move about, true) }
+        // Whoever is working on the same things wants to know as well.
+        let kin: Vec<str> = []
+        for k in s.board.jobs {
+            if k.stage == .Done || k.owner == "" || k.owner == who || k.owner == asked || kin.contains(k.owner) || k.needs.contains((j + 1).to_u32()) { continue }
+            for a in k.about { for b in s.board.jobs[j].about { if a == b && !kin.contains(k.owner) { kin.push(k.owner.clone()) } } }
+        }
+        if kin.len() > 0 && said != "" { s.put_up(who, move kin, "${called(who)} finished #${j + 1} (${brief(s.board.jobs[j].text)}): $said", [], true) }
+        // Wake whoever was held up by it.
+        for k in 0..s.board.jobs.len() {
+            if s.board.jobs[k].stage != .Open { continue }
+            let needed = s.board.jobs[k].needs.contains((j + 1).to_u32())
+            if !needed && !(active && jobs_overlap(s.doc, s.board.jobs[j], s.board.jobs[k])) { continue }
+            if !s.ready(k) { continue }
+            let o = s.board.jobs[k].owner.clone()
+            let task = s.board.jobs[k].text
+            let stop = if task.ends_with(".") || task.ends_with("!") || task.ends_with("?") { "" } else { "." }
+            s.put_up(who, if o == "" { [] } else { [o.clone()] }, "#${k + 1} is ready to start: $task${if said != "" { "$stop ${called(who)} said: $said" } else { "" }}", [], true)
+            if s.board.jobs[k].owner == "" { s.offer(k + 1) }
+        }
+        if v.get_view("next") is .Some(x) { if x.as_bool() ?? false { return "#${j + 1} is done.\n${s.next_job(who)}" } }
+        return "#${j + 1} is done.${s.free_hands(who)}"
+    }
+    fail trouble("\"action\" should be read, post, plan, job, next, take, done, drop, wait or leave")
+}
+
+/// The job this one should do now: the one they are on, then one meant for them, then any open one.
+pub fn Session.pick_job(s: Session, who: str) -> Option<u64> {
+    for j in 0..s.board.jobs.len() { if s.board.jobs[j].stage == .Doing && s.board.jobs[j].owner == who { return .Some(j) } }
+    for j in 0..s.board.jobs.len() { if s.board.jobs[j].stage == .Open && s.board.jobs[j].owner == who && s.ready(j) { return .Some(j) } }
+    for j in 0..s.board.jobs.len() { if s.board.jobs[j].stage == .Open && s.board.jobs[j].owner == "" && s.ready(j) { return .Some(j) } }
+    .None
+}
+/// Is there nothing left that this one could ever be given?
+pub fn Session.no_more(s: Session, who: str) -> bool {
+    for j in s.board.jobs { if j.stage != .Done && (j.owner == "" || j.owner == who) { return false } }
+    // Someone still working may yet put up more.
+    for j in s.board.jobs { if j.stage == .Doing { return false } }
+    true
+}
+
+/// Gives out a job with everything needed to do it, so its owner needn't read the whole board.
+priv fn Session.next_job(mut s: Session, who: str) -> str {
+    let .Some(j) = s.pick_job(who) else {
+        if s.board.jobs.len() == 0 { return "There are no jobs yet. Wait for the plan, or put one up." }
+        let done = true
+        for k in s.board.jobs { if k.stage != .Done { done = false; break } }
+        if done { return "Every job is done. Leave, unless you see something worth fixing." }
+        if s.no_more(who) { return "The remaining jobs are assigned to others. Leave, or wait for news." }
+        return "Nothing ready for you yet. Call next to wait, or read for details."
+    }
+    let again = s.board.jobs[j].stage == .Doing
+    if !again {
+        s.board.jobs[j].owner = who.clone()
+        s.board.jobs[j].stage = .Doing
+        s.rev += 1
+    }
+    let k = s.board.jobs[j]
+    let out: str = "${if again { "You are still on" } else { "Your job is" }} #${j + 1}: ${k.text}\n"
+    let names: Vec<str> = []
+    for x in k.about { if s.doc.index(x) is .Some(i) { names.push("\"${s.doc.objects[i].name}\"") } }
+    if names.len() > 0 { out.push("It covers ${list_of(names)}${when_text(k.from_time, k.to_time)}, which is yours until it's done.\n") }
+    for n in k.needs { let q = s.board.jobs[n.to_u64() - 1]; if q.said != "" { out.push("From #$n, by ${called(q.owner)}: ${q.said}\n") } }
+    let busy: Vec<str> = []
+    for i in 0..s.board.jobs.len() { if i != j && s.board.jobs[i].stage == .Doing { let t = s.board.jobs[i].text.clone(); busy.push("${called(s.board.jobs[i].owner)} is on #${i + 1} (${brief(t)})") } }
+    if busy.len() > 0 { out.push("Meanwhile ${std.text.join(busy, "; ")}.\n") }
+    out.push("When it's right: done with a line on what the others need to know, and next: true for another.")
+    out
+}
+
+priv fn when_text(from: f32, to: f32) -> str {
+    if from < 0.0 && to > 1.0e8 { return "" }
+    let s: str = ", "
+    put_num(mut s, short(std.f32.max(0.0, from)))
+    s.push("s to ")
+    if to > 1.0e8 { s.push("the end") } else { put_num(mut s, short(to)); s.push("s") }
+    s
+}
+
+/// Turns back a batch, once, that changes what somebody else has taken a job on.
+pub fn Session.fence(s: Session, who: str, ids: [u32], cmds: [Cmd]) fails { Trouble } {
+    for j in 0..s.board.jobs.len() {
+        let k = s.board.jobs[j]
+        if k.stage != .Doing || k.owner == who || k.owner == "" || k.about.len() == 0 { continue }
+        for x in ids {
+            let .Some(i) = s.doc.index(x) else { continue }
+            let theirs = false
+            for a in k.about { if inside(s.doc, i, a) { theirs = true } }
+            if !theirs { continue }
+            if separate_times(span_of(cmds, x), (k.from_time, k.to_time)) { continue }
+            fail trouble("${called(k.owner)} is working on \"${s.doc.objects[i].name}\"${when_text(k.from_time, k.to_time)} for job #${j + 1} (${brief(k.text)}), so nothing was done. Leave that part out, ask them on the board, or apply with again: true if you have agreed on it")
+        }
+    }
+}
+
+/// The start of a long line.
+priv fn brief(s: str) -> str { cut(s, 60) }
+priv fn cut(s: str, most: u64) -> str {
+    let out: str = ""
+    for w in s.split(" ") { if out.len() + w.len() > most { out.push("..."); break }; if out != "" { out.push(" ") }; out.push(w) }
+    out
+}
+
+/// Posts this one hasn't read, as text.
+pub fn Session.mail(s: Session, who: str) -> str {
+    let from: u64 = 0
+    for h in s.crew { if h.name == who { from = h.read } }
+    let out: str = ""
+    for i in from..s.board.posts.len() { if s.mine(i, who) { out.push("- ${s.show_post(i)}\n") } }
+    out
+}
+
+/// Holds a batch back once when an unread message talks about something in it.
+pub fn Session.heed(s: Session, who: str, ids: [u32]) fails { Trouble } {
+    let from: u64 = 0
+    for h in s.crew { if h.name == who { from = h.read } }
+    for i in from..s.board.posts.len() {
+        let p = s.board.posts[i]
+        if !s.mine(i, who) || p.auto { continue }
+        // A message that says what it is about is only about that.
+        let named = p.about.len() > 0
+        let low = std.text.ascii_lower_str(p.text)
+        for x in ids {
+            let .Some(k) = s.doc.index(x) else { continue }
+            let hit = false
+            for a in p.about { if inside(s.doc, k, a) { hit = true } }
+            let name = std.text.ascii_lower_str(s.doc.objects[k].name)
+            if !named && name.len() > 3 && low.contains(name) { hit = true }
+            if hit { fail trouble("hold on, ${called(p.from)} wrote to you about \"${s.doc.objects[k].name}\" and you hadn't read it yet, so nothing was done. If the message above doesn't change your mind, apply with again: true runs it as it was") }
+        }
+    }
+}
+
+/// The board for the live page.
+pub fn Session.put_board(r: Session, mut s: str) {
+    s.push(",\"team\":[")
+    let first = true
+    for h in r.crew {
+        if h.name == "you" { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("[")
+        put_text(mut s, h.name)
+        s.push(if h.gone { ",\"finished\"]" } else if h.idle { ",\"waiting\"]" } else { ",\"working\"]" })
+    }
+    s.push("],\"jobs\":[")
+    for j in 0..r.board.jobs.len() {
+        if j > 0 { s.push(",") }
+        s.push("[")
+        put_text(mut s, r.board.jobs[j].text)
+        s.push(",")
+        put_text(mut s, r.board.jobs[j].owner)
+        s.push(match r.board.jobs[j].stage { .Open => ",0]", .Doing => ",1]", .Done => ",2]" })
+    }
+    s.push("],\"posts\":[")
+    let n = r.board.posts.len()
+    first = true
+    for i in (if n > 60 { n - 60 } else { 0 })..n {
+        let p = r.board.posts[i]
+        if p.auto { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("[")
+        put_text(mut s, p.from)
+        s.push(",")
+        put_text(mut s, std.text.join(p.to, ", "))
+        s.push(",")
+        put_text(mut s, p.text)
+        s.push("]")
+    }
+    s.push("]")
+}
+
+/// The person's message to everyone.
+pub fn Session.say_all(mut s: Session, text: str) {
+    if text.trim() == "" { return }
+    let _ = s.hand("you")
+    s.put_up("you", [], text.trim().clone(), [], false)
+    s.rev += 1
+}
+
+/// The ids of the objects in "about", leaving out any that don't exist.
+pub fn Session.named(s: Session, v: std.json.Value) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(x) = v.get_view("about") else { return out }
+    if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(y) { out.push(try { find(s.doc, y)? } catch { Trouble { .. } => 0 }) } } } else { out.push(try { find(s.doc, x)? } catch { Trouble { .. } => 0 }) }
+    out
+}

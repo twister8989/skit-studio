@@ -1,0 +1,37 @@
+namespace photo
+
+test "feature edge budget protects the pilot and fixed sampling" {
+    let quiet=Plate { rays:4 }
+    assert guided_budget(Plate { rays:3 },0.034,4)==4
+    assert guided_budget(quiet,0.034,4)==1
+    assert guided_budget(quiet,0.034,1)==1
+    assert guided_budget(quiet,0.0,4)==4
+    assert guided_budget(Plate { rays:4,edge:true },0.034,4)==4
+    assert guided_budget(Plate { rays:4,variance:0.0025 },0.034,4)==2
+    assert guided_budget(Plate { rays:4,variance:0.005 },0.034,4)==4
+    let later=Plate { rays:5,edge:true }
+    assert guided_budget(later,0.034,4)==temporal_budget(later,0.034,4)
+}
+
+test "feature edge budget checks depth normal and material in a weighted footprint" {
+    let prior=Plate { z:2.0,n:math.Vec3.Y.scale(0.25),albedo:math.Vec3.ONE.scale(0.25) }
+    let sample=Plate { z:8.0,n:math.Vec3.Y,albedo:math.Vec3.ONE }
+    assert !crosses_detail(Plate {},sample,0.0)
+    assert !crosses_detail(prior,sample,0.25)
+    sample.z=9.0
+    assert crosses_detail(prior,sample,0.25)
+    sample.z=8.0
+    sample.n=math.Vec3.X
+    assert crosses_detail(prior,sample,0.25)
+    sample.n=math.Vec3.Y
+    sample.albedo=math.Vec3.ONE.scale(0.5)
+    assert crosses_detail(prior,sample,0.25)
+}
+
+test "feature lens reconstruction skips only fully sharp exposures" {
+    let plate=Vec.filled(3,Plate {})
+    assert !has_defocus(plate,1.0)
+    plate[2]=Plate { coc:0.3 }
+    assert has_defocus(plate,1.0)
+    assert !has_defocus(plate,0.0)
+}

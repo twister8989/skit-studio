@@ -1,0 +1,60 @@
+/// Incremental reads share the existing change log. No per-viewer copies of the scene.
+namespace studio
+
+/// Directly touched ids since a revision, including ids no longer in the scene.
+pub fn Session.changes(s: Session, since: u64) -> Option<Vec<u32>> {
+    if since == 0 || since > s.rev { return .None }
+    let i = s.news.len()
+    while i > 0 && s.news[i - 1].rev > since {
+        i -= 1
+        if s.news[i].reset { return .None }
+    }
+    let ids: Vec<u32> = []
+    if i == s.news.len() { return .Some(move ids) }
+    if i + 1 == s.news.len() { return .Some(s.news[i].ids.clone()) }
+    let seen = Set.new<u32>()
+    for j in i..s.news.len() {
+        for id in s.news[j].ids {
+            if !seen.contains(id) { let _ = seen.insert(id); ids.push(id) }
+        }
+    }
+    .Some(move ids)
+}
+
+/// Only send direct edits. Descendants' derived world poses can be inspected on demand.
+priv fn describe_changes(s: Session, since: u64, t: f32, scope: SceneScope) -> str {
+    let .Some(ids) = s.changes(since) else {
+        return "Revision ${s.rev}. Scene reset. Refresh with scene without since, starting at depth 0."
+    }
+    let out: str = "Revision ${s.rev}."
+    let i = s.news.len()
+    while i > 0 && s.news[i - 1].rev > since {
+        i -= 1
+        if s.news[i].settings {
+            out.push(" Scene \"${s.doc.name}\", ${short(s.doc.length)}s, ground ${s.doc.ground}, light ")
+            put_light(mut out, s.doc.light)
+            out.push(", clips ")
+            put_clips(mut out, s.doc)
+            out.push(", beats ")
+            put_beats(mut out, s.doc)
+            break
+        }
+    }
+    if ids.len() == 0 {
+        if i == s.news.len() { out.push(" No scene changes.") }
+        return out
+    }
+    out.push("\n")
+    let w: Vec<math.Transform> = []
+    if scope.detail > 0 { s.doc.worlds(t, mut w) }
+    let direct = scope.clone()
+    direct.depth = 0
+    for id in ids {
+        if s.doc.index(id) is .Some(k) {
+            let parent = s.doc.objects[k].parent
+            if parent != 0 { out.push("Parent #$parent → ") }
+            outline(s.doc, w, k, t, direct, 0, [], mut out)
+        } else { out.push("Deleted #$id\n") }
+    }
+    out
+}

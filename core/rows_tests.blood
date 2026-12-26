@@ -1,0 +1,138 @@
+namespace studio
+
+test "terse scene selects exact objects and wildcard names once in id order with evaluated transforms" {
+    let s = Session.new()
+    let _ = s.run_json(r##"[
+        {"op":"add","name":"Rig","shape":"group","pos":[3,0,0]},
+        {"op":"add","name":"Port A","parent":"Rig","shape":"box","pos":[1,0,0],"color":"#ffae33","rough":0.42},
+        {"op":"add","name":"Port B","parent":"Rig","shape":"ball"},
+        {"op":"add","name":"Port C","shape":"lamp"},
+        {"op":"beat","name":"lit","time":2},
+        {"op":"key","object":"Port A","time":2,"pos.y":1}
+    ]"##,"agent",0,false)?
+    let a = ask(mut s,"scene",r#"{"time":"lit","object":"Rig","objects":["Port *",2],"fields":["name","parent","pos","world","color","rough","channels"],"limit":1}"#)
+    assert !a.bad && a.json && std.json.Value.parse(a.text)?.is_object()
+    assert a.text.contains(r#""time":2,"fields":["id","name","parent","pos","world","color","rough","channels"]"#)
+    assert a.text.contains(r##"[[2,"Port A",1,[1,1,0],[4,1,0],"#ffae33",0.42,{"pos.y":1}]],"next":2"##)
+    a = ask(mut s,"scene",r#"{"after":2,"object":"Rig","objects":["Port *"],"fields":["name","shape"]}"#)
+    assert a.text.contains(r#""rows":[[3,"Port B","ball"]]"#) && !a.text.contains("next")
+    a = ask(mut s,"scene",r#"{"object":"Rig","depth":0,"fields":["name","size","bounds"],"time":"lit"}"#)
+    assert a.text.contains(r#""rows":[[1,"Rig",null,[[2.5,-0.5,-0.5],[4.5,1.5,0.5]]]]"#)
+    a = ask(mut s,"scene",r#"{"objects":[4,1,1]}"#)
+    assert a.text.contains(r#""rows":[[1,"Rig",0,"group"],[4,"Port C",0,"lamp"]]"#)
+    a = ask(mut s,"scene",r#"{"objects":["not found*"]}"#)
+    assert a.text.contains(r#""rows":[]"#)
+}
+
+test "terse rows handle later parents, literal stars, invalid selectors and JSON escaping" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","name":"Cup*","shape":"box"},
+        {"op":"add","name":"Cup 2","shape":"box"},
+        {"op":"add","name":"Rack \"A\"","shape":"group"},
+        {"op":"edit","object":1,"parent":3}
+    ]"#,"agent",0,false)?
+    let a = ask(mut s,"scene",r#"{"objects":["Cup*"]}"#)
+    assert !a.bad && a.text.contains(r#""rows":[[1,"Cup*",3,"box"]]"#)
+    a = ask(mut s,"scene",r#"{"object":3,"depth":1,"fields":["name"]}"#)
+    assert !a.bad && std.json.Value.parse(a.text)?.is_object()
+    assert a.text.contains(r#""rows":[[1,"Cup*"],[3,"Rack \"A\""]]"#)
+    for args in [r#"{"objects":[]}"#,r#"{"fields":[]}"#,r#"{"objects":[0]}"#,r#"{"objects":[4294967297]}"#,
+        r#"{"fields":["names"]}"#,r#"{"fields":["pos","pos"]}"#,r#"{"fields":["color"],"detail":0}"#,
+        r#"{"objects":["absent"]}"#,r#"{"objects":[2],"since":1}"#,r#"{"limit":0}"#,r#"{"limit":513}"#,
+        r#"{"limit":0.5}"#,r#"{"after":-1}"#,r#"{"fields":["name"],"depth":62}"#,r#"{"objects":[2],"time":-1}"#] {
+        assert ask(mut s,"scene",args).bad
+    }
+}
+
+test "terse scene deltas include deleted ids and settings without clearing team notifications" {
+    let s = Session.new()
+    let _ = ask(mut s,"apply",r#"{"commands":[{"op":"add","name":"A","shape":"box"},{"op":"add","name":"B","shape":"box"}]}"#)
+    let _ = ask(mut s,"scene",r#"{"who":"Mo"}"#)
+    let _ = ask(mut s,"apply",r#"{"commands":[{"op":"delete","object":"A"},{"op":"key","object":"B","time":1,"pos.x":2},{"op":"scene","ground":false}]}"#)
+    let a = ask(mut s,"scene",r#"{"who":"Mo","since":2,"fields":["pos"],"limit":1}"#)
+    assert a.json && std.json.Value.parse(a.text)?.is_object()
+    assert a.text.contains(r#""ground":false"#) && a.text.contains(r#""rows":[],"deleted":[1],"next":1"#)
+    a = ask(mut s,"scene",r#"{"who":"Mo","since":2,"fields":["pos"],"time":1,"after":1}"#)
+    assert a.json && a.text.contains(r#""rows":[[2,[2,0,0]]]"#)
+    a = ask(mut s,"apply",r#"{"who":"Mo","ids":true,"commands":[{"op":"edit","object":"B","color":"blue"}]}"#)
+    assert a.bad && a.text.contains("since you last looked")
+    let _ = ask(mut s,"apply",r#"{"who":"Mo","again":true,"ids":true}"#)
+    let _ = s.run_json(r#"{"op":"move","object":2,"by":[0,0,1]}"#,"you",4,false)?
+    let r = s.rev
+    let _ = s.run_json(r#"{"op":"move","object":2,"by":[0,0,1]}"#,"you",4,false)?
+    a = ask(mut s,"scene","{\"since\":$r,\"fields\":[\"shape\"]}")
+    assert a.json && a.text.contains(r#""reset":true"#)
+}
+
+test "terse id receipts retain inserted, deleted, edited and renamed ranges and undo" {
+    let s = Session.new()
+    let a = ask(mut s,"apply",r#"{"ids":true,"compact":true,"commands":[
+        {"op":"add","shape":"box","name":"Cap"},
+        {"op":"add","shape":"box","name":"Cap 3"},
+        {"op":"add","shape":"group","name":"Group"},
+        {"op":"add","shape":"box","name":"Cap","parent":3},
+        {"op":"add","shape":"box","name":"Cap","parent":3},
+        {"op":"add","shape":"box","name":"Lug"},
+        {"op":"add","shape":"box","name":"Cap"},
+        {"op":"add","shape":"box","name":"Lug"}]}"#)
+    assert !a.bad && a.text.contains("Added 8 #1-#8.")
+    assert a.text.contains(r#"Renamed "Cap" to "Cap 2", "Cap 4" through "Cap 5"."#)
+    assert a.text.contains(r#"Renamed "Lug" to "Lug 2"."#)
+    a = ask(mut s,"apply",r#"{"ids":true,"commands":[
+        {"op":"edit","object":1,"color":"blue"},{"op":"edit","object":6,"color":"blue"},
+        {"op":"delete","object":3},{"op":"add","shape":"box","name":"New"},{"op":"scene","length":17}]}"#)
+    assert !a.bad && s.checked == s.rev
+    assert a.text.contains("Added 1 #9.") && a.text.contains("Edited 2 #1,#6.") && a.text.contains("Deleted 3 #3-#5.")
+    assert a.text.contains("Changed length.")
+    assert s.undo() && s.doc.objects.len() == 8
+    let rev = s.rev
+    assert ask(mut s,"apply",r#"{"ids":1,"commands":[{"op":"delete","object":1}]}"#).bad
+    assert ask(mut s,"apply",r#"{"ids":true,"commands":[{"op":"add","shape":"box"},{"op":"delete","object":"absent"}]}"#).bad
+    assert s.rev == rev && s.doc.objects.len() == 8
+}
+
+test "terse motion keeps the full path extrema with no per-sample text" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Box"},
+        {"op":"key","object":1,"time":0,"pos.y":1},
+        {"op":"key","object":1,"time":1,"pos.y":-1}
+    ]"#,"agent",0,false)?
+    let full = ask(mut s,"measure",r#"{"what":"motion","object":1,"from_time":0,"to_time":1,"steps":32}"#)
+    let a = ask(mut s,"measure",r#"{"what":"motion","object":1,"from_time":0,"to_time":1,"steps":32,"compact":true}"#)
+    assert a.text.starts_with("33 moments checked. Lowest y -1.5m at 1s. ")
+    let start = "33 moments checked. Lowest y -1.5m at 1s. "
+    assert full.text.ends_with(a.text[start.len()..a.text.len()])
+    assert a.text.len()*3 < full.text.len()
+}
+
+test "terse and full motion reject reversed windows and report finite speeds at one instant" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"box","name":"Box"},
+        {"op":"key","object":1,"time":0,"pos.x":0},
+        {"op":"key","object":1,"time":1,"pos.x":2}
+    ]"#,"agent",0,false)?
+    for brief in ["true","false"] {
+        let a = ask(mut s,"measure","{\"what\":\"motion\",\"object\":1,\"from_time\":1,\"to_time\":0,\"compact\":$brief}")
+        assert a.bad && a.text.contains("at or after")
+        for end in [1u32,2] {
+            a = ask(mut s,"measure","{\"what\":\"motion\",\"object\":1,\"from_time\":1,\"to_time\":$end,\"steps\":2,\"compact\":$brief}")
+            assert !a.bad && a.text.ends_with("It travels 0m and is fastest at 1s (0 m/s).\n")
+            if brief == "false" && end == 1 {
+                assert a.text.contains("1s [2,0,0] 0 -0.5\n1s [2,0,0] 0 -0.5\n")
+            }
+        }
+    }
+}
+
+test "local queries default to overview, reuse projected rows and reject session options" {
+    let s=Session.new()
+    let _=s.run_json(r#"{"op":"add","name":"Beacon","shape":"box","pos":[1,2,3]}"#,"actor",0,false)?
+    let q=std.json.Value.parse(r#"[{},{"objects":["Beacon"],"fields":["world"]}]"#)?
+    let batch=inspect_file(s.doc.clone(),q)?
+    assert batch.contains(r#""objects":1"#) && batch.contains(r#""rows":[[1,[1,2,3]]]"#)
+    let invalid=std.json.Value.parse(r#"{"since":1}"#)?
+    assert (try inspect_file(s.doc.clone(),invalid)).ok() is .None
+}

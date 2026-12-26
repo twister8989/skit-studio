@@ -1,0 +1,106 @@
+namespace photo
+
+test "patina rules preserve defaults, match exactly before prefixes and skip lamps" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Paint","next":7,"objects":[
+        {"id":1,"name":"Shell","kind":"shape","shape":"box"},
+        {"id":2,"name":"Shell 2","kind":"shape","shape":"box"},
+        {"id":3,"name":"Shell 3","kind":"shape","shape":"box","glow":1},
+        {"id":4,"name":"Shell 4","kind":"shape","shape":"box","glow":1},
+        {"id":5,"name":"Unknown","kind":"shape","shape":"box"},
+        {"id":6,"name":"Off","kind":"shape","shape":"box"}]}"#)?
+    let v = std.json.Value.parse(r#"{"prefixes":{"Sh":{"patina":"polymer"},"Shell":{"patina":"enamel"}},"materials":{
+        "Shell":{"patina":"turned"},"Shell 4":{"patina":"crystal","includeGlow":true},
+        "Unknown":{"patina":"tweed"},"Off":{"patina":"cave","amount":0}}}"#)?
+    let frames: Vec<math.Transform> = []
+    d.worlds(0.0,mut frames)
+    let t = patinas(d,frames,v)
+    assert t.len() == 6
+    assert t[0].kind == .Turned && t[1].kind == .Enamel
+    assert t[2].kind == .Bare && t[3].kind == .Crystal
+    assert t[4].kind == .Bare && t[5].kind == .Bare
+    let s = Finish { base: math.Vec3.ONE, normal: math.Vec3.Y, rough: 0.012, metal: 0.28 }
+    let r = patinate(t[4],math.Vec3.ZERO,s,math.Vec3.Y.neg(),0.0)
+    assert r.base == s.base && r.normal == s.normal && r.rough == s.rough && r.metal == s.metal
+}
+
+test "patina gradients agree with central differences on both sides of zero" {
+    for p in [studio.v3(0.91,-0.82,0.76),studio.v3(-1.14,0.39,-0.54)] {
+        let field = relief_noise(p,1.0,0.0)
+        for axis in [math.Vec3.X,math.Vec3.Y,math.Vec3.Z] {
+            let h = axis.scale(0.001)
+            let estimate = (relief_noise(p.add(h),1.0,0.0).h-relief_noise(p.sub(h),1.0,0.0).h)*500.0
+            assert std.f32.abs(estimate-field.slope.dot(axis)) < 0.001
+        }
+        let near = relief_noise(p,1.0,0.2)
+        let mid = relief_noise(p,1.0,0.45)
+        let far = relief_noise(p,1.0,0.66)
+        assert mid.slope.length_sq() < near.slope.length_sq()
+        assert far.h == 0.0 && far.slope == math.Vec3.ZERO
+    }
+}
+
+test "patina paint and relief ride along with rigid motion and local scaling" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Track","next":2,"objects":[
+        {"id":1,"name":"Box","kind":"shape","shape":"box","scale":[0.5,0.5,0.5]}]}"#)?
+    let v = std.json.Value.parse(r#"{"materials":{"Box":{"patina":"rock"}}}"#)?
+    let a = d.rest_world(0)
+    let twist = math.Transform.from_rotation_y(1.41)
+    let b = math.Transform.from_translation(studio.v3(1.34,-0.25,2.48)).mul(twist).mul(a)
+    let c = b.mul(math.Transform.from_scale(studio.v3(3.0,1.0,1.0)))
+    let sample = studio.v3(0.422,-0.297,0.5)
+    let t = patina_for(d,0,a,v)
+    let u = patina_for(d,0,b,v)
+    let w = patina_for(d,0,c,v)
+    let p = a.transform_point3(sample)
+    let q = b.transform_point3(sample)
+    assert t.frame.transform_point3(p).distance(p) < 0.00001
+    assert u.frame.transform_point3(q).distance(p) < 0.00001
+    assert w.frame.transform_point3(c.transform_point3(sample)).distance(p) < 0.00001
+    let s = Finish { base: math.Vec3.splat(0.42), normal: math.Vec3.Z, rough: 0.41, metal: 0.13 }
+    let before = patinate(t,p,s,s.normal.neg(),0.004)
+    s.normal = twist.transform_vector3(s.normal)
+    let after = patinate(u,q,s,s.normal.neg(),0.004)
+    assert before.base.distance(after.base) < 0.0003
+    assert std.f32.abs(before.rough-after.rough) < 0.0003
+    assert twist.transform_vector3(before.normal).distance(after.normal) < 0.0003
+    let tiles = std.json.Value.parse(r#"{"materials":{"Box":{"patina":"rock","space":"world"}}}"#)?
+    let fixed = patina_for(d,0,c,tiles)
+    assert fixed.frame == math.Transform.IDENTITY && fixed.seed == math.Vec3.ZERO
+    assert patina_for(d,0,math.Transform.from_scale(math.Vec3.ZERO),v).kind == .Bare
+}
+
+test "patina finishes remain finite, forward facing, repeatable and in range" {
+    let s = Finish { base: studio.v3(0.84,0.51,0.16), normal: math.Vec3.Z, rough: 0.21, metal: 0.18 }
+    for name in ["enamel","polymer","alloy","turned","cast","bronze","deck","masonry","rock","cave","foliage","crystal","shell","glass","aperture","fresnel"] {
+        let t = Patina { kind: patina_kind(name), wear: 2.0, amount: 2.0, panels: 12.0, joint_z: 0.49 }
+        assert t.kind != .Bare
+        for i in 0..82 {
+            let a = i.to_f32()
+            let p = studio.v3(0.018*a-0.62,0.45-0.013*a,0.49)
+            let ray = studio.unit(studio.v3(a,0.0,-0.03))
+            let f = patinate(t,p,s,ray,0.00012*a)
+            let g = patinate(t,p,s,ray,0.00012*a)
+            assert f.normal == g.normal && f.base == g.base && f.rough == g.rough && f.metal == g.metal
+            assert f.base == f.base.clamp(math.Vec3.ZERO,math.Vec3.ONE)
+            assert f.rough >= 0.03 && f.rough <= 1.0 && f.metal >= 0.0 && f.metal <= 1.0
+            assert std.f32.abs(f.normal.length_sq()-1.0) < 0.0001
+            assert f.normal.dot(ray) < 0.0
+        }
+    }
+}
+
+test "world texture origin spans two stages without moving a local finish" {
+    let d = studio.read_doc(r#"{"skit":1,"name":"Join","next":3,"objects":[
+        {"id":1,"name":"Cliff","kind":"shape","shape":"box"},
+        {"id":2,"name":"Shell","kind":"shape","shape":"box"}]}"#)?
+    let a = std.json.Value.parse(r#"{"materials":{"Cliff":{"space":"world","scale":2,"patina":"rock"},"Shell":{"patina":"enamel"}}}"#)?
+    let b = std.json.Value.parse(r#"{"patinaOrigin":{"x":4,"y":-6,"z":19.2},"materials":{"Cliff":{"space":"world","scale":2,"patina":"rock"},"Shell":{"patina":"enamel"}}}"#)?
+    let frames: Vec<math.Transform> = []
+    d.worlds(0.0,mut frames)
+    let left = patinas(d,frames,a)
+    let right = patinas(d,frames,b)
+    let q = studio.v3(1.2,2.8,3.3)
+    let p = q.add(studio.v3(4.0,-6.0,19.2))
+    assert left[0].frame.transform_point3(p) == right[0].frame.transform_point3(q)
+    assert left[1].frame.transform_point3(q) == right[1].frame.transform_point3(q)
+}

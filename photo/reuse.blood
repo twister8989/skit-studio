@@ -1,0 +1,368 @@
+namespace photo
+
+// Bloom-style membership by document index. Collisions only trace extra pixels.
+@inline
+priv fn material_bit(obj:u32) -> u64 {
+    let a=obj.to_u64()&31
+    let b=(obj.wrapping_mul(0x9e3779b9u32)>>27).to_u64()
+    (1u64<<a) | (1u64<<(32+b))
+}
+
+@inline
+priv fn may_touch(seen:u64,edits:u64) -> bool {
+    let overlap=seen&edits
+    (overlap&0xffffffffu64)!=0 && (overlap>>32)!=0
+}
+
+/// Keep unfiltered lighting so a material edit can rerun all spatial filters
+/// on a complete plate including neighbors outside the edit.
+priv struct RayStore {
+    folder: str = ""
+    slots: u64 = 4
+    temporal: bool = false
+    prepared: bool = false
+    clocked: bool = false
+    geometry: [u8;32] = [0u8;32]
+    surfaces: Vec<u8> = []
+    previous: [u8;32] = [0u8;32]
+    animated: Vec<u64> = []
+    previous_filter: [u8;32] = [0u8;32]
+    previous_paint: Vec<u8> = []
+    plate: Vec<Plate> = []
+    kept: u64 = 0
+    filtered: bool = false
+    status: str = ""
+}
+
+priv struct ExposureKey {
+    id: [u8;32] = [0u8;32]
+    paint: Vec<u8> = []
+    path: str = ""
+}
+
+priv fn store_options(v:std.json.Value) -> RayStore fails { studio.Trouble } {
+    let opts=RayStore {}
+    for k in ["instances","edgeBudget"] {
+        if v.get_view(k) is .Some(x) && x.as_bool() is .None {
+            fail studio.Trouble { msg:"$k must be a boolean" }
+        }
+    }
+    if v.get_view("cacheDir") is .Some(x) {
+        let path=x.as_str() ?? fail studio.Trouble { msg:"cacheDir needs an existing directory" }
+        if path=="" || path.contains("\x00") || path.contains("\n") || path.contains("\r") {
+            fail studio.Trouble { msg:"invalid cacheDir" }
+        }
+        opts.folder=path.clone()
+    }
+    opts.slots=film_option(v,"cacheSlots",1,32,4)?
+    if v.get_view("temporalReuse") is .Some(t) {
+        opts.temporal=t.as_bool() ?? fail studio.Trouble { msg:"temporalReuse must be a boolean" }
+    }
+    if (opts.folder!="" || opts.temporal) && !flag(v,"feature") {
+        fail studio.Trouble { msg:"use feature:true for lighting reuse" }
+    }
+    move opts
+}
+
+priv fn three(mut b:Vec<u8>,v:math.Vec3) {
+    b.push_u32_le(v.x.to_bits())
+    b.push_u32_le(v.y.to_bits())
+    b.push_u32_le(v.z.to_bits())
+}
+
+priv fn timed_value(v:std.json.Value) -> bool {
+    if v.is_array() {
+        for i in 0..v.len() {
+            let x=v.at_view(i) ?? continue
+            if x.is_array() && x.len()==2 { return true }
+        }
+    }
+    if v is .Object { values,.. } {
+        for i in 0..values.len() { if timed_value(values[i]) { return true } }
+    }
+    false
+}
+
+// Keep the full shot except print controls. Receiver-space appearance data
+// is split out per object. Glass is global since even a shadow ray can cross it.
+priv fn setup_key(mut r:RayStore,d:studio.Doc,v:std.json.Value,w:World,device:RayDevice) {
+    let bytes:Vec<u8>=[]
+    bytes.push_str("skit.radiance.3")
+    if device.id!=0 {
+        bytes.push_str("vk.ray.query.1")
+        bytes.push_u64_le(device.identity)
+    }
+    let shot=std.json.object()
+    if v is .Object { keys,values } {
+        for i in 0..keys.len() {
+            let k=keys[i]
+            if k=="cacheDir" || k=="cacheSlots" || k=="temporalReuse" || k=="time" ||
+                k=="exposure" || k=="bloom" || k=="grain" || k=="gain" || k=="cleanup" ||
+                k=="denoiseDevice" || k=="denoise" || k=="vignette" || k=="contrast" ||
+                k=="saturation" || k=="filter" || k=="diffusion" { continue }
+            if k=="materials" || k=="prefixes" { continue }
+            if k=="waterObject" || k=="signal" || timed_value(values[i]) { r.clocked=true }
+            shot.push(k,values[i].clone())
+        }
+    }
+    bytes.push_str(shot.finish().encode())
+    bytes.push_bytes(std.hash.blake3(w.bank.oak.view_of()))
+    bytes.push_u64_le(w.hdri.width)
+    bytes.push_u64_le(w.hdri.height)
+    bytes.push_u32_le(w.hdri.turns.to_bits())
+    for p in w.hdri.pixels { three(mut bytes,p) }
+    // Keep the static rig, recipes, skin bindings and rest transforms.
+    // Dynamic keys enter the frame signature via their evaluated poses,
+    // so an edit confined to later frames does not invalidate earlier ones.
+    let model=d.clone()
+    for i in 0..d.objects.len() {
+        let o=d.objects[i]
+        model.objects[i].tracks.clear()
+        if o.kind!=.Shape {
+            // Even an unused dielectric rule can switch shadow traversal globally.
+            if finish_for(v,o.name) is .Some(rule) {
+                if number(rule,"ior",0.0)>=1.0 { bytes.push_u64_le(i); bytes.push_bytes([0u8;32]) }
+            }
+            r.surfaces.push_bytes([0u8;32])
+            continue
+        }
+        let detail:Vec<u8>=[]
+        detail.push_u32_le(o.color)
+        detail.push_u32_le(o.rough.to_bits())
+        detail.push_u32_le(o.metal.to_bits())
+        detail.push_u32_le(o.glow.to_bits())
+        let glowing=false
+        for track in o.tracks { if track.ch==10 { glowing=true } }
+        detail.push(if glowing {1u8} else {0u8})
+        let transparent=false
+        if finish_for(v,o.name) is .Some(rule) {
+            if timed_value(rule) { r.animated.push(i) }
+            transparent=number(rule,"ior",0.0)>=1.0
+            detail.push_str(rule.encode())
+        }
+        let sig=std.hash.blake3(detail)
+        r.surfaces.push_bytes(sig)
+        if transparent {
+            bytes.push_u64_le(i)
+            bytes.push_bytes(sig)
+        }
+        model.objects[i].color=0
+        model.objects[i].metal=0.0
+        model.objects[i].rough=0.0
+        model.objects[i].glow=0.0
+    }
+    let text=""
+    studio.put_doc(mut text,model)
+    bytes.push_str(text)
+    r.geometry=std.hash.blake3(bytes)
+    r.prepared=true
+}
+
+priv fn exposure_key(r:RayStore,d:studio.Doc,c:Film,sh:Shutter,cam:Option<u64>,time:f32,wake:Trail) -> ExposureKey {
+    let b:Vec<u8>=[]
+    b.push_bytes(r.geometry)
+    b.push_u32_le(c.width)
+    b.push_u32_le(c.height)
+    b.push_u32_le(c.samples)
+    b.push_u32_le(c.noise.to_bits())
+    b.push_u32_le(c.aperture.to_bits())
+    b.push_u32_le(c.focus.to_bits())
+    b.push_u32_le(c.view.focal.to_bits())
+    b.push_u32_le(c.view.cx.to_bits())
+    b.push_u32_le(c.view.cy.to_bits())
+    for v in [c.view.lens.eye,c.view.lens.fwd,c.view.lens.up,c.view.lens.right] { three(mut b,v) }
+    b.push_u64_le(cam ?? d.objects.len())
+    b.push_u32_le(sh.slices)
+    b.push(if r.clocked {1u8} else {0u8})
+    if r.clocked {
+        b.push_u32_le(time.to_bits())
+        b.push_u32_le(sh.begin.to_bits())
+        b.push_u32_le(sh.end.to_bits())
+        b.push_u64_le(wake.count)
+        for pos in wake.path { three(mut b,pos) }
+    }
+    let result=ExposureKey {}
+    let stride=32+4*sh.slices.to_u64()
+    result.paint=Vec.with_capacity_u8(d.objects.len()*stride)
+    let w:Vec<math.Transform>=[]
+    let poses:Vec<u8>=[]
+    for step in 0..sh.slices {
+        let t=shutter_time(sh,step)
+        d.worlds(t,mut w)
+        poses.clear()
+        for i in 0..w.len() {
+            let o=d.objects[i]
+            if o.kind==.Shape {
+                if step==0 {
+                    let start=i*32
+                    result.paint.push_bytes(r.surfaces.view_of()[start..start+32])
+                    for _ in 0..sh.slices { result.paint.push_u32_le(0) }
+                }
+                result.paint.put_u32_le(i*stride+32+step.to_u64()*4,o.glow_at(t).to_bits())
+            } else if step==0 {
+                for _ in 0..stride/4 { result.paint.push_u32_le(0) }
+            }
+            if o.kind==.Lamp { poses.push_u32_le(o.glow_at(t).to_bits()) }
+            if o.kind==.Camera { poses.push_u32_le(o.pose(t).fov.to_bits()) }
+            let m=w[i]
+            three(mut poses,m.x_axis)
+            three(mut poses,m.y_axis)
+            three(mut poses,m.z_axis)
+            three(mut poses,m.translation)
+        }
+        b.push_bytes(std.hash.blake3(poses))
+    }
+    // A curve on a single finish does not change global lighting. Include
+    // the actual shutter times in that receiver's signature alone.
+    for i in r.animated {
+        let detail:Vec<u8>=[]
+        detail.push_bytes(r.surfaces.view_of()[i*32..i*32+32])
+        detail.push_u32_le(sh.begin.to_bits())
+        detail.push_u32_le(sh.end.to_bits())
+        let sig=std.hash.blake3(detail)
+        for j in 0..32u64 { result.paint[i*stride+j]=sig[j] }
+    }
+    result.id=std.hash.blake3(b)
+    if r.folder!="" {
+        let slot=std.bytes.load_u64_le(result.id,0)%r.slots
+        result.path="${r.folder}/skit-light-$slot.bin"
+    }
+    move result
+}
+
+// Independent of ABI padding. Each entry has a 32-byte key, the surface
+// table, fixed-size little-endian samples and a checksum of the payload.
+priv const PLATE_BYTES:u64=92
+
+priv fn put_sample(mut b:Vec<u8>,p:Plate) {
+    b.push_u64_le(p.touched)
+    b.push_u32_le(p.rays)
+    b.push_u32_le(p.z.to_bits())
+    b.push_u32_le(p.coc.to_bits())
+    for s in [p.albedo,p.n,p.tint,p.lit,p.fill,p.fog] { three(mut b,s) }
+}
+
+@inline
+priv fn unpack3(b:[u8],i:u64) -> math.Vec3 {
+    studio.v3(std.f32.from_bits(std.bytes.load_u32_le(b,i)),std.f32.from_bits(std.bytes.load_u32_le(b,i+4)),std.f32.from_bits(std.bytes.load_u32_le(b,i+8)))
+}
+
+priv fn take_sample(b:[u8],i:u64) -> Plate {
+    Plate { touched:std.bytes.load_u64_le(b,i),rays:std.bytes.load_u32_le(b,i+8),
+        z:std.f32.from_bits(std.bytes.load_u32_le(b,i+12)),coc:std.f32.from_bits(std.bytes.load_u32_le(b,i+16)),
+        albedo:unpack3(b,i+20),n:unpack3(b,i+32),tint:unpack3(b,i+44),
+        lit:unpack3(b,i+56),fill:unpack3(b,i+68),fog:unpack3(b,i+80) }
+}
+
+priv fn paint_edits(a:[u8],b:[u8],stride:u64) -> u64 {
+    if a.len()!=b.len() || stride==0 || a.len()%stride!=0 { return 0xffffffffffffffffu64 }
+    let edits:u64=0
+    for i in 0..a.len()/stride {
+        let k=i*stride
+        if !std.bytes.eq(a[k..k+stride],b[k..k+stride]) { edits=edits|material_bit(i.to_u32()) }
+    }
+    edits
+}
+
+/// Film response, bloom, grain and exposure are applied after this negative.
+/// Never reuse a CPU-denoised negative on a different filter version or GPU.
+priv fn filter_id(o:Optics) -> [u8;32] needs { Denoise } {
+    let b:Vec<u8>=[]
+    if o.clean>0.0 {
+        let version=Denoise.cpu_version()
+        if version<=0 { return [0u8;32] }
+        b.push_u32_le(version.to_u32())
+    }
+    for f in [o.blur,o.vignette,o.saturation,o.contrast,o.clean,o.aperture_filter,o.lens] {
+        b.push_u32_le(f.to_bits())
+    }
+    three(mut b,o.shade)
+    three(mut b,o.white)
+    std.hash.blake3(b)
+}
+
+// One atomic record binds the exposure key, paint table, raw plate and
+// filtered image. The fast checksum is for accidental damage to trusted
+// local scratch files. All scene and appearance signatures use BLAKE3.
+priv fn write_plate(key:ExposureKey,p:Vec<Plate>,rgb:Vec<f32>,o:Optics) -> bool needs { std.sys.Fs,Denoise } {
+    let b=Vec.with_capacity_u8(72+key.paint.len()+(PLATE_BYTES+12)*p.len())
+    b.push_bytes(key.id)
+    b.push_bytes(key.paint)
+    for x in p { put_sample(mut b,x) }
+    b.push_bytes(filter_id(o))
+    for f in rgb { b.push_u32_le(f.to_bits()) }
+    let check=std.hash.xxh64(b,0)
+    b.push_u64_le(check)
+    try { std.sys.Fs.write_atomic(key.path,b)?; true } catch { std.sys.IoError {..} => false }
+}
+
+priv fn read_plate(key:ExposureKey,stride:u64,mut p:Vec<Plate>,mut rgb:Vec<f32>,o:Optics) -> Option<u64> needs { std.sys.Fs,Denoise } {
+    let size=72+key.paint.len()+(PLATE_BYTES+12)*p.len()
+    let data=std.sys.Fs.read_regular_bounded_nofollow(key.path,size) ?? return .None
+    if data.len()!=size { return .None }
+    let b=data.view_of()
+    if !std.bytes.eq(b[0..32],key.id) { return .None }
+    if std.hash.xxh64(b[0..size-8],0)!=std.bytes.load_u64_le(b,size-8) { return .None }
+    let first=32+key.paint.len()
+    let mask=paint_edits(b[32..first],key.paint,stride)
+    for j in 0..p.len() { p[j]=take_sample(b,first+j*PLATE_BYTES) }
+    if mask==0 {
+        let k=first+PLATE_BYTES*p.len()
+        let id=filter_id(o)
+        if id!=[0u8;32] && std.bytes.eq(b[k..k+32],id) {
+            rgb=Vec.with_capacity(p.len()*3)
+            for i in 0..p.len()*3 { rgb.push(std.f32.from_bits(std.bytes.load_u32_le(b,k+32+i*4))) }
+        }
+    }
+    .Some(mask)
+}
+
+priv fn select_samples(mut r:RayStore,mut p:Vec<Plate>,key:ExposureKey,sh:Shutter,count:u64,mut rgb:Vec<f32>,o:Optics) -> Vec<u8> needs { std.sys.Fs,Denoise } {
+    let stride=32+4*sh.slices.to_u64()
+    let changed:u64=0
+    if r.temporal && r.plate.len()==count && std.bytes.eq(r.previous,key.id) {
+        changed=paint_edits(r.previous_paint,key.paint,stride)
+        p=std.mem.replace(mut r.plate,[])
+        r.status="history"
+    } else {
+        // Drop unrelated history before allocating another full-resolution plate.
+        r.plate=[]
+        p=Vec.filled(count,Plate {})
+        r.status="miss"
+        if key.path=="" { return [] }
+        let .Some(mask)=read_plate(key,stride,mut p,mut rgb,o) else { return [] }
+        changed=mask
+        r.status="disk"
+    }
+    if changed==0 { r.kept=count; return [] }
+    let skip=Vec.filled(count,0u8)
+    for i in 0..count {
+        if !may_touch(p[i].touched,changed) {
+            skip[i]=1
+            r.kept+=1
+        } else { p[i]=Plate {} }
+    }
+    if r.kept<count { r.status="partial" }
+    move skip
+}
+
+priv fn save_samples(mut r:RayStore,move p:Vec<Plate>,move key:ExposureKey,rgb:Vec<f32>,o:Optics) needs { std.sys.Fs,Denoise } {
+    if key.path!="" && r.kept!=p.len() && !write_plate(key,p,rgb,o) { r.status="write_failed" }
+    if r.temporal {
+        r.plate=move p
+        r.previous=key.id
+        r.previous_filter=filter_id(o)
+        r.previous_paint=move key.paint
+    }
+}
+
+priv fn can_reprint(r:RayStore,key:ExposureKey,o:Optics) -> bool needs { Denoise } {
+    if !r.temporal || r.plate.len()==0 || !std.bytes.eq(r.previous,key.id) ||
+        !std.bytes.eq(r.previous_paint,key.paint) || r.previous_filter==[0u8;32] { return false }
+    r.previous_filter==filter_id(o)
+}
+
+priv fn cache_receipt(r:RayStore,quality:str) -> str {
+    if quality=="draft" || r.status=="" { return "" }
+    ",\"lightingCache\":${std.json.encode(r.status)},\"reusedPixels\":${r.kept},\"reusedFilter\":${r.filtered}"
+}

@@ -1,0 +1,10 @@
+/// Optional local survey importer. All reconstruction runs before this tool.
+Package {
+    name: "skit-capture"
+    src: "."
+    entry: "capture.main"
+    deps: [
+        Dep { name: "studio", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "math", source: .Blood, caps: [] }
+    ]
+}

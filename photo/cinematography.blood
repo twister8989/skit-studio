@@ -1,0 +1,249 @@
+/// Animated photography: sample the actual transforms, lights and optics during
+/// each exposure. Only per-camera discontinuities should split an exposure.
+namespace photo
+
+priv fn index_by_name(d: studio.Doc, name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in 0..d.objects.len() { if d.objects[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A fixed setting or a shot-local list of [seconds,value] pairs. Keys are
+/// intentionally independent of geometry so lens and lighting can be shared.
+priv fn dial(v: std.json.Value, key: str, t: f32, fallback: f32) -> f32 {
+    if v.get_view(key) is .Some(a) {
+        if a.as_f64() is .Some(n) { return if std.f32.is_finite(n.to_f32()) { n.to_f32() } else { fallback } }
+        if a.is_array() {
+            let x:f32 = -1.0e9
+            let last = fallback
+            for i in 0..a.len() {
+                let e = a.at_view(i) ?? continue
+                if !e.is_array() || e.len() != 2 { continue }
+                let k = e.at_view(0) ?? continue
+                let f = e.at_view(1) ?? continue
+                let s = (k.as_f64() ?? continue).to_f32()
+                let y = (f.as_f64() ?? continue).to_f32()
+                if !std.f32.is_finite(y) || !std.f32.is_finite(s) { continue }
+                if t < s {
+                    if x < -1.0e8 || s<=x { return y }
+                    return std.f32.lerp(last,y,std.f32.smoothstep(x,s,t))
+                }
+                x=s; last=y
+            }
+            return last
+        }
+    }
+    fallback
+}
+
+@derive(Copy)
+priv struct Shutter {
+    begin: f32
+    end: f32
+    slices: u32
+}
+
+priv fn shutter_time(s: Shutter, step: u32) -> f32 {
+    std.f32.lerp(s.begin,s.end,(step.to_f32()+0.5)/s.slices.to_f32())
+}
+
+priv fn shutter(d: studio.Doc, cam: Option<u64>, v: std.json.Value, t: f32, samples: u32) -> Shutter {
+    let angle = std.f32.clamp(dial(v,"shutterAngle",t,144.0),0.0,360.0)
+    let half = angle/(720.0*std.f32.clamp(number(v,"fps",24.0),1.0,1000.0))
+    let start = std.f32.max(0.0,t-half)
+    let end = std.f32.min(d.length,t+half)
+    if cam is .Some(i) {
+        let at = i
+        for depth in 0..32 {
+            let obj = d.objects[at]
+            for track in obj.tracks {
+                for j in 1..track.keys.len() {
+                    if track.keys[j-1].ease != .Hold { continue }
+                    let cut = track.keys[j].t
+                    if cut <= t { start = std.f32.max(start,cut) }
+                    else { end = std.f32.min(end,cut) }
+                }
+            }
+            if obj.parent == 0 { break }
+            at = d.index(obj.parent) ?? break
+        }
+    }
+    let n = std.num.min(samples,std.f32.clamp(number(v,"shutterSteps",8.0),1.0,64.0).to_u32())
+    if n < 2 || end <= start || half <= 0.0 { return Shutter { begin: t, end: t, slices: 1 } }
+    Shutter { begin: start, end, slices: n }
+}
+
+priv fn focus_at(d: studio.Doc, pose: Vec<math.Transform>, c: Film, v: std.json.Value, t: f32) -> f32 {
+    let z = c.focus
+    if index_by_name(d,word(v,"focusTarget")) is .Some(i) {
+        z = pose[i].translation.sub(c.view.lens.eye).dot(c.view.lens.fwd)
+    }
+    std.f32.max(0.03,dial(v,"focusDistance",t,z)+dial(v,"focusOffset",t,0.0))
+}
+
+@inline
+priv fn frac01(x: f32) -> f32 { x-std.f32.floor(x) }
+
+/// Sub-pixel R2 sequence. A pixel-specific Cranley-Patterson shift keeps the
+/// pattern stable across frames. Lens points cover area, rather than radius.
+@inline
+priv fn film_ray(c: Film, i: u32, k: u32, mut rng: u32) -> (math.Vec3,math.Vec3) {
+    let lens = c.view.lens
+    let u = if c.samples < 2 { 0.5 } else { frac01(rand(mut rng)+k.to_f32()*0.754877666) }
+    let v = if c.samples < 2 { 0.5 } else { frac01(rand(mut rng)+k.to_f32()*0.569840296) }
+    let x = ((i%c.width).to_f32()+u-c.view.cx)/c.view.focal
+    let y = (c.view.cy-(i/c.width).to_f32()-v)/c.view.focal
+    let aim = lens.fwd.add(lens.right.scale(x)).add(lens.up.scale(y))
+    if c.aperture <= 0.0 { return (lens.eye,studio.unit(aim)) }
+    let a = 6.283185307*(rand(mut rng)+0.618033989*k.to_f32())
+    let r = std.f32.sqrt(frac01((k.to_f32()+rand(mut rng))/c.samples.to_f32() + rand(mut rng)))*c.aperture
+    let (sn,cs) = std.f32.sin_cos(a)
+    let offset = lens.right.scale(r*cs).add(lens.up.scale(r*sn))
+    (lens.eye.add(offset),studio.unit(aim.scale(c.focus).sub(offset)))
+}
+
+/// Evaluate only the time-dependent data. Object mesh recipes, loaded maps
+/// and the environment are shared by all temporal samples of the frame.
+priv fn advance(mut scene: Studio, d: studio.Doc, t: f32, v: std.json.Value) needs { Rays } fails { studio.Trouble } {
+    d.worlds_into(t,mut scene.transforms,mut scene.world.tri.work)
+    scene.world.sky.fill(d,t,scene.transforms)
+    let refit=if v.get_view("refit") is .Some(x) { x.as_bool() ?? true } else { true }
+    if refit && flag(v,"instances") && !scene.world.tri.use_flat {
+        if !instance_geometry(mut scene,d) {
+            update_geometry(mut scene,d,refit)?
+            scene.world.tri.use_flat = true
+        }
+    } else {
+        update_geometry(mut scene,d,refit)?
+    }
+    refresh_appearance(mut scene.world,d,scene.transforms,t,v)
+}
+
+/// Blend radiance in linear light and normalize the sun direction. Only
+/// local fixtures and actor geometry survive an environmental transition.
+priv fn cross_sky(mut sky:studio.Sky,light:studio.Light,k:f32) {
+    let old=sky.clone()
+    sky.daylight(light)
+    if k>=1.0 { return }
+    sky.to=studio.unit(old.to.lerp(sky.to,k))
+    sky.sun=old.sun.lerp(sky.sun,k)
+    sky.top=old.top.lerp(sky.top,k)
+    sky.low=old.low.lerp(sky.low,k)
+    sky.up=old.up.lerp(sky.up,k)
+    sky.down=old.down.lerp(sky.down,k)
+    sky.floor=old.floor.lerp(sky.floor,k)
+    sky.under=old.under.lerp(sky.under,k)
+}
+
+priv fn feature_pass(mut scene: Studio,d: studio.Doc,v: std.json.Value,shot: studio.Shot,c: Film,g: Grade) -> Vec<u8>
+    needs { std.sys.Fs,Rays,Denoise,std.tasks.Tasks } fails { studio.Trouble } {
+    // One immutable snapshot per open session. A time, camera or sampling
+    // change invalidates the negative. A grade change needs only the print.
+    scene.accum.carried=0
+    scene.store.status=""
+    scene.store.kept=0
+    scene.store.filtered=false
+    let controls = optics(v,shot.t)
+    let cam=shot.camera_index
+    let camera_id=cam ?? d.objects.len()
+    if scene.persistent && scene.negative_camera==camera_id && scene.negative_time==shot.t && scene.accum.clean.len()>0
+        && reuse_count(scene.accum,c)==c.samples {
+        scene.accum.carried=scene.sampled
+        if scene.store.temporal || scene.store.folder!="" {
+            scene.store.status="print"
+            scene.store.filtered=true
+            scene.store.kept=c.width.to_u64()*c.height.to_u64()
+        }
+        return finish_rgb(c.width,c.height,scene.accum.clean.clone(),g.exposure*controls.exposure,g.bloom,g.grain)
+    }
+    let prior_valid=scene.negative_time>=0.0 && scene.accum.clean.len()>0
+    scene.negative_time= -1.0
+    d.worlds(shot.t,mut scene.transforms)
+    let sh = shutter(d,cam,v,shot.t,c.samples)
+    let count=c.width.to_u64()*c.height.to_u64()
+    let plate:Vec<Plate>=[]
+    let rgb:Vec<f32>=[]
+    if scene.world.id == 0 && !scene.store.prepared {
+        scene.world.hdri = panorama(v)?
+        scene.world.bank = maps(word(v,"assets"))
+        if scene.world.hdri.width != 0 && v.get_view("sun") is .None { scene.world.sun = 0.0 }
+    }
+    // The shutter is short. A new frame can seek anywhere in the clip.
+    // Rebuild the initial bounds once per exposure to avoid long-lived
+    // overlapping leaves and to make out-of-order renders reproducible.
+    scene.world.tri.begin_frame = true
+    let light = if v.get_view("lightTo") is .Some(n) { studio.read_light(n,d.light)? } else { d.light }
+    let weight = sat01(dial(v,"lightMix",shot.t,1.0))
+    let wake = trail(d,v,shot.t)
+    let skip:Vec<u8>=[]
+    let key=ExposureKey {}
+    let enabled=scene.store.folder!="" || (scene.persistent && scene.store.temporal)
+    // Additional scratch is bounded even on 4K exports.
+    if enabled && count<=2097152 {
+        if !scene.store.prepared { setup_key(mut scene.store,d,v,scene.world,scene.accel) }
+        key=exposure_key(scene.store,d,c,sh,cam,shot.t,wake)
+        if prior_valid && can_reprint(scene.store,key,controls) {
+            scene.store.kept=count
+            scene.store.filtered=true
+            scene.store.status="history"
+            scene.accum.carried=scene.sampled
+            scene.negative_time=shot.t
+            return finish_rgb(c.width,c.height,scene.accum.clean.clone(),g.exposure*controls.exposure,g.bloom,g.grain)
+        }
+        skip=select_samples(mut scene.store,mut plate,key,sh,count,mut rgb,controls)
+        scene.store.filtered=rgb.len()>0
+        for p in plate { scene.accum.carried+=p.rays.to_u64() }
+    } else {
+        if enabled { scene.store.status="oversize"; scene.store.plate=[] }
+        plate=Vec.filled(count,Plate {})
+    }
+    scene.accum.clean.clear()
+    for step in 0..sh.slices {
+        if scene.store.kept==plate.len() { break }
+        let time = shutter_time(sh,step)
+        advance(mut scene,d,time,v)?
+        if weight > 0.0 && light != d.light { cross_sky(mut scene.world.sky,light,weight) }
+        scene.world.solar=disk_frame(scene.world.sky.to)
+        let cc = c
+        if cam is .Some(i) {
+            cc.view = studio.View.new(studio.Lens.of(scene.transforms[i],d.objects[i].pose(time).fov),c.width,c.height)
+        }
+        cc.focus = focus_at(d,scene.transforms,cc,v,time)
+        cc.aperture = std.f32.clamp(dial(v,"irisRadius",time,c.aperture),0.0,0.5)
+        let set = shooting(d,scene.transforms,v,controls,time)
+        let edge=flag(v,"edgeBudget")
+        if scene.accel.id==0 {
+            expose_layer(scene.world,set,wake,cc,step,sh.slices,mut plate,edge,skip)
+        } else {
+            if step==0 { Rays.vk_frame(scene.accel.id) }
+            if scene.world.tri.upload {
+                if Rays.vk_scene(scene.accel.id,scene.world.tri.p,scene.world.tri.ix)==0 {
+                    stop_rays(mut scene.accel)
+                    scene.accel.fallback="geometry"
+                    fail studio.Trouble { msg:"could not build ray tracing geometry" }
+                }
+                scene.world.tri.upload=false
+                scene.accel.uploads+=1
+            }
+            if !batch_layer(mut scene.accel,mut scene.buffers,scene.world,set,wake,cc,step,sh.slices,mut plate,edge,skip) {
+                stop_rays(mut scene.accel)
+                scene.accel.fallback="dispatch"
+                fail studio.Trouble { msg:"could not trace ray batch" }
+            }
+        }
+    }
+    // Restore camera solutions for subsequent views within the same session.
+    d.worlds(shot.t,mut scene.transforms)
+    scene.world.sky.fill(d,shot.t,scene.transforms)
+    scene.sampled=0
+    for p in plate { scene.sampled+=p.rays.to_u64() }
+    if rgb.len()==0 { rgb=resolve_plate(plate,c,controls) }
+    if enabled && count<=2097152 { save_samples(mut scene.store,move plate,move key,rgb,controls) }
+    if scene.persistent {
+        scene.accum.clean=rgb.clone()
+        scene.accum.previous=.Some(c)
+        scene.negative_camera=camera_id
+        scene.negative_time=shot.t
+    }
+    finish_rgb(c.width,c.height,move rgb,g.exposure*controls.exposure,g.bloom,g.grain)
+}

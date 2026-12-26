@@ -1,0 +1,8 @@
+Package {
+    name: "skit-build"
+    src: "."
+    entry: "builder.main"
+    deps: [
+        Dep { name: "studio", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

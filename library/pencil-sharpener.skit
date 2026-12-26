@@ -1,0 +1,7 @@
+{"part":{"name":"Pencil sharpener","kind":"model","about":"Small metal sharpener","tags":["school","desk"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.028,0.0184,0.0182],"count":4},"skit":1,"name":"Pencil sharpener","next":6,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Pencil sharpener","kind":"group"},
+{"id":2,"name":"Sharpener body","kind":"group","parent":1,"pos":[-0.0,-5.459488e-5,-0.0],"scale":[0.107692316,0.107692316,0.107692316]},
+{"id":3,"name":"Sharpener body","kind":"shape","shape":"box","steps":[{"taper":"x","by":0.7},{"cut":"cylinder","size":[0.1,0.2,0.1],"pos":[-0.12,0,0],"turn":[0,0,90]},{"bevel":0.006}],"parent":2,"pos":[0,0.075,0],"size":[0.26,0.15,0.17],"color":"#a9adb3","rough":0.35,"metal":0.8},
+{"id":4,"name":"Sharpener blade","kind":"shape","shape":"box","parent":2,"pos":[0,0.152,0.01],"turn":[4,8,0],"size":[0.2,0.008,0.075],"color":"#d5d8dc","rough":0.2,"metal":0.9},
+{"id":5,"name":"Sharpener screw","kind":"shape","shape":"lathe","profile":[[0,0],[0.024,0],[0.024,0.014],[0,0.016]],"parent":2,"pos":[0.01,0.155,0.01],"size":[0.048,0.016,0.048],"center":[0,0.008,0],"color":"#8b7440","rough":0.3,"metal":0.8}
+]}

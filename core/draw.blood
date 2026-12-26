@@ -1,0 +1,826 @@
+/// The software renderer. It needs no window and no graphics card, so an agent can always look.
+namespace studio
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Beauty
+    Ids
+    Depth
+    Wire
+}
+
+/// Where a picture is taken from.
+@derive(Copy)
+pub struct Lens {
+    pub eye: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub fwd: math.Vec3
+    /// Degrees, across the picture's short side.
+    pub fov: f32
+}
+
+pub fn Lens.look(eye: math.Vec3, target: math.Vec3, fov: f32) -> Lens {
+    let fwd = unit(target.sub(eye))
+    let side = fwd.cross(math.Vec3.Y)
+    let right = if side.length() < 0.001 { math.Vec3.X } else { unit(side) }
+    Lens { eye, right, up: right.cross(fwd), fwd, fov }
+}
+
+/// A camera object looks along its own -z, as in glTF.
+pub fn Lens.of(m: math.Transform, fov: f32) -> Lens {
+    Lens { eye: m.translation, right: unit(m.x_axis), up: unit(m.y_axis), fwd: unit(m.z_axis).neg(), fov }
+}
+
+@derive(Copy)
+pub struct View {
+    pub lens: Lens
+    pub focal: f32
+    pub cx: f32
+    pub cy: f32
+}
+
+priv struct Frame {
+    // Supersampled rows [first,h) in the full viewport.
+    first: u32
+    w: u32
+    h: u32
+    iw: Vec<f32>
+    id: Vec<u32>
+    n: Vec<math.Vec3>
+}
+
+priv fn new_frame(w: u32, first: u32, h: u32, normals: bool) -> Frame {
+    let count = w.to_u64() * (h - first).to_u64()
+    Frame { first, w, h, iw: Vec.filled(count, 0.0), id: Vec.filled(count, 0), n: if normals { Vec.filled(count, math.Vec3.ZERO) } else { [] } }
+}
+
+@derive(Copy)
+priv struct Vert {
+    c: math.Vec3
+    n: math.Vec3
+    x: f32
+    y: f32
+    iw: f32
+}
+
+pub const NEAR: f32 = 0.02
+
+pub fn View.new(lens: Lens, w: u32, h: u32) -> View {
+    let hw = w.to_f32() * 0.5
+    let hh = h.to_f32() * 0.5
+    View { lens, focal: std.f32.min(hw, hh) / std.f32.tan(lens.fov * RAD * 0.5), cx: hw, cy: hh }
+}
+
+/// Screen x, screen y and distance ahead of the camera.
+pub fn View.project(v: View, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(v.lens.eye)
+    let z = d.dot(v.lens.fwd)
+    let k = v.focal / std.f32.max(z, NEAR)
+    v3(v.cx + d.dot(v.lens.right) * k, v.cy - d.dot(v.lens.up) * k, z)
+}
+
+priv fn finish(v: View, mut p: Vert) {
+    p.iw = 1.0 / p.c.z
+    p.x = v.cx + p.c.x * v.focal * p.iw
+    p.y = v.cy - p.c.y * v.focal * p.iw
+}
+
+@overflow(wrap)
+priv fn fill(mut f: Frame, a: Vert, b: Vert, c: Vert, id: u32) {
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let area = bx * cy - by * cx
+    if area >= -0.0001 { return }
+    let x0 = std.f32.max(0.0, std.f32.floor(std.f32.min(a.x, std.f32.min(b.x, c.x))))
+    let y0 = std.f32.max(f.first.to_f32(), std.f32.floor(std.f32.min(a.y, std.f32.min(b.y, c.y))))
+    let x1 = std.f32.min(f.w.to_f32(), std.f32.ceil(std.f32.max(a.x, std.f32.max(b.x, c.x))) + 1.0)
+    let y1 = std.f32.min(f.h.to_f32(), std.f32.ceil(std.f32.max(a.y, std.f32.max(b.y, c.y))) + 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+    let inv = 1.0 / area
+    let dbx = cy * inv
+    let dby = -cx * inv
+    let dcx = -by * inv
+    let dcy = bx * inv
+    let px = x0 + 0.5 - a.x
+    let wb0 = px * dbx
+    let wc0 = px * dcx
+    let wid = (x1 - x0).to_u64()
+    let row = ((y0.to_u32() - f.first) * f.w + x0.to_u32()).to_u64()
+    for y in y0.to_u32()..y1.to_u32() {
+        let py = y.to_f32() + 0.5 - a.y
+        let wb = wb0 + py * dby
+        let wc = wc0 + py * dcy
+        let at = row
+        let end = at + wid
+        while at < end {
+            // Stop when an edge weight has left the triangle and can only
+            // move farther away. Keep the same additions up to that point.
+            if wb < 0.0 {
+                if dbx <= 0.0 { break }
+            } else if wc < 0.0 {
+                if dcx <= 0.0 { break }
+            } else if wb + wc <= 1.0 {
+                let wa = 1.0 - wb - wc
+                let iw = a.iw * wa + b.iw * wb + c.iw * wc
+                if iw > f.iw[at] {
+                    f.iw[at] = iw
+                    f.id[at] = id
+                    // Divide by distance so curves shade correctly up close.
+                    if f.n.len() > 0 { f.n[at] = a.n.scale(wa * a.iw).add(b.n.scale(wb * b.iw)).add(c.n.scale(wc * c.iw)) }
+                }
+            } else if dbx >= 0.0 && dcx >= 0.0 { break }
+            wb += dbx
+            wc += dcx
+            at += 1
+        }
+        row += f.w.to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn solid(mut f: Frame, v: View, mesh: Mesh, o: Object, m: math.Transform, id: u32, mut tmp: Vec<Vert>) {
+    tmp.clear()
+    tmp.reserve(mesh.p.len())
+    let span = o.span()
+    // The same three cofactors turn every normal, even under nonuniform scale.
+    let nx = m.y_axis.cross(m.z_axis)
+    let ny = m.z_axis.cross(m.x_axis)
+    let nz = m.x_axis.cross(m.y_axis)
+    let flip = nz.dot(m.z_axis) < 0.0
+    let ib: u64 = if flip { 2 } else { 1 }
+    let ic: u64 = if flip { 1 } else { 2 }
+    let normals = f.n.len() > 0
+    let front: u64 = 0
+    for i in 0..mesh.p.len() {
+        let w = m.transform_point3(mesh.p[i].mul(span).add(o.center))
+        let d = w.sub(v.lens.eye)
+        let q = Vert {
+            c: v3(d.dot(v.lens.right), d.dot(v.lens.up), d.dot(v.lens.fwd)),
+            n: math.Vec3.ZERO, x: 0.0, y: 0.0, iw: 0.0,
+        }
+        if normals {
+            let n = mesh.n[i]
+            q.n = unit(nx.scale(n.x / span.x).add(ny.scale(n.y / span.y)).add(nz.scale(n.z / span.z)))
+        }
+        if q.c.z > NEAR { finish(v, mut q); front += 1 }
+        tmp.push(q)
+    }
+    if front == 0 { return }
+    let whole = front == mesh.p.len()
+    let i: u64 = 0
+    while i + 2 < mesh.ix.len() {
+        let a = tmp[mesh.ix[i].to_u64()]
+        let b = tmp[mesh.ix[i + ib].to_u64()]
+        let c = tmp[mesh.ix[i + ic].to_u64()]
+        i += 3
+        if whole || (a.c.z > NEAR && b.c.z > NEAR && c.c.z > NEAR) {
+            fill(mut f, a, b, c, id)
+        } else if a.c.z > NEAR || b.c.z > NEAR || c.c.z > NEAR {
+            let tri: [Vert; 3] = [a, b, c]
+            // Clipping a triangle against one plane leaves three or four vertices.
+            let poly: [Vert; 4] = [a; 4]
+            let count: u64 = 0
+            for k in 0..3 {
+                let p = tri[k]
+                let q = tri[(k + 1) % 3]
+                let pin = p.c.z > NEAR
+                if pin { poly[count] = p; count += 1 }
+                if pin != (q.c.z > NEAR) {
+                    let u = (NEAR - p.c.z) / (q.c.z - p.c.z)
+                    let e = Vert { c: p.c.lerp(q.c, u), n: p.n.lerp(q.n, u), x: 0.0, y: 0.0, iw: 0.0 }
+                    e.c.z = NEAR
+                    finish(v, mut e)
+                    poly[count] = e
+                    count += 1
+                }
+            }
+            for k in 1..count - 1 { fill(mut f, poly[0], poly[k], poly[k + 1], id) }
+        }
+    }
+}
+
+// ── Sunlight ────────────────────────────────────────────────────────────────────────────────
+
+priv const SHADOW: u32 = 1024
+
+priv struct Shade {
+    u: math.Vec3
+    v: math.Vec3
+    n: math.Vec3
+    mid: math.Vec3
+    k: f32
+    z: Vec<f32>
+}
+
+@inline
+priv fn to_sun(s: Shade, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(s.mid)
+    let half = SHADOW.to_f32() * 0.5
+    v3(half + d.dot(s.u) * s.k, half + d.dot(s.v) * s.k, d.dot(s.n))
+}
+
+@overflow(wrap)
+priv fn cast_shadow(mut s: Shade, mesh: Mesh, o: Object, m: math.Transform, mut tmp: Vec<math.Vec3>) {
+    tmp.clear()
+    tmp.reserve(mesh.p.len())
+    let span = o.span()
+    for p in mesh.p { tmp.push(to_sun(s, m.transform_point3(p.mul(span).add(o.center)))) }
+    let lim = SHADOW.to_f32()
+    let columns: Vec<f32> = []
+    let i: u64 = 0
+    while i + 2 < mesh.ix.len() {
+        let a = tmp[mesh.ix[i].to_u64()]
+        let b = tmp[mesh.ix[i + 1].to_u64()]
+        let c = tmp[mesh.ix[i + 2].to_u64()]
+        i += 3
+        let bx = b.x - a.x
+        let by = b.y - a.y
+        let cx = c.x - a.x
+        let cy = c.y - a.y
+        let area = bx * cy - by * cx
+        if area > -0.00001 && area < 0.00001 { continue }
+        let x0 = std.f32.max(0.0, std.f32.floor(std.f32.min(a.x, std.f32.min(b.x, c.x))))
+        let y0 = std.f32.max(0.0, std.f32.floor(std.f32.min(a.y, std.f32.min(b.y, c.y))))
+        let x1 = std.f32.min(lim, std.f32.ceil(std.f32.max(a.x, std.f32.max(b.x, c.x))) + 1.0)
+        let y1 = std.f32.min(lim, std.f32.ceil(std.f32.max(a.y, std.f32.max(b.y, c.y))) + 1.0)
+        if x0 >= x1 || y0 >= y1 { continue }
+        let inv = 1.0 / area
+        let start = x0 + 0.5 - a.x
+        let stop = x1 - a.x
+        let width = x1 - x0
+        // A long diagonal bevel can cover a few texels in a huge rectangle.
+        // Along a row, the weight opposite the taller edge is monotone in x.
+        // Its [0, 1] interval bounds every covered sample, even on a shared edge.
+        let use_b = std.f32.abs(by) > std.f32.abs(cy)
+        let dy = if use_b { by } else { cy }
+        let narrow = width > 16.0 && y1 - y0 > 3.0 && std.f32.abs(area) < width * std.f32.abs(dy) * 0.4
+        let slope: f32 = 0.0
+        let radius: f32 = 0.0
+        let rising = false
+        if narrow {
+            slope = (if use_b { bx } else { cx }) / dy
+            radius = std.f32.abs(area / dy) + 1.0
+            rising = (if use_b { -by } else { cy }) * inv > 0.0
+            // Preserve the rounding of the original x += 1 steps once per triangle.
+            columns.clear()
+            columns.reserve(width.to_u64())
+            let x = start
+            while x < stop && columns.len() < width.to_u64() { columns.push(x); x += 1.0 }
+        }
+        let row = (y0.to_u32() * SHADOW + x0.to_u32()).to_u64()
+        for y in y0.to_u32()..y1.to_u32() {
+            let py = y.to_f32() + 0.5 - a.y
+            let pb = py * bx
+            let pc = py * cx
+            let at = row
+            row += SHADOW.to_u64()
+            let x = start
+            let end = stop
+            if narrow && columns.len() == width.to_u64() {
+                let mid = py * slope - start
+                let lo = std.f32.clamp(mid - radius, 0.0, width - 1.0).to_u64()
+                let hi = std.f32.clamp(mid + radius, 0.0, width).to_u64()
+                // Verify each cut with the exact edge test. If rounding makes
+                // the proposed cut unsafe we keep the full span on that side.
+                if lo > 0 {
+                    let q = columns[lo - 1]
+                    let t = (if use_b { pb - q * by } else { q * cy - pc }) * inv
+                    if (rising && t < 0.0) || (!rising && t > 1.0) { x = columns[lo]; at += lo }
+                }
+                if hi < columns.len() {
+                    let q = columns[hi]
+                    let t = (if use_b { pb - q * by } else { q * cy - pc }) * inv
+                    if (rising && t > 1.0) || (!rising && t < 0.0) { end = q }
+                }
+            }
+            while x < end {
+                let wb = (x * cy - pc) * inv
+                let wc = (pb - x * by) * inv
+                if wb >= 0.0 && wc >= 0.0 && wb + wc <= 1.0 {
+                    let z = a.z * (1.0 - wb - wc) + b.z * wb + c.z * wc
+                    if z > s.z[at] { s.z[at] = z }
+                }
+                x += 1.0
+                at += 1
+            }
+        }
+    }
+}
+
+/// How much sun reaches a point: 0 in shadow, 1 in the open, in between at a soft edge.
+@overflow(wrap)
+priv fn sunlit(s: Shade, p: math.Vec3) -> f32 {
+    let q = to_sun(s, p)
+    let lim = SHADOW.to_f32() - 3.5
+    if q.x < 3.0 || q.y < 3.0 || q.x > lim || q.y > lim { return 1.0 }
+    let bias = 1.6 / s.k
+    let x = (q.x - 0.5).to_u32()
+    let y = (q.y - 0.5).to_u32()
+    let tx = q.x - 0.5 - x.to_f32()
+    let ty = q.y - 0.5 - y.to_f32()
+    let sum: f32 = 0.0
+    let limit = q.z + bias
+    let at = ((y - 1) * SHADOW + x - 1).to_u64()
+    // The rim of the 4 x 4 filter is weighted by the fractional texel.
+    // Keep each addition in scan order so penumbras round identically.
+    for j in 0..4 {
+        let wy: f32 = if j == 0 { 1.0 - ty } else if j == 3 { ty } else { 1.0 }
+        if s.z[at] <= limit { sum += (1.0 - tx) * wy }
+        if s.z[at + 1] <= limit { sum += wy }
+        if s.z[at + 2] <= limit { sum += wy }
+        if s.z[at + 3] <= limit { sum += tx * wy }
+        at += SHADOW.to_u64()
+    }
+    sum / 9.0
+}
+
+// ── Colour ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn film(x: f32) -> f32 {
+    // A gentle shoulder: bright spots roll off instead of clipping.
+    let y = std.f32.max(0.0, x)
+    std.f32.sqrt(y * (1.0 + y * 0.12) / (1.0 + y * 0.18))
+}
+
+/// A bright, well-separated colour for each id.
+pub fn id_color(id: u32) -> math.Vec3 {
+    let h = std.f32.fract(id.to_f32() * 0.61803399) * 6.0
+    let s: f32 = if id % 3 == 0 { 0.55 } else { 0.8 }
+    let v: f32 = if id % 2 == 0 { 0.95 } else { 0.72 }
+    hue(h, s, v)
+}
+priv fn hue(h: f32, s: f32, v: f32) -> math.Vec3 {
+    let r = std.f32.clamp(std.f32.abs(h - 3.0) - 1.0, 0.0, 1.0)
+    let g = std.f32.clamp(2.0 - std.f32.abs(h - 2.0), 0.0, 1.0)
+    let b = std.f32.clamp(2.0 - std.f32.abs(h - 4.0), 0.0, 1.0)
+    v3(v * (1.0 - s + s * r), v * (1.0 - s + s * g), v * (1.0 - s + s * b))
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────────────────────
+
+pub struct Shot {
+    pub w: u32
+    pub h: u32
+    pub t: f32
+    pub lens: Lens
+    /// Index of the selected camera in this snapshot. Matching lenses can
+    /// still have different trajectories over an exposure.
+    pub camera_index: Option<u64> = .None
+    pub mode: Mode
+    pub names: bool
+    /// Samples along each side of a pixel.
+    pub fine: u32
+}
+
+/// The world box round everything visible, or a small box at the middle of an empty scene.
+pub fn Doc.extent(d: Doc, t: f32) -> math.Aabb {
+    let w: Vec<math.Transform> = []
+    d.worlds(t, mut w)
+    extent_at(d, w)
+}
+
+priv fn extent_at(d: Doc, w: Vec<math.Transform>) -> math.Aabb {
+    let b = math.Aabb.EMPTY
+    for i in 0..d.objects.len() { b = join(b, box_of(d, i, w)) }
+    if b.is_empty() { math.Aabb { min: v3(-1.0, 0.0, -1.0), max: v3(1.0, 1.0, 1.0) } } else { b }
+}
+
+priv fn sunlight(light: Sky, box: math.Aabb) -> Shade {
+    let sun = light.to
+    let su = unit(math.Vec3.Y.cross(sun))
+    let sh = Shade { u: su, v: sun.cross(su), n: sun, mid: math.Vec3.ZERO, k: 1.0, z: [] }
+    if !box.is_empty() {
+        sh.mid = box.min.add(box.max).scale(0.5)
+        let radius = std.f32.clamp(box.max.sub(box.min).length() * 0.55 + 0.3, 0.5, 60.0)
+        sh.k = SHADOW.to_f32() * 0.5 / radius
+    }
+    sh
+}
+
+priv fn blank_shadow() -> Vec<f32> {
+    Vec.filled(SHADOW.to_u64() * SHADOW.to_u64(), -100000.0)
+}
+
+/// Only shared by frames of one immutable sheet. The sun direction is fixed in
+/// a Doc. A frame whose shadow projection changed builds its own map instead.
+pub struct SheetShadows {
+    fixed: Vec<bool> = []
+    mid: math.Vec3 = math.Vec3.ZERO
+    k: f32 = 0.0
+    z: Vec<f32> = []
+}
+
+pub fn Look.shadows(l: Look, d: Doc, m: Meshes) -> SheetShadows {
+    // On short sheets let the workers start drawing immediately.
+    if l.shot.mode != .Beauty || l.times.len() < 5 { return SheetShadows {} }
+    let first: Vec<math.Transform> = []
+    let w: Vec<math.Transform> = []
+    let work = Work.new()
+    d.worlds_into(l.times[0], mut first, mut work)
+    let fixed: Vec<bool> = []
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        fixed.push(o.kind == .Shape && o.skin.len() == 0 && !hidden(d, i))
+    }
+    // Compare the actual world poses. An unkeyed child may still move with
+    // its parents or be driven by a pin, a clip or IK.
+    for j in 1..l.times.len() {
+        d.worlds_into(l.times[j], mut w, mut work)
+        let any = false
+        for i in 0..fixed.len() {
+            if fixed[i] && w[i] != first[i] { fixed[i] = false }
+            if fixed[i] { any = true }
+        }
+        if !any { return SheetShadows {} }
+    }
+    let sh = sunlight(Sky.of(d, l.times[0], first), extent_at(d, first))
+    sh.z = blank_shadow()
+    let tmp: Vec<math.Vec3> = []
+    for i in 0..fixed.len() {
+        if !fixed[i] { continue }
+        let o = d.objects[i]
+        cast_shadow(mut sh, m.all[m.of(o)], o, first[i], mut tmp)
+    }
+    SheetShadows { fixed: move fixed, mid: sh.mid, k: sh.k, z: move sh.z }
+}
+
+/// Draws the scene as RGBA bytes.
+pub fn draw(d: Doc, m: Meshes, s: Shot) -> Vec<u8> {
+    draw_frame(d, m, s, SheetShadows {})
+}
+
+priv fn draw_frame(d: Doc, m: Meshes, s: Shot, shared: SheetShadows) -> Vec<u8> {
+    let r = rasterize(d, m, s, shared)
+    r.finish_frame(d, m, r.pixels(0, s.h))
+}
+
+/// Once visibility is known, any range of output rows can be shaded independently.
+pub struct Raster {
+    s: Shot
+    k: u32
+    f: Frame
+    focal: f32
+    ground: bool
+    world: Vec<math.Transform>
+    light: Sky
+    sh: Shade
+    lamps: Vec<LampGroup>
+    materials: Vec<Surface>
+    colors: Vec<math.Vec3>
+    columns: Vec<math.Vec3>
+    rows: Vec<math.Vec3>
+    near: f32
+    far: f32
+}
+
+pub fn rasterize(d: Doc, m: Meshes, s: Shot, shared: SheetShadows) -> Raster {
+    prepare_frame(d, m, s, shared, false)
+}
+
+/// Defer the camera pass on large beauty frames. Each worker can then own
+/// a disjoint range of rows for both depth testing and shading. Keep a
+/// single camera pass for skins so their deformations are evaluated once.
+pub fn band_plan(d: Doc, m: Meshes, s: Shot, shared: SheetShadows) -> Raster {
+    let k = std.num.clamp(s.fine, 1, 4).to_u64()
+    if s.mode != .Beauty || s.w.to_u64() * s.h.to_u64() * k * k < 2000000 { return rasterize(d, m, s, shared) }
+    for o in d.objects {
+        if o.skin.len() > 0 { return rasterize(d, m, s, shared) }
+    }
+    prepare_frame(d, m, s, shared, true)
+}
+
+priv fn prepare_frame(d: Doc, m: Meshes, s: Shot, shared: SheetShadows, defer_camera: bool) -> Raster {
+    let k = std.num.clamp(s.fine, 1, 4)
+    let w = s.w * k
+    let h = s.h * k
+    let v = View.new(s.lens, w, h)
+    let f = new_frame(w, 0, if defer_camera { 0 } else { h }, s.mode == .Beauty)
+    let world: Vec<math.Transform> = []
+    d.worlds(s.t, mut world)
+    let light = Sky.of(d, s.t, world)
+    let sh = sunlight(light, if s.mode == .Beauty { extent_at(d, world) } else { math.Aabb.EMPTY })
+    let reuse = shared.fixed.len() > 0 && sh.mid == shared.mid && sh.k == shared.k
+    if s.mode == .Beauty {
+        sh.z = if reuse { shared.z.clone() } else { blank_shadow() }
+    }
+    // The camera and the sun both see the same pose. Skin each shape just once.
+    let tmp: Vec<Vert> = []
+    let t3: Vec<math.Vec3> = []
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.kind != .Shape || hidden(d, i) { continue }
+        if o.skin.len() > 0 {
+            let mesh = m.posed(d, i, world)
+            let posed = posed_object(o)
+            solid(mut f, v, mesh, posed, math.Transform.IDENTITY, i.to_u32() + 1, mut tmp)
+            if s.mode == .Beauty { cast_shadow(mut sh, mesh, posed, math.Transform.IDENTITY, mut t3) }
+        } else {
+            let mesh = m.all[m.of(o)]
+            if !defer_camera { solid(mut f, v, mesh, o, world[i], i.to_u32() + 1, mut tmp) }
+            if s.mode == .Beauty && (!reuse || !shared.fixed[i]) { cast_shadow(mut sh, mesh, o, world[i], mut t3) }
+        }
+    }
+    // Frame ids are one-based object indices. Resolve material tracks once,
+    // and build the camera ray from one term per column and one per row.
+    let materials: Vec<Surface> = []
+    let colors: Vec<math.Vec3> = []
+    let columns: Vec<math.Vec3> = []
+    let rows: Vec<math.Vec3> = []
+    if s.mode == .Beauty {
+        materials.push(surface(light.floor, 0.95, 0.0, 0.0))
+        for o in d.objects {
+            materials.push(surface(linear(o.color), std.f32.clamp(o.rough, 0.0, 1.0), std.f32.clamp(o.metal, 0.0, 1.0), o.glow_at(s.t)))
+        }
+        for px in 0..w {
+            let a = (px.to_f32() + 0.5 - v.cx) / v.focal
+            columns.push(s.lens.fwd.add(s.lens.right.scale(a)))
+        }
+        for py in 0..h {
+            let b = (v.cy - py.to_f32() - 0.5) / v.focal
+            rows.push(s.lens.up.scale(b))
+        }
+    } else if s.mode == .Ids {
+        colors.push(v3(0.09, 0.09, 0.1))
+        for o in d.objects { colors.push(id_color(o.id)) }
+    }
+    let far: f32 = 0.0
+    let near: f32 = 100000.0
+    if s.mode == .Depth {
+        for q in f.iw { if q > 0.0 { far = std.f32.max(far, 1.0 / q); near = std.f32.min(near, 1.0 / q) } }
+    }
+    let lamps = if s.mode == .Beauty { pack_lamps(light) } else { [] }
+    Raster {
+        lamps: move lamps, s: s.clone(), k, f: move f, focal: v.focal, ground: d.ground, world: move world,
+        light: move light, sh: move sh, materials: move materials, colors: move colors,
+        columns: move columns, rows: move rows, near, far,
+    }
+}
+
+/// Limit duplicate vertex transforms when each worker owns a depth buffer.
+pub fn Raster.band_count(r: Raster, lanes: u64) -> u64 {
+    if r.f.h == 0 { lanes } else { lanes * 2 }
+}
+
+/// Use global screen coordinates so split triangles keep their original
+/// edge arithmetic, including their first x sample and all subsequent steps.
+pub fn Raster.band(r: Raster, d: Doc, m: Meshes, start: u32, end: u32) -> Vec<u8> {
+    if r.f.h != 0 { return r.pixels(start, end) }
+    assert start <= end && end <= r.s.h
+    let v = View.new(r.s.lens, r.f.w, r.s.h * r.k)
+    let f = new_frame(r.f.w, start * r.k, end * r.k, true)
+    let tmp: Vec<Vert> = []
+    for i in 0..d.objects.len() {
+        let o = d.objects[i]
+        if o.kind != .Shape || hidden(d, i) { continue }
+        solid(mut f, v, m.all[m.of(o)], o, r.world[i], i.to_u32() + 1, mut tmp)
+    }
+    shade_rows(r, f, start, end)
+}
+
+pub fn Raster.pixels(r: Raster, start: u32, end: u32) -> Vec<u8> {
+    assert end * r.k <= r.f.h
+    shade_rows(r, r.f, start, end)
+}
+
+@overflow(wrap)
+priv fn shade_rows(r: Raster, f: Frame, start: u32, end: u32) -> Vec<u8> {
+    assert start <= end && end <= r.s.h
+    let out: Vec<u8> = Vec.filled(r.s.w.to_u64() * (end - start).to_u64() * 4, 255)
+    let kk = (r.k * r.k).to_f32()
+    for y in start..end {
+        for x in 0..r.s.w {
+            let sum = math.Vec3.ZERO
+            for sy in 0..r.k {
+                for sx in 0..r.k {
+                    let px = x * r.k + sx
+                    let py = y * r.k + sy
+                    let at = ((py - f.first) * f.w + px).to_u64()
+                    let id = f.id[at]
+                    let c = match r.s.mode {
+                        .Beauty => {
+                            let ray = r.columns[px.to_u64()].add(r.rows[py.to_u64()])
+                            if id > 0 {
+                                let p = r.s.lens.eye.add(ray.scale(1.0 / f.iw[at]))
+                                let n = unit(f.n[at])
+                                let lit: f32 = if n.dot(r.light.to) > 0.0 { sunlit(r.sh, p.add(n.scale(2.2 / r.sh.k))) } else { 0.0 }
+                                shade_surface(r.light, p, r.materials[id.to_u64()], n, unit(ray).neg(), lit, r.lamps)
+                            } else { backdrop(r.light, r.ground, r.materials[0], r.s.lens.eye, ray, r.sh, r.focal) }
+                        }
+                        .Ids => r.colors[id.to_u64()],
+                        .Depth => {
+                            let g: f32 = if id > 0 { 1.0 - 0.85 * (1.0 / f.iw[at] - r.near) / std.f32.max(r.far - r.near, 0.001) } else { 0.0 }
+                            v3(g, g, g)
+                        }
+                        .Wire => if id > 0 { v3(0.93, 0.94, 0.95) } else { math.Vec3.ONE },
+                    }
+                    sum = sum.add(c)
+                }
+            }
+            let c = sum.scale(1.0 / kk)
+            if r.s.mode == .Beauty { c = v3(film(c.x), film(c.y), film(c.z)) }
+            let at = (((y - start) * r.s.w + x) * 4).to_u64()
+            out[at] = (std.f32.clamp(c.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            out[at + 1] = (std.f32.clamp(c.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            out[at + 2] = (std.f32.clamp(c.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    move out
+}
+
+pub fn Raster.finish_frame(r: Raster, d: Doc, m: Meshes, move out: Vec<u8>) -> Vec<u8> {
+    let s = r.s
+    let pic = Picture { w: s.w, h: s.h, px: move out }
+    if s.mode == .Wire {
+        let v1 = View.new(s.lens, s.w, s.h)
+        let t3: Vec<math.Vec3> = []
+        for i in 0..d.objects.len() {
+            let o = d.objects[i]
+            if o.kind != .Shape || hidden(d, i) { continue }
+            let c = id_color(o.id).scale(150.0)
+            if o.skin.len() > 0 {
+                wire_mesh(mut pic, v1, m.posed(d, i, r.world), math.Transform.IDENTITY, c, mut t3)
+            } else {
+                let place = r.world[i].mul(math.Transform.from_scale_rotation_translation(o.span(), math.Quat.IDENTITY, o.center))
+                wire_mesh(mut pic, v1, m.all[m.of(o)], place, c, mut t3)
+            }
+        }
+    }
+    if s.names {
+        let v1 = View.new(s.lens, s.w, s.h)
+        let used: Vec<math.Vec3> = []
+        for i in 0..d.objects.len() {
+            let o = d.objects[i]
+            if hidden(d, i) || o.kind != .Shape { continue }
+            let b = box_of(d, i, r.world)
+            let top = v1.project(v3((b.min.x + b.max.x) * 0.5, b.max.y, (b.min.z + b.max.z) * 0.5))
+            if top.z <= NEAR { continue }
+            let tag = "${o.name} #${o.id}"
+            let tw = tag.len().to_f32() * 6.0 + 6.0
+            let x = std.f32.clamp(top.x - tw * 0.5, 2.0, std.f32.max(2.0, s.w.to_f32() - tw - 2.0))
+            let y = std.f32.clamp(top.y - 16.0, 2.0, s.h.to_f32() - 14.0)
+            // Slide up past tags already there.
+            let tries: u32 = 0
+            while tries < 12 {
+                let hit = false
+                for u in used { if std.f32.abs(u.y - y) < 12.0 && x < u.x + u.z && u.x < x + tw { hit = true } }
+                if !hit { break }
+                y -= 12.0
+                if y < 2.0 { y = top.y + 6.0 + tries.to_f32() * 12.0 }
+                tries += 1
+            }
+            used.push(v3(x, y, tw))
+            pic.tag(x, y, tag)
+        }
+    }
+    move pic.px
+}
+
+/// Project each vertex once. Keep the triangle order so shared edges blend as before.
+priv fn wire_mesh(mut pic: Picture, v: View, mesh: Mesh, place: math.Transform, c: math.Vec3, mut points: Vec<math.Vec3>) {
+    points.clear()
+    for p in mesh.p { points.push(v.project(place.transform_point3(p))) }
+    let t: u64 = 0
+    while t < mesh.ix.len() {
+        for e in 0..3 {
+            let p = points[mesh.ix[t + e].to_u64()]
+            let q = points[mesh.ix[t + (e + 1) % 3].to_u64()]
+            if p.z > NEAR && q.z > NEAR { pic.line(p.x, p.y, q.x, q.y, c) }
+        }
+        t += 3
+    }
+}
+
+/// Hidden, or inside something hidden.
+pub fn hidden(d: Doc, i: u64) -> bool {
+    let at = i
+    for _ in 0..64 {
+        if d.objects[at].hidden { return true }
+        if d.objects[at].parent == 0 { return false }
+        let .Some(p) = d.index(d.objects[at].parent) else { return false }
+        at = p
+    }
+    false
+}
+
+/// Sky, or the ground with a faint one-metre grid.
+priv fn backdrop(light: Sky, ground: bool, floor: Surface, eye: math.Vec3, ray: math.Vec3, sh: Shade, focal: f32) -> math.Vec3 {
+    let dir = unit(ray)
+    if !ground || ray.y >= -0.0001 || eye.y <= 0.0 { return light.back(dir.y) }
+    let dist = -eye.y / ray.y
+    let p = eye.add(ray.scale(dist))
+    let far = std.f32.clamp((dist - 12.0) / 60.0, 0.0, 1.0)
+    let c = shade_surface(light, p, floor, math.Vec3.Y, dir.neg(), sunlit(sh, p), [])
+    let wide = dist / focal * 0.9
+    let gx = std.f32.abs(std.f32.fract(p.x + 0.5) - 0.5)
+    let gz = std.f32.abs(std.f32.fract(p.z + 0.5) - 0.5)
+    let line = std.f32.max(1.0 - gx / (wide + 0.004), 1.0 - gz / (wide + 0.004))
+    c = c.scale(1.0 - 0.16 * std.f32.clamp(line, 0.0, 1.0) * (1.0 - std.f32.clamp(dist / 30.0, 0.0, 1.0)))
+    c.lerp(light.back(0.0), std.f32.sqrt(far))
+}
+
+// ── Drawing on the finished picture ─────────────────────────────────────────────────────────
+
+pub struct Picture {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u8>
+}
+
+pub fn Picture.new(w: u32, h: u32, c: math.Vec3) -> Picture {
+    let p = Picture { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255) }
+    // Expand one opaque pixel in blocks instead of blending every pixel.
+    let size = p.px.len()
+    if size == 0 { return p }
+    p.px[0] = c.x.to_u8()
+    p.px[1] = c.y.to_u8()
+    p.px[2] = c.z.to_u8()
+    let used: u64 = 4
+    while used < size {
+        let n = std.num.min(used, size - used)
+        p.px.copy_within(used, 0, n)
+        used += n
+    }
+    p
+}
+
+priv fn Picture.dot(mut p: Picture, x: f32, y: f32, c: math.Vec3, a: f32) {
+    if x < 0.0 || y < 0.0 || x >= p.w.to_f32() || y >= p.h.to_f32() { return }
+    let at = ((y.to_u32() * p.w + x.to_u32()) * 4).to_u64()
+    let v: [f32; 3] = [c.x, c.y, c.z]
+    for i in 0..3 { p.px[at + i] = (p.px[at + i].to_f32() * (1.0 - a) + v[i] * a).to_u8() }
+}
+
+/// Colours here are 0..255.
+pub fn Picture.rect(mut p: Picture, x: f32, y: f32, w: f32, h: f32, c: math.Vec3, a: f32) {
+    let j = std.f32.max(0.0, y)
+    while j < std.f32.min(y + h, p.h.to_f32()) {
+        let i = std.f32.max(0.0, x)
+        while i < std.f32.min(x + w, p.w.to_f32()) {
+            p.dot(i, j, c, a)
+            i += 1.0
+        }
+        j += 1.0
+    }
+}
+
+pub fn Picture.line(mut p: Picture, x0: f32, y0: f32, x1: f32, y1: f32, c: math.Vec3) {
+    let n = std.f32.clamp(std.f32.max(std.f32.abs(x1 - x0), std.f32.abs(y1 - y0)), 1.0, 4000.0)
+    let i: f32 = 0.0
+    while i <= n {
+        p.dot(std.f32.lerp(x0, x1, i / n), std.f32.lerp(y0, y1, i / n), c, 0.55)
+        i += 1.0
+    }
+}
+
+priv const FONT: [u8; 475] = b"\x00\x00\x00\x00\x00\x00\x00\x5f\x00\x00\x00\x07\x00\x07\x00\x14\x7f\x14\x7f\x14\x24\x2a\x7f\x2a\x12\x23\x13\x08\x64\x62\x36\x49\x55\x22\x50\x00\x05\x03\x00\x00\x00\x1c\x22\x41\x00\x00\x41\x22\x1c\x00\x14\x08\x3e\x08\x14\x08\x08\x3e\x08\x08\x00\x50\x30\x00\x00\x08\x08\x08\x08\x08\x00\x60\x60\x00\x00\x20\x10\x08\x04\x02\x3e\x51\x49\x45\x3e\x00\x42\x7f\x40\x00\x42\x61\x51\x49\x46\x21\x41\x45\x4b\x31\x18\x14\x12\x7f\x10\x27\x45\x45\x45\x39\x3c\x4a\x49\x49\x30\x01\x71\x09\x05\x03\x36\x49\x49\x49\x36\x06\x49\x49\x29\x1e\x00\x36\x36\x00\x00\x00\x56\x36\x00\x00\x08\x14\x22\x41\x00\x14\x14\x14\x14\x14\x00\x41\x22\x14\x08\x02\x01\x51\x09\x06\x32\x49\x79\x41\x3e\x7e\x11\x11\x11\x7e\x7f\x49\x49\x49\x36\x3e\x41\x41\x41\x22\x7f\x41\x41\x22\x1c\x7f\x49\x49\x49\x41\x7f\x09\x09\x09\x01\x3e\x41\x49\x49\x7a\x7f\x08\x08\x08\x7f\x00\x41\x7f\x41\x00\x20\x40\x41\x3f\x01\x7f\x08\x14\x22\x41\x7f\x40\x40\x40\x40\x7f\x02\x0c\x02\x7f\x7f\x04\x08\x10\x7f\x3e\x41\x41\x41\x3e\x7f\x09\x09\x09\x06\x3e\x41\x51\x21\x5e\x7f\x09\x19\x29\x46\x46\x49\x49\x49\x31\x01\x01\x7f\x01\x01\x3f\x40\x40\x40\x3f\x1f\x20\x40\x20\x1f\x3f\x40\x38\x40\x3f\x63\x14\x08\x14\x63\x07\x08\x70\x08\x07\x61\x51\x49\x45\x43\x00\x7f\x41\x41\x00\x02\x04\x08\x10\x20\x00\x41\x41\x7f\x00\x04\x02\x01\x02\x04\x40\x40\x40\x40\x40\x00\x01\x02\x04\x00\x20\x54\x54\x54\x78\x7f\x48\x44\x44\x38\x38\x44\x44\x44\x20\x38\x44\x44\x48\x7f\x38\x54\x54\x54\x18\x08\x7e\x09\x01\x02\x0c\x52\x52\x52\x3e\x7f\x08\x04\x04\x78\x00\x44\x7d\x40\x00\x20\x40\x44\x3d\x00\x7f\x10\x28\x44\x00\x00\x41\x7f\x40\x00\x7c\x04\x18\x04\x78\x7c\x08\x04\x04\x78\x38\x44\x44\x44\x38\x7c\x14\x14\x14\x08\x08\x14\x14\x18\x7c\x7c\x08\x04\x04\x08\x48\x54\x54\x54\x20\x04\x3f\x44\x40\x20\x3c\x40\x40\x20\x7c\x1c\x20\x40\x20\x1c\x3c\x40\x30\x40\x3c\x44\x28\x10\x28\x44\x0c\x50\x50\x50\x3c\x44\x64\x54\x4c\x44\x00\x08\x36\x41\x00\x00\x00\x7f\x00\x00\x00\x41\x36\x08\x00\x08\x04\x08\x10\x08"
+
+pub fn Picture.text(mut p: Picture, x: f32, y: f32, s: str, c: math.Vec3, k: f32) {
+    let at = x
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b < 127 {
+            for col in 0..5 {
+                let bits = FONT[(b - 32).to_u64() * 5 + col]
+                for row in 0u8..7 {
+                    if (bits >> row) & 1 == 1 { p.rect(at + col.to_f32() * k, y + row.to_f32() * k, k, k, c, 1.0) }
+                }
+            }
+        }
+        if b < 128 || b >= 192 { at += 6.0 * k }
+    }
+}
+
+/// Small white text on a dark plate.
+pub fn Picture.tag(mut p: Picture, x: f32, y: f32, s: str) {
+    let c = std.f32.floor(x)
+    let r = std.f32.floor(y)
+    p.rect(c, r, s.len().to_f32() * 6.0 + 5.0, 11.0, v3(24.0, 26.0, 32.0), 0.82)
+    p.text(c + 3.0, r + 2.0, s, v3(255.0, 255.0, 255.0), 1.0)
+}
+
+/// General picture pastes copy colour and leave the destination alpha alone.
+pub fn Picture.paste(mut p: Picture, q: Picture, x: u32, y: u32) {
+    copy_region(mut p, q, x, y, false)
+}
+
+/// Frames and gutters are opaque, so a sheet can copy a whole row at once.
+priv fn copy_region(mut p: Picture, q: Picture, x: u32, y: u32, opaque: bool) {
+    if x >= p.w || y >= p.h { return }
+    let n = std.num.min(q.w, p.w - x).to_u64() * 4
+    let rows = std.num.min(q.h, p.h - y)
+    for j in 0..rows {
+        let a = ((y + j).to_u64() * p.w.to_u64() + x.to_u64()) * 4
+        let b = j.to_u64() * q.w.to_u64() * 4
+        if opaque { p.px.copy_from_slice(a, q.px.view_of(), b, n) }
+        else {
+            let i: u64 = 0
+            while i < n {
+                for c in 0..3 { p.px[a + i + c] = q.px[b + i + c] }
+                i += 4
+            }
+        }
+    }
+}

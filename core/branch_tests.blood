@@ -1,0 +1,110 @@
+namespace studio
+
+test "branch isolated stages and private reads merge as one replayable undo step" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","name":"Hull","shape":"box"}"#,"owner",0,false)?
+    let original = s.doc.clone()
+    let a = ask(mut s,"history",r#"{"action":"fork","branch":"shot"}"#)
+    assert !a.bad && s.branches.len() == 1 && s.rev == 2
+    assert ask(mut s,"history",r#"{"action":"fork","branch":"shot"}"#).bad
+    assert ask(mut s,"history",r#"{"action":"inspect","branch":"shot","who":"visitor"}"#).bad
+    a = ask(mut s,"history",r#"{"action":"stage","branch":"shot","commands":[{"op":"add","name":"Pod","parent":"Hull","shape":"ball","pos":[3,0,0]}]}"#)
+    assert !a.bad
+    a = ask(mut s,"apply",r#"{"branch":"shot","commands":[{"op":"edit","object":"Hull","pos":[0,2,0]}]}"#)
+    assert !a.bad && s.doc == original && s.rev == 2 && s.done.len() == 1
+    a = ask(mut s,"measure",r#"{"branch":"shot","what":"pose","field":"position","objects":["Pod"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,[3,2,0]]]"
+    a = ask(mut s,"scene",r#"{"branch":"shot","object":"Pod"}"#)
+    assert !a.bad && a.text.contains("Pod")
+    a = ask(mut s,"look",r#"{"branch":"shot","focus":"Pod","width":96,"height":64}"#)
+    assert !a.bad && a.pic is .Some(_)
+    assert ask(mut s,"look",r#"{"branch":"shot","output":"forbidden.png"}"#).bad
+    assert ask(mut s,"scene",r#"{"object":"Pod"}"#).bad
+    assert ask(mut s,"scene",r#"{"who":"visitor","branch":"shot","object":"Pod"}"#).bad
+    a = ask(mut s,"history",r#"{"action":"merge","branch":"shot","compact":true}"#)
+    assert !a.bad && s.rev == 3 && s.done.len() == 2 && s.branches.len() == 0
+    let merged = s.doc.clone()
+    assert merged.objects.len() == 2 && merged.objects[1].parent == merged.objects[0].id
+    let replay = Session.new()
+    for step in s.done { replay.run(step.cmds.clone(),"repeat",step.who,0,false)? }
+    assert replay.doc == merged
+    let _ = s.undo_mine("agent")?
+    assert s.doc == original
+    let _ = s.redo_mine("agent")?
+    assert s.doc == merged
+}
+
+test "branch disjoint additions rebase by name while previews stay at the fork" {
+    let s = Session.new()
+    for who in ["Left","Right"] {
+        let a = ask(mut s,"history","{\"who\":\"$who\",\"action\":\"fork\",\"branch\":\"pod\"}")
+        assert !a.bad
+        a = ask(mut s,"apply","{\"who\":\"$who\",\"branch\":\"pod\",\"commands\":[{\"op\":\"add\",\"shape\":\"group\",\"name\":\"$who\"},{\"op\":\"add\",\"name\":\"$who motor\",\"parent\":\"$who\",\"shape\":\"box\"}]}")
+        assert !a.bad
+    }
+    let a = ask(mut s,"history",r#"{"who":"Right","action":"merge","branch":"pod"}"#)
+    assert !a.bad && s.doc.objects.len() == 2
+    a = ask(mut s,"scene",r#"{"who":"Left","branch":"pod","objects":["Left motor"],"fields":["name"]}"#)
+    assert !a.bad && a.text.contains("Left motor") && !a.text.contains("Right motor")
+    assert ask(mut s,"scene",r#"{"who":"Left","branch":"pod","object":"Right motor"}"#).bad
+    a = ask(mut s,"history",r#"{"who":"Left","action":"merge","branch":"pod"}"#)
+    assert !a.bad && s.done.len() == 2 && s.doc.objects.len() == 4
+    assert s.doc.objects[3].parent == 3 && s.doc.objects[1].parent == 1
+    let _ = s.undo_mine("Right")?
+    assert s.doc.objects.len() == 2 && s.doc.objects[1].name == "Left motor" && s.doc.objects[1].parent == 3
+}
+
+test "branch overlap persists after reading news and a failed merge cannot bypass it" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","name":"Hull","shape":"box"}"#,"owner",0,false)?
+    let _ = ask(mut s,"history",r#"{"action":"fork","branch":"take"}"#)
+    let a = ask(mut s,"apply",r#"{"branch":"take","commands":{"op":"edit","object":"Hull","pos":[0,1,0]}}"#)
+    assert !a.bad
+    a = ask(mut s,"apply",r#"{"who":"Other","commands":{"op":"edit","object":"Hull","pos":[0,3,0]}}"#)
+    assert !a.bad
+    let _ = ask(mut s,"scene",r#"{}"#)
+    let prior = s.doc.clone()
+    a = ask(mut s,"history",r#"{"branch":"take","action":"merge"}"#)
+    assert a.bad && a.text.contains("conflict") && s.doc == prior && s.branches.len() == 1
+    assert ask(mut s,"apply",r#"{"again":true}"#).bad && s.doc == prior
+    assert ask(mut s,"history",r#"{"branch":"take","action":"merge","dry_run":true}"#).bad
+    assert ask(mut s,"history",r#"{"branch":"take","action":"merge","commands":[]}"#).bad
+    assert s.branches.len() == 1
+    assert !ask(mut s,"history",r#"{"branch":"take","action":"discard"}"#).bad
+    assert s.branches.len() == 0 && s.doc == prior
+}
+
+test "branch stale cascade deletes and stale numeric targets are refused" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","name":"Parent","shape":"group"}"#,"owner",0,false)?
+    let _ = ask(mut s,"history",r#"{"action":"fork","branch":"a"}"#)
+    let _ = ask(mut s,"history",r#"{"action":"fork","branch":"b"}"#)
+    let a = ask(mut s,"apply",r#"{"branch":"a","commands":{"op":"delete","object":"Parent"}}"#)
+    assert !a.bad
+    a = ask(mut s,"apply",r#"{"branch":"b","commands":[{"op":"add","shape":"ball","name":"Motor"},{"op":"edit","object":2,"pos":[1,2,3]}]}"#)
+    assert !a.bad
+    let _ = s.run_json(r#"{"op":"add","name":"Child","shape":"box","parent":"Parent"}"#,"guest",0,false)?
+    let keep = s.doc.clone()
+    assert ask(mut s,"history",r#"{"action":"merge","branch":"a"}"#).bad
+    assert ask(mut s,"history",r#"{"action":"merge","branch":"b"}"#).bad
+    assert s.doc == keep && s.held.len() == 0
+    assert s.undo()
+    assert ask(mut s,"history",r#"{"action":"merge","branch":"b"}"#).bad
+    assert !ask(mut s,"history",r#"{"action":"discard","branch":"b"}"#).bad
+}
+
+test "branch failed checks preserve the draft without publishing or adding undo steps" {
+    let s = Session.new()
+    let _ = ask(mut s,"history",r#"{"action":"fork","branch":"rise"}"#)
+    let a = ask(mut s,"apply",r#"{"branch":"rise","commands":[{"op":"add","shape":"box","name":"Pod"},{"op":"edit","object":"Missing","pos":[2,0,0]}]}"#)
+    assert a.bad && s.branches[0].edits.len() == 0
+    a = ask(mut s,"apply",r#"{"branch":"rise","commands":{"op":"add","name":"Pod","shape":"ball","pos":[0,1,0]}}"#)
+    assert !a.bad && s.branches[0].edits.len() == 1
+    a = ask(mut s,"history",r#"{"action":"merge","branch":"rise","verify":{"frames":2,"fps":24,"checks":[{"kind":"height","object":"Pod","min":2}]}}"#)
+    assert a.bad && s.branches.len() == 1 && s.done.len() == 0 && s.doc.objects.len() == 0
+    a = ask(mut s,"apply",r#"{"branch":"rise","commands":{"op":"edit","object":"Pod","pos":[0,3,0]}}"#)
+    assert !a.bad
+    a = ask(mut s,"history",r#"{"action":"merge","branch":"rise","verify":{"frames":2,"fps":24,"checks":[{"kind":"height","object":"Pod","min":2}]},"look":{"focus":"Pod","width":92,"height":64}}"#)
+    assert !a.bad && a.pic is .Some(_) && s.branches.len() == 0 && s.done.len() == 1
+    assert s.doc.objects.len() == 1 && s.doc.objects[0].pos.y == 3.0
+}

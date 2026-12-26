@@ -1,0 +1,354 @@
+/// Commands that make many keys at once: pins, walks, repeats, shifts and mirrors.
+namespace studio
+
+priv fn read_motion(d: Doc, op: str, id: u32, at: u64, v: std.json.Value, mut out: Vec<Cmd>) fails { Trouble } {
+    let from: f32 = if v.get_view("from") is .Some(x) { num(x, "from")? } else { 0.0 }
+    let to: f32 = if v.get_view("to") is .Some(x) { if x.is_number() { num(x, "to")? } else { fail trouble("\"to\" is a time in seconds. Give a pin's place with \"at\"") } } else { d.length }
+    if op == "unpin" {
+        out.push(Cmd.Unpin { id, from, to })
+        return
+    }
+    if to < from || (to == from && op != "pin") { fail trouble("\"to\" must be later than \"from\"") }
+    if op == "pin" { return read_pin_cmd(d, id, at, v, from, to, mut out)? }
+    if op == "walk" { return walk(d, id, at, v, from, to, mut out)? }
+    let tree: Vec<u32> = [id]
+    for x in d.below(id) { tree.push(x) }
+    if op == "repeat" {
+        let times = if v.get_view("times") is .Some(x) { std.f32.clamp(num(x, "times")?, 1.0, 500.0).to_u32() } else { 2 }
+        let by = if v.get_view("by") is .Some(x) { vec(x, "by")? } else { math.Vec3.ZERO }
+        let drift: [f32; 3] = [by.x, by.y, by.z]
+        let hit = false
+        for x in tree {
+            let .Some(i) = d.index(x) else { continue }
+            for k in 1..times {
+                let late = (to - from) * k.to_f32()
+                for tr in d.objects[i].tracks {
+                    let plus: f32 = if x == id && tr.ch < 3 { drift[tr.ch.to_u64()] * k.to_f32() } else { 0.0 }
+                    for q in tr.keys {
+                        // The first key of a repeat lands on the last key of the one before.
+                        if q.t < from - 0.0005 || q.t > to + 0.0005 { continue }
+                        hit = true
+                        out.push(Cmd.Key { id: x, ch: tr.ch, key: Key { t: q.t + late, v: q.v + plus, ease: q.ease, tangent: q.tangent } })
+                    }
+                }
+                for q in d.objects[i].pins {
+                    if q.from < from - 0.0005 || q.from > to - 0.0005 { continue }
+                    let n = q
+                    n.from += late
+                    n.to += late
+                    n.at = n.at.add(by.scale(k.to_f32()))
+                    hit = true
+                    out.push(Cmd.Pin { id: x, pin: n })
+                }
+            }
+        }
+        if !hit { fail trouble("\"${d.objects[at].name}\" has no keys between those times to repeat") }
+        return
+    }
+    if op == "shift" {
+        let later: f32 = if v.get_view("later") is .Some(x) { num(x, "later")? } else { 0.0 }
+        let stretch: f32 = if v.get_view("stretch") is .Some(x) { num(x, "stretch")? } else { 1.0 }
+        if stretch <= 0.0 { fail trouble("\"stretch\" must be above 0; 2 makes it twice as slow") }
+        if later == 0.0 && stretch == 1.0 { fail trouble("say how far with \"later\" (seconds, below 0 for earlier) or \"stretch\"") }
+        let add: Vec<Cmd> = []
+        for x in tree {
+            let .Some(i) = d.index(x) else { continue }
+            for tr in d.objects[i].tracks {
+                for q in tr.keys {
+                    if q.t < from - 0.0005 || q.t > to + 0.0005 { continue }
+                    out.push(Cmd.Unkey { id: x, ch: tr.ch, t: q.t })
+                    add.push(Cmd.Key { id: x, ch: tr.ch, key: Key { t: std.f32.max(0.0, from + (q.t - from) * stretch + later), v: q.v, ease: q.ease, tangent: rate_scaled(q, 1.0 / stretch) } })
+                }
+            }
+            for q in d.objects[i].pins {
+                if q.from < from - 0.0005 || q.from > to + 0.0005 { continue }
+                let n = q
+                n.from = std.f32.max(0.0, from + (q.from - from) * stretch + later)
+                n.to = std.f32.max(n.from, from + (q.to - from) * stretch + later)
+                out.push(Cmd.Unpin { id: x, from: q.from, to: q.to })
+                add.push(Cmd.Pin { id: x, pin: n })
+            }
+        }
+        if add.len() == 0 { fail trouble("\"${d.objects[at].name}\" has no keys between those times") }
+        out.append_move(move add)
+        return
+    }
+    // mirror
+    let .Some(x) = v.get_view("other") else { fail trouble("say which limb gets the mirrored motion with \"other\"") }
+    let other = find(d, x)?
+    let later: f32 = if v.get_view("later") is .Some(y) { num(y, "later")? } else { 0.0 }
+    let twin: Vec<u32> = [other]
+    for y in d.below(other) { twin.push(y) }
+    if twin.len() != tree.len() { fail trouble("the two sides are built differently: one has ${tree.len()} parts, the other ${twin.len()}") }
+    let hit = false
+    for k in 0..tree.len() {
+        let .Some(i) = d.index(tree[k]) else { continue }
+        let .Some(j) = d.index(twin[k]) else { continue }
+        for tr in d.objects[j].tracks { out.push(Cmd.Unkey { id: twin[k], ch: tr.ch, t: -1.0 }) }
+        for tr in d.objects[i].tracks {
+            let flip: f32 = if tr.ch == 0 || tr.ch == 4 || tr.ch == 5 { -1.0 } else { 1.0 }
+            for q in tr.keys {
+                hit = true
+                out.push(Cmd.Key { id: twin[k], ch: tr.ch, key: Key { t: std.f32.max(0.0, q.t + later), v: q.v * flip, ease: q.ease, tangent: rate_scaled(q, flip) } })
+            }
+        }
+    }
+    if !hit { fail trouble("\"${d.objects[at].name}\" has no keys to mirror") }
+}
+
+priv fn read_pin_cmd(d: Doc, id: u32, at: u64, v: std.json.Value, from: f32, to: f32, mut out: Vec<Cmd>) fails { Trouble } {
+    if v.get_view("pin") is .Some(x) {
+        out.push(Cmd.Pin { id, pin: read_pin(x)? })
+        return
+    }
+    let w: Vec<math.Transform> = []
+    d.worlds(from, mut w)
+    let limb: u32 = if v.get_view("limb") is .Some(x) { find(d, x)? } else { 0 }
+    let p = Pin { from, to, at: w[at].translation, face: matrix_quat(w[at]), lift: -1.0, limb }
+    // "at" is a point in the world, and null keeps an axis where it is.
+    let none: [bool; 11] = [false; 11]
+    if v.get_view("at") is .Some(x) { axes(x, "at", 0.0, mut p.at, mut none, 0)? }
+    if v.get_view("turn") is .Some(x) { p.face = turn_quat(vec(x, "turn")?) }
+    if v.get_view("on") is .Some(x) {
+        let top: f32 = 0.0
+        if (x.as_str() ?? "") != "ground" { top = d.bounds(find(d, x)?, from).max.y }
+        // Rest its lowest point there, facing the way it will be held.
+        let swing = p.face.mul(matrix_quat(w[at]).conjugate())
+        let low: f32 = 1.0e9
+        for k in 0..d.objects.len() {
+            if !inside(d, k, id) { continue }
+            let far = w[k].translation.sub(w[at].translation)
+            let was = w[k]
+            w[k] = math.Transform.from_rotation_translation(swing, p.at.add(swing.mul_vec3(far))).mul(math.Transform.from_translation(was.translation.neg())).mul(was)
+            let b = box_of(d, k, w)
+            if !b.is_empty() { low = std.f32.min(low, b.min.y) }
+            w[k] = was
+        }
+        if low < 1.0e8 { p.at.y += top - low }
+    }
+    if v.get_view("lift") is .Some(x) { p.lift = std.f32.max(0.0, num(x, "lift")?) }
+    if v.get_view("roll") is .Some(x) { p.roll = num(x, "roll")? }
+    out.push(Cmd.Pin { id, pin: p })
+}
+
+/// Feet step along under a body that is already keyed to travel. Each foot is pinned where it
+/// lands, so none of them slide, and the hips dip just enough for the legs to reach.
+priv fn walk(d: Doc, id: u32, at: u64, v: std.json.Value, from: f32, to: f32, mut out: Vec<Cmd>) fails { Trouble } {
+    let feet: Vec<u32> = []
+    if v.get_view("feet") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { feet.push(find(d, x)?) } } }
+    if feet.len() < 2 { fail trouble("a walk needs \"feet\": the names of two or more feet, such as [\"Foot L\", \"Foot R\"]") }
+    // Stand still first: measure the legs with nothing animated.
+    let still = d.clone()
+    for o in mut still.objects {
+        o.tracks.clear()
+        o.pins.clear()
+    }
+    let rest: Vec<math.Transform> = []
+    still.worlds(0.0, mut rest)
+    let away: Vec<math.Vec3> = []
+    let hips: Vec<math.Vec3> = []
+    let reaches: Vec<f32> = []
+    let leg: f32 = 0.0
+    let hip: u32 = 0
+    let home = rest[at].inverse()
+    for f in feet {
+        let .Some(i) = d.index(f) else { continue }
+        if !inside(d, i, id) { fail trouble("\"${d.objects[i].name}\" isn't inside \"${d.objects[at].name}\"") }
+        away.push(home.transform_point3(rest[i].translation))
+        let (top, low) = limb_of(d, i, 0)
+        let .Some(ti) = d.index(top) else { fail trouble("\"${d.objects[i].name}\" needs a leg group above it") }
+        hips.push(home.transform_point3(rest[ti].translation))
+        let long = rest[ti].translation.distance(rest[i].translation)
+        if low != 0 { if d.index(low) is .Some(li) { long = rest[ti].translation.distance(rest[li].translation) + rest[li].translation.distance(rest[i].translation) } }
+        reaches.push(long)
+        leg = std.f32.max(leg, long)
+        hip = d.objects[ti].parent
+    }
+    let path: Vec<math.Transform> = []
+    let far: f32 = 0.0
+    let last = math.Vec3.ZERO
+    for k in 0..41 {
+        d.worlds(from + (to - from) * k.to_f32() / 40.0, mut path)
+        let p = path[at].translation
+        if k > 0 { far += std.f32.hypot(p.x - last.x, p.z - last.z) }
+        last = p
+    }
+    let steps: f32 = if v.get_view("steps") is .Some(x) { std.f32.round(std.f32.clamp(num(x, "steps")?, 1.0, 400.0)) } else { std.f32.max(2.0, std.f32.round(far / (leg * 0.75))) }
+    let beat = (to - from) / steps
+    let lift: f32 = if v.get_view("lift") is .Some(x) { num(x, "lift")? } else { leg * 0.16 }
+    let stride = if v.get_view("end") is .Some(x) {
+        let w = text(x, "end")?
+        if w != "stand" && w != "stride" { fail trouble("\"end\" is stand (feet together, the usual) or stride (stops mid-step, ready for what comes next)") }
+        w == "stride"
+    } else { false }
+    let ghosts: Vec<Object> = []
+    for f in 0..feet.len() {
+        let .Some(fi) = d.index(feet[f]) else { continue }
+        let ghost = Object { id: feet[f], name: "", tracks: [], pins: [] }
+        // Feet take turns; the second pair of a four-legged walk goes the other way about.
+        // The first and last steps are half steps, so it starts and stops standing.
+        let k: f32 = ((f + f / 2) % 2).to_f32()
+        // A long foot peels less, so its toes never dip through the floor.
+        let nose: f32 = 0.0
+        let turned_back = rest[at].inverse()
+        for x in 0..d.objects.len() {
+            if d.objects[x].kind != .Shape || !inside(d, x, feet[f]) { continue }
+            let b = shape_box(d.objects[x], turned_back.mul(rest[x]))
+            nose = std.f32.max(nose, b.max.z - away[f].z)
+        }
+        if nose == 0.0 {
+            // A foot that is part of a soft body.
+            let b = carried(still, feet[f], rest)
+            if !b.is_empty() { nose = std.f32.max(home.transform_point3(b.max).z, home.transform_point3(b.min).z) - away[f].z }
+        }
+        let roll = std.f32.min(26.0, 0.42 * lift / std.f32.max(nose, 0.0001) / RAD)
+        let start = from
+        loop {
+            let a = std.f32.max(0.0, k - 0.5)
+            let b = if stride { k + 0.5 } else { std.f32.min(steps, k + 0.5) }
+            let over = k > steps + (if stride { 0.49 } else { 0.01 })
+            if over && stride { break }
+            let up = if over { to } else { from + (a + (b - a) * 0.05) * beat }
+            let down = from + (a + (b - a) * 0.93) * beat
+            let when = if stride && up > to { std.f32.min(to, (start + up) * 0.5) } else if start <= from + 0.0001 { from } else if over { to } else { (start + up) * 0.5 }
+            d.worlds(when, mut path)
+            let face = matrix_quat(path[at]).mul(matrix_quat(rest[at]).conjugate()).mul(matrix_quat(rest[fi]))
+            ghost.pins.push(Pin { from: start, to: std.f32.max(if stride { std.f32.min(up, to) } else { up }, start), at: path[at].transform_point3(away[f]), face, lift, limb: 0, roll })
+            if over { break }
+            start = down
+            k += 2.0
+        }
+        for p in ghost.pins { out.push(Cmd.Pin { id: feet[f], pin: p }) }
+        ghosts.push(move ghost)
+    }
+    if v.get_view("body") is .Some(x) { hip = find(d, x)? }
+    if hip == 0 || hip == id { return }
+    let .Some(h) = d.index(hip) else { return }
+    // Lower the hips just enough for every foot that is down to be within reach.
+    let y = d.objects[h].pos.y
+    let n = (steps * 4.0).to_u32()
+    for k in 0..n + 1 {
+        let dip = leg * 0.012
+        let mid = from + k.to_f32() * 0.25 * beat
+        let times: Vec<f32> = []
+        for j in 0..9 { times.push(mid + (j.to_f32() - 4.0) * 0.0625 * beat) }
+        // A leg stretches furthest at the very moment its foot lands or leaves.
+        for g in ghosts { for p in g.pins { for t in [p.from, p.to] { if std.f32.abs(t - mid) <= 0.25 * beat { times.push(t) } } } }
+        for t in times {
+            if t < from || t > to { continue }
+            d.worlds(t, mut path)
+            for f in 0..feet.len() {
+                let (g, _, _) = pin_at(ghosts[f], t, path[at])
+                let top = path[at].transform_point3(hips[f])
+                let side = std.f32.hypot(g.x - top.x, g.z - top.z)
+                let tall = std.f32.sqrt(std.f32.max(reaches[f] * reaches[f] * 0.9985 - side * side, reaches[f] * reaches[f] * 0.2))
+                dip = std.f32.max(dip, top.y - g.y - tall)
+            }
+        }
+        out.push(Cmd.Key { id: hip, ch: 1, key: Key { t: from + k.to_f32() * 0.25 * beat, v: y - dip } })
+    }
+}
+
+// ── Beats ───────────────────────────────────────────────────────────────────────────────────
+
+/// Moves everything that hangs on a beat. The stretch from the beat before to the beat after is
+/// squeezed on one side and stretched on the other, for every object, so whatever was timed to it
+/// still is, and nothing outside those two beats changes.
+priv fn retime(d: Doc, i: u64, to: f32, mut out: Vec<Cmd>) fails { Trouble } {
+    let was = d.beats[i].t
+    if to == was { return }
+    let lo: f32 = 0.0
+    let hi: f32 = std.f32.max(d.length, was)
+    let lo_name: str = "the start"
+    let hi_name: str = "the end"
+    for b in d.beats {
+        if b.t < was - 0.0005 && b.t >= lo { lo = b.t; lo_name = "\"${b.name}\"" }
+        if b.t > was + 0.0005 && b.t <= hi { hi = b.t; hi_name = "\"${b.name}\"" }
+    }
+    if to <= lo + 0.0005 || (to >= hi - 0.0005 && was < hi - 0.0005) {
+        let s: str = "\"${d.beats[i].name}\" has to stay between $lo_name ("
+        put_num(mut s, short(lo))
+        s.push("s) and $hi_name (")
+        put_num(mut s, short(hi))
+        s.push("s). Move the neighbour first")
+        fail trouble(s)
+    }
+    let add: Vec<Cmd> = []
+    for o in d.objects {
+        for tr in o.tracks {
+            for q in tr.keys {
+                if q.t <= lo + 0.0005 || q.t >= hi - 0.0005 && was < hi - 0.0005 { continue }
+                out.push(Cmd.Unkey { id: o.id, ch: tr.ch, t: q.t })
+                add.push(Cmd.Key { id: o.id, ch: tr.ch, key: Key { t: warp(q.t, lo, was, hi, to), v: q.v, ease: q.ease, tangent: rate_scaled(q, if q.t <= was { (was - lo) / (to - lo) } else { (hi - was) / (hi - to) }) } })
+            }
+        }
+        for q in o.pins {
+            let n = q
+            n.from = warp(q.from, lo, was, hi, to)
+            n.to = warp(q.to, lo, was, hi, to)
+            if n.from == q.from && n.to == q.to { continue }
+            out.push(Cmd.Unpin { id: o.id, from: q.from, to: q.to })
+            add.push(Cmd.Pin { id: o.id, pin: n })
+        }
+        if o.reach != 0 && o.while_.y < 100000.0 {
+            let w = v3(warp(o.while_.x, lo, was, hi, to), warp(o.while_.y, lo, was, hi, to), o.while_.z)
+            if w != o.while_ { add.push(Cmd.Edit { id: o.id, patch: Patch { while_: .Some(w) } }) }
+        }
+    }
+    for c in d.clips {
+        let a = warp(c.from, lo, was, hi, to)
+        let b = warp(c.to, lo, was, hi, to)
+        if a != c.from || b != c.to { add.push(Cmd.Clip { name: c.name.clone(), from: a, to: b }) }
+    }
+    // Other names for the same moment go along.
+    for j in 0..d.beats.len() { if j != i && std.f32.abs(d.beats[j].t - was) <= 0.0005 { add.push(Cmd.Beat { name: d.beats[j].name.clone(), t: to }) } }
+    out.append_move(move add)
+}
+
+priv fn warp(t: f32, lo: f32, was: f32, hi: f32, to: f32) -> f32 {
+    if t <= lo || (t >= hi && was < hi) { return t }
+    if std.f32.abs(t - was) <= 0.0005 { return to }
+    if t < was { lo + (t - lo) * (to - lo) / (was - lo) } else if hi > was { hi - (hi - t) * (hi - to) / (hi - was) } else { t + to - was }
+}
+
+/// A time written as a beat, such as "face lands" or "face lands + 0.2".
+priv fn beat_time(d: Doc, s: str) -> Option<f32> {
+    let low = std.text.ascii_lower_str(s.trim())
+    for b in d.beats {
+        let name = std.text.ascii_lower_str(b.name)
+        if low == name { return .Some(b.t) }
+        if !low.starts_with(name) { continue }
+        let rest: str = low[name.len()..low.len()].trim().clone()
+        let less = rest.starts_with("-")
+        if !less && !rest.starts_with("+") { continue }
+        if (try std.num.parse_f64(rest[1..rest.len()].trim())).ok() is .Some(n) { return .Some(std.f32.max(0.0, b.t + (if less { -n.to_f32() } else { n.to_f32() }))) }
+    }
+    .None
+}
+
+/// The same fields, with beats written as times turned into seconds.
+pub fn clocked(d: Doc, v: std.json.Value) -> std.json.Value fails { Trouble } {
+    let std.json.Value.Object { keys, .. } = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let .Some(x) = v.get_view(keys[i]) else { continue }
+        let k = keys[i].clone()
+        let sure = k == "time" || k == "times" || k == "from_time" || k == "to_time" || k == "later"
+        if !sure && k != "from" && k != "to" && k != "reach_time" { out.push(k, x.to_owned()); continue }
+        if x.is_array() {
+            let l: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for j in 0..x.len() { if x.at_view(j) is .Some(y) { l.push(moment(d, y, sure)?) } }
+            out.push(k, std.json.Value.List { items: move l })
+        } else { out.push(k, moment(d, x, sure)?) }
+    }
+    out.finish()
+}
+
+priv fn moment(d: Doc, x: std.json.Value, sure: bool) -> std.json.Value fails { Trouble } {
+    let .Some(s) = x.as_str() else { return x.clone() }
+    if beat_time(d, s) is .Some(t) { return std.json.Value.from_f64(t.to_f64()) }
+    if !sure { return x.clone() }
+    let names: Vec<str> = []
+    for b in d.beats { names.push(b.name.clone()) }
+    fail trouble("there is no beat called \"$s\".${if names.len() > 0 { " The beats are ${list_of(names)}. \"${names[0]} + 0.2\" works too" } else { " Times are seconds, or the name of a beat" }}")
+}

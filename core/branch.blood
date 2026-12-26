@@ -1,0 +1,252 @@
+/// A draft is a pair of logs and an undo cursor, never a second long-lived copy
+/// of the scene. Replay the resolved commands for private reads. For a merge,
+/// require the original instructions to resolve identically on today's scene.
+namespace studio
+
+pub struct Branch {
+    pub owner: str
+    pub name: str
+    pub base: u64
+    pub steps: u64
+    pub next: u32
+    pub edits: Vec<Cmd> = []
+    pub requests: Vec<std.json.Value> = []
+}
+
+priv fn branch_at(s: Session, who: str, name: str) -> Option<u64> {
+    for i in 0..s.branches.len() {
+        if s.branches[i].owner == who && s.branches[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn branch_valid(s: Session, b: Branch) -> bool {
+    if b.steps > s.done.len() || b.base > s.rev { return false }
+    let i = s.news.len()
+    while i > 0 && s.news[i-1].rev > b.base {
+        i -= 1
+        if s.news[i].reset { return false }
+    }
+    true
+}
+
+priv fn branch_snapshot(s: Session, b: Branch) -> Session fails { Trouble } {
+    let t = Session.new()
+    t.doc = s.doc.clone()
+    t.shelf = s.shelf.clone()
+    let i = s.done.len()
+    while i > b.steps {
+        i -= 1
+        let _ = swap_back(mut t.doc, s.done[i].other)
+    }
+    t.rev = b.base
+    if b.edits.len() > 0 { t.run(b.edits.clone(), b.name, "you", 0, false)? }
+    move t
+}
+
+priv fn branch_push(mut out: Vec<std.json.Value>, commands: std.json.Value) {
+    if commands.is_array() {
+        for i in 0..commands.len() {
+            if commands.at_view(i) is .Some(c) { out.push(c.to_owned()) }
+        }
+    } else { out.push(commands.clone()) }
+}
+
+/// Strip the routing fields on every call back to the shared tool dispatcher.
+/// Merge takes only already staged commands, never a second inline batch.
+priv fn branch_args(v: std.json.Value, requests: [std.json.Value], label: str) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, .. } {
+        for j in 0..keys.len() {
+            let k = keys[j]
+            if k == "branch" || k == "action" { continue }
+            if v.get_view(k) is .Some(x) { out.push(k.clone(), x.to_owned()) }
+        }
+    }
+    if requests.len() > 0 {
+        let items = std.buf.new<std.json.Value>()
+        for q in requests { items.push(q.clone()) }
+        out.push("commands", std.json.Value.List { items: move items })
+        if v.get_view("label") is .None { out.push("label", std.json.Value.Str { value: "Merge $label" }) }
+    }
+    out.finish()
+}
+
+/// Changing a parent, external goal or skin joint changes the result even
+/// without a write to the selected object itself.
+priv fn branch_overlap(d: Doc, id: u32, changed: Set<u32>) -> bool {
+    let cursor = id
+    for _ in 0..d.objects.len() {
+        if cursor == 0 { return false }
+        if changed.contains(cursor) { return true }
+        let .Some(k) = d.index(cursor) else { return false }
+        let o = d.objects[k]
+        if changed.contains(o.reach) { return true }
+        for joint in o.skin { if changed.contains(joint) { return true } }
+        cursor = o.parent
+    }
+    false
+}
+
+/// When two people add parts, the second branch's automatic ids shift.
+/// All links have to follow those ids in the replay. A numeric selector
+/// that happens to point at someone else's new part will fail this check.
+priv fn branch_shift(id: u32, first: u32, by: u32) -> u32 {
+    if id < first { return id }
+    if id > 0xffff_ffff - by { return 0 }
+    id + by
+}
+
+priv fn branch_expected(o: Object, first: u32, by: u32) -> Object {
+    let n = o.clone()
+    n.id = branch_shift(o.id,first,by)
+    n.parent = branch_shift(o.parent,first,by)
+    n.reach = branch_shift(o.reach,first,by)
+    for k in mut n.skin { k = branch_shift(k,first,by) }
+    for p in mut n.pins { p.limb = branch_shift(p.limb,first,by) }
+    move n
+}
+
+priv fn branch_ambiguous(v: std.json.Value, first: u32) -> bool {
+    // Number-valued camera positions, timecodes and constraints are not ids.
+    for name in ["object","other","focus","camera","trail","only"] {
+        if v.get_view(name) is .Some(x) {
+            if (x.as_u64() ?? 0) >= first.to_u64() { return true }
+            if x.is_array() { for i in 0..x.len() {
+                if x.at_view(i) is .Some(q) { if (q.as_u64() ?? 0) >= first.to_u64() { return true } }
+            } }
+        }
+    }
+    false
+}
+
+priv fn branch_preflight(s: Session, b: Branch, args: std.json.Value) fails { Trouble } {
+    if s.doc.next < b.next { fail trouble("shared scene reset, discard and fork again") }
+    let changed = Set.new<u32>()
+    let i = s.news.len()
+    while i > 0 && s.news[i - 1].rev > b.base {
+        i -= 1
+        if s.news[i].settings { fail trouble("shared scene or timeline settings changed, discard and fork again") }
+        for x in s.news[i].ids { let _ = changed.insert(x) }
+    }
+    let prior = branch_snapshot(s,b)?
+    let candidate = Session.new()
+    candidate.doc = s.doc.clone()
+    candidate.shelf = s.shelf.clone()
+    let .Some(batch) = args.get_view("commands") else { fail trouble("nothing staged") }
+    let _ = candidate.run_value(batch.to_owned(),"you",0,false)?
+    if candidate.done.len() != 1 { fail trouble("the draft no longer makes the same edits") }
+    let old = prior.done[0].other
+    let now = candidate.done[0].other
+    let offset = s.doc.next - b.next
+    if offset != 0 && prior.doc.next > b.next {
+        if args.get_view("verify") is .Some(a) { if a.get_view("checks") is .Some(l) {
+            for j in 0..l.len() { if l.at_view(j) is .Some(q) {
+                if branch_ambiguous(q,b.next) { fail trouble("private ids shifted, use names in merge checks") }
+            } }
+        } }
+        if args.get_view("look") is .Some(l) {
+            if branch_ambiguous(l,b.next) { fail trouble("private ids shifted, use names in merge look") }
+        }
+    }
+    // Check both sides, including cascade deletions and indirect writes to
+    // surviving objects whose reach or skin depended on a deleted node.
+    for x in now.objects {
+        if changed.contains(x.id) || branch_overlap(s.doc,x.id,changed) || branch_overlap(candidate.doc,x.id,changed) {
+            fail trouble("branch conflict at #${x.id} since revision ${b.base}. Shared scene unchanged")
+        }
+    }
+    if old.objects.len() != now.objects.len() { fail trouble("the set of affected objects changed, discard and fork again") }
+    for j in 0..old.objects.len() {
+        let id = old.objects[j].id
+        let actual = now.objects[j].id
+        if branch_shift(id,b.next,offset) != actual { fail trouble("branch target changed at #$id. Use names for new objects") }
+        if prior.doc.index(id) is .Some(k) {
+            let .Some(h) = candidate.doc.index(actual) else { fail trouble("branch result missing #$id") }
+            if branch_expected(prior.doc.objects[k],b.next,offset) != candidate.doc.objects[h] {
+                fail trouble("branch result for #$id changed during replay. Check names and placement")
+            }
+        } else if candidate.doc.index(actual) is .Some(_) { fail trouble("branch deletion changed at #$id") }
+    }
+    // Check the board before entering apply so a rejected merge never
+    // queues its commands in the shared apply-again slot.
+    if b.owner != "you" {
+        let ids: Vec<u32> = []
+        for x in now.objects { if x.was is .Some(_) { ids.push(x.id) } }
+        s.guard(b.owner,ids,candidate.done[0].cmds)?
+        s.heed(b.owner,ids)?
+        s.fence(b.owner,ids,candidate.done[0].cmds)?
+    }
+    let facts = prior.doc.facts()
+    facts.next = branch_shift(facts.next,b.next,offset)
+    if facts != candidate.doc.facts() { fail trouble("branch replay changed scene or timeline settings") }
+}
+
+priv fn branch_tool(mut s: Session, mut m: Meshes, tool: str, raw: std.json.Value, who: str, mut errand: Errand) -> Answer fails { Trouble } {
+    let .Some(q) = raw.get_view("branch") else { fail trouble("give the branch a name") }
+    let name = text(q,"branch")?
+    if name.trim() == "" || name.len() > 96 { fail trouble("branch needs a name of 1 to 96 bytes") }
+    let read = tool == "scene" || tool == "look" || tool == "measure"
+    let action = if tool == "history" {
+        let .Some(x) = raw.get_view("action") else { fail trouble("choose fork, stage, inspect, merge or discard") }
+        text(x,"action")?
+    } else if tool == "apply" { "stage" } else if read { "read" } else {
+        fail trouble("branches work on history, scene, look, measure and apply")
+    }
+    if !read {
+        if raw.get_view("again") is .Some(_) || raw.get_view("dry_run") is .Some(_) { fail trouble("omit dry_run and again for private branches") }
+        if action != "stage" && raw.get_view("commands") is .Some(_) { fail trouble("use stage before merging a branch") }
+        if action != "stage" && action != "merge" && (raw.get_view("verify") is .Some(_) || raw.get_view("look") is .Some(_)) {
+            fail trouble("use verify and look on stage or merge")
+        }
+    }
+    let at = branch_at(s,who,name)
+    if action == "fork" {
+        if at is .Some(_) { fail trouble("you already have a branch named $name") }
+        s.branches.push(Branch { owner: who.clone(), name: name.clone(), base: s.rev, steps: s.done.len(), next: s.doc.next })
+        return say("Forked $name at revision ${s.rev}. Stage with apply and branch \"$name\".")
+    }
+    let .Some(i) = at else { fail trouble("you have no branch \"$name\". Use history fork to create it") }
+    if action == "discard" {
+        remove_at(mut s.branches,i)
+        return say("Discarded $name.")
+    }
+    let base = s.branches[i].base
+    if !branch_valid(s,s.branches[i]) { fail trouble("shared history reset since revision $base. Discard $name and fork again") }
+    if action == "inspect" {
+        let b = s.branches[i]
+        return say("$name from revision $base. ${b.edits.len()} staged changes, shared revision ${s.rev}. Use scene with branch \"$name\" for details.")
+    }
+    if read {
+        if tool == "look" && raw.get_view("output") is .Some(_) { fail trouble("branch looks return inline images. Omit output") }
+        if raw.get_view("since") is .Some(_) { fail trouble("since belongs to shared revisions. Omit since for a branch snapshot") }
+        let t = branch_snapshot(s,s.branches[i])?
+        return t.tool_inner(mut m, tool, branch_args(raw,[],""),who,mut errand)?
+    }
+    if action != "stage" && action != "merge" { fail trouble("choose fork, stage, inspect, merge or discard") }
+    if raw.get_view("look") is .Some(l) {
+        if raw.get_view("verify") is .None || !l.is_object() || l.get_view("branch") is .Some(_) || l.get_view("output") is .Some(_) {
+            fail trouble("for branch edits supply verify with an inline look object, or call look separately")
+        }
+    }
+    if action == "stage" {
+        let .Some(batch) = raw.get_view("commands") else { fail trouble("stage needs commands") }
+        let t = branch_snapshot(s,s.branches[i])?
+        let n = t.done.len()
+        let a = t.tool_inner(mut m,"apply",branch_args(raw,[],""),who,mut errand)?
+        if a.bad { return a }
+        if t.done.len() == n { return say("No changes staged on $name.") }
+        for c in t.done[n].cmds { if c is .Restore { .. } { fail trouble("a branch cannot replace the entire scene") } }
+        for c in t.done[n].cmds { s.branches[i].edits.push(c.clone()) }
+        branch_push(mut s.branches[i].requests,batch.to_owned())
+        if !a.json { a.text = "Staged on $name. Shared revision ${s.rev} unchanged.\n${a.text}" }
+        return a
+    }
+    if s.branches[i].edits.len() == 0 { fail trouble("nothing staged on $name") }
+    let opts = branch_args(raw,s.branches[i].requests,name)
+    branch_preflight(s,s.branches[i],opts)?
+    let revision = s.rev
+    let answer = s.tool_inner(mut m,"apply",opts,who,mut errand)?
+    if !answer.bad && s.rev > revision { remove_at(mut s.branches,i) }
+    answer
+}

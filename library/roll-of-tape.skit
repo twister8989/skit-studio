@@ -1,0 +1,4 @@
+{"part":{"name":"Roll of tape","kind":"model","about":"Roll of brown tape","tags":["sticky","office"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.09,0.0209,0.09],"count":1},"skit":1,"name":"Roll of tape","next":3,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Roll of tape","kind":"group"},
+{"id":2,"name":"Tape roll shape","kind":"shape","shape":"lathe","profile":[[0.27,0],[0.43,0],[0.43,0.2],[0.27,0.2],[0.27,0]],"parent":1,"pos":[-0.0,7.7971196e-10,-0.0],"scale":[0.10465117,0.10465117,0.10465117],"size":[0.86,0.2,0.86],"center":[0,0.1,0],"color":"#9c7a45","rough":0.35}
+]}

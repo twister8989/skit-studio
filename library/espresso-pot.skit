@@ -1,0 +1,12 @@
+{"part":{"name":"Espresso pot","kind":"model","about":"Octagonal stovetop coffee maker with a dark grip and pressure valve","tags":["coffee","moka","kitchen","kettle","brewer","italian"],"by":"Made by AI agents in Skit","license":"CC0","size":[0.1737,0.192,0.1072],"count":9},"skit":1,"name":"Espresso pot","next":11,"length":5,"ground":true,"objects":[
+{"id":1,"name":"Espresso pot","kind":"group"},
+{"id":2,"name":"Espresso pot body","kind":"group","parent":1,"pos":[0.0115768155,-0.0,-0.0],"scale":[0.99224806,0.99224806,0.99224806]},
+{"id":3,"name":"Espresso pot boiler","kind":"shape","shape":"lathe","profile":[[0,0],[0.049,0],[0.052,0.006],[0.038,0.078],[0,0.078]],"sides":8,"parent":2,"size":[0.104,0.078,0.104],"center":[0,0.039,0],"color":"#97a4a4","rough":0.31,"metal":0.91},
+{"id":4,"name":"Espresso pot gasket","kind":"shape","shape":"cylinder","steps":[{"bevel":0.001}],"parent":2,"pos":[0,0.08,0],"size":[0.079,0.009,0.079],"color":"#1d2225"},
+{"id":5,"name":"Espresso pot pot","kind":"shape","shape":"lathe","profile":[[0,0.082],[0.038,0.082],[0.053,0.16],[0.052,0.168],[0,0.168]],"sides":8,"parent":2,"size":[0.106,0.085999995,0.106],"center":[0,0.125,0],"color":"#bac3c1","rough":0.26,"metal":0.8},
+{"id":6,"name":"Espresso pot lid","kind":"shape","shape":"lathe","profile":[[0,0.168],[0.054,0.168],[0.054,0.172],[0.012,0.181],[0,0.181]],"sides":8,"parent":2,"size":[0.108,0.012999997,0.108],"center":[0,0.17449999,0],"color":"#929d9d","rough":0.3,"metal":0.83},
+{"id":7,"name":"Espresso pot knob","kind":"shape","shape":"cylinder","steps":[{"bevel":0.003}],"parent":2,"pos":[0,0.185,0],"size":[0.022,0.017,0.022],"color":"#222327"},
+{"id":8,"name":"Espresso pot grip","kind":"shape","shape":"sweep","path":[[-0.043,0.154,0],[-0.085,0.148,0],[-0.09,0.132,0],[-0.068,0.062,0]],"thick":0.015,"sides":12,"curve":true,"parent":2,"size":[0.056993168,0.101796925,0.015],"center":[-0.07069529,0.110558614,0],"color":"#242323","rough":0.49},
+{"id":9,"name":"Espresso pot valve","kind":"shape","shape":"cylinder","steps":[{"bevel":0.002}],"parent":2,"pos":[0,0.058,0.04],"turn":[90,0,0],"size":[0.015,0.011,0.015],"color":"#d3a054","rough":0.32,"metal":0.81},
+{"id":10,"name":"Espresso pot beak","kind":"shape","shape":"outline","outline":[[0.039,0.117],[0.077,0.166],[0.048,0.163],[0.042,0.143]],"depth":0.026,"steps":[{"bevel":0.002}],"parent":2,"size":[0.038,0.048999995,0.026],"center":[0.058,0.1415,0],"color":"#9eaaaa","rough":0.27,"metal":0.84}
+]}

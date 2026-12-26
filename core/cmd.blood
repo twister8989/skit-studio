@@ -1,0 +1,539 @@
+/// Every change to a scene is one of these. People, scripts and agents all go through them.
+namespace studio
+
+/// The fields an edit may change. `None` leaves a field alone.
+@derive(Eq)
+pub struct Patch {
+    pub name: Option<str> = .None
+    pub parent: Option<u32> = .None
+    pub shape: Option<u32> = .None
+    pub made: Option<str> = .None
+    pub pos: Option<math.Vec3> = .None
+    pub turn: Option<math.Vec3> = .None
+    pub scale: Option<math.Vec3> = .None
+    pub size: Option<math.Vec3> = .None
+    pub center: Option<math.Vec3> = .None
+    pub color: Option<u32> = .None
+    pub rough: Option<f32> = .None
+    pub metal: Option<f32> = .None
+    pub glow: Option<f32> = .None
+    pub fov: Option<f32> = .None
+    pub hidden: Option<bool> = .None
+    pub decor: Option<bool> = .None
+    pub reach: Option<u32> = .None
+    pub while_: Option<math.Vec3> = .None
+    pub bend: Option<math.Vec3> = .None
+    pub skin: Option<Vec<u32>> = .None
+}
+
+@derive(Eq)
+pub enum Cmd {
+    Add(Object)
+    Edit { id: u32, patch: Patch }
+    Key { id: u32, ch: u8, key: studio.Key }
+    /// `t` below zero clears the whole channel.
+    Unkey { id: u32, ch: u8, t: f32 }
+    /// Holds a limb's end in place; it replaces pins it overlaps.
+    Pin { id: u32, pin: studio.Pin }
+    /// Lets go during the stretch `from` to `to`; the rest of a longer pin stays.
+    Unpin { id: u32, from: f32, to: f32 }
+    Delete { id: u32 }
+    Scene { name: Option<str>, length: Option<f32>, ground: Option<bool>, light: Option<studio.Light> }
+    /// Names a stretch of time. `to` at or before `from` removes the name.
+    Clip { name: str, from: f32, to: f32 }
+    /// Names a moment. `t` below zero removes the name.
+    Beat { name: str, t: f32 }
+    /// Puts whole objects back; used to return to a checkpoint.
+    Restore { next: u32, put: Vec<Object>, gone: Vec<u32> }
+}
+
+/// What a command could not do, and what to do about it.
+pub struct Trouble {
+    pub msg: str
+}
+
+/// One object as it was, or `None` if it did not exist.
+@derive(Eq)
+pub struct Saved {
+    pub id: u32
+    pub was: Option<Object>
+}
+
+/// The scene's own settings.
+@derive(Eq)
+pub struct Facts {
+    pub name: str
+    pub next: u32
+    pub length: f32
+    pub ground: bool
+    pub light: studio.Light
+    pub clips: Vec<Clip>
+    pub beats: Vec<Beat>
+}
+
+pub fn Doc.facts(d: Doc) -> Facts {
+    Facts { name: d.name.clone(), next: d.next, length: d.length, ground: d.ground, light: d.light, clips: d.clips.clone(), beats: d.beats.clone() }
+}
+pub fn Doc.set_facts(mut d: Doc, f: Facts) {
+    d.name = f.name.clone()
+    d.next = f.next
+    d.length = f.length
+    d.ground = f.ground
+    d.light = f.light
+    d.clips = f.clips.clone()
+    d.beats = f.beats.clone()
+}
+
+/// Everything needed to take a change back.
+pub struct Before {
+    pub facts: Facts
+    pub objects: Vec<Saved>
+}
+
+/// Remembers an object the first time a step touches it.
+priv fn keep(d: Doc, mut b: Before, id: u32) {
+    for s in b.objects { if s.id == id { return } }
+    let was: Option<Object> = match d.index(id) {
+        .Some(i) => .Some(d.objects[i].clone()),
+        .None => .None,
+    }
+    b.objects.push(Saved { id, was: move was })
+}
+
+/// Swaps the saved state back in and hands back what it replaced.
+pub fn swap_back(mut d: Doc, b: Before) -> Before {
+    let now = Before { facts: d.facts(), objects: [] }
+    for s in b.objects { keep(d, mut now, s.id) }
+    for s in b.objects {
+        match s.was {
+            .Some(o) => d.put(o.clone()),
+            .None => d.drop(s.id),
+        }
+    }
+    d.set_facts(b.facts)
+    now
+}
+
+/// Names are unique, so an agent can use them safely: a second "Cube" becomes "Cube 2".
+pub fn Doc.free_name(d: Doc, want: str, me: u32) -> str {
+    // One look through the names finds which numbers are taken.
+    let taken: Vec<u64> = []
+    let plain = false
+    for o in d.objects {
+        if o.id == me || !o.name.starts_with(want) { continue }
+        if o.name.len() == want.len() { plain = true; continue }
+        if o.name.byte(want.len()) != ' ' { continue }
+        let n = std.num.parse_u64(o.name[want.len() + 1..o.name.len()]) ?? 0
+        if n > 1 { taken.push(n) }
+    }
+    if !plain { return want.clone() }
+    taken.sort()
+    let n: u64 = 2
+    for t in taken { if t == n { n += 1 } }
+    "$want $n"
+}
+
+/// A field with keys ignores its resting value, which would look like the edit did nothing.
+priv fn stuck(o: Object, p: Patch) fails { Trouble } {
+    let clash: str = ""
+    for k in o.tracks {
+        // Only the axes that really change matter.
+        if k.ch < 3 { if p.pos is .Some(v) { if differs(v, o.pos, k.ch) { clash = "pos" } } }
+        if k.ch >= 3 && k.ch < 6 { if p.turn is .Some(v) { if differs(v, o.turn, k.ch - 3) { clash = "turn" } } }
+        if k.ch >= 6 && k.ch < 9 && p.scale is .Some(_) { clash = "scale" }
+        if k.ch == 9 && p.fov is .Some(_) { clash = "fov" }
+        if k.ch == 10 && p.glow is .Some(_) { clash = "glow" }
+    }
+    if clash != "" {
+        fail Trouble { msg: "\"${o.name}\" is animated, so changing its resting \"$clash\" would do nothing. Use {\"op\": \"key\", \"time\": ..., \"$clash\": [...]}, or clear the keys first with {\"op\": \"unkey\", \"channel\": \"$clash\"}" }
+    }
+}
+
+priv fn differs(a: math.Vec3, b: math.Vec3, axis: u8) -> bool { if axis == 0 { a.x != b.x } else if axis == 1 { a.y != b.y } else { a.z != b.z } }
+
+priv fn missing(id: u32) -> Trouble { Trouble { msg: "there is no object #$id any more. Ask for the scene again to see current ids" } }
+
+/// Carries out one command. `b` collects what it touched. On failure the scene may be half changed:
+/// the caller swaps `b` back.
+pub fn apply(mut d: Doc, c: Cmd, mut b: Before) fails { Trouble } {
+    match c {
+        .Add(o) => {
+            let made = o.clone()
+            made.bake()?
+            if made.id == 0 { made.id = d.next }
+            if d.index(made.id) is .Some(_) { fail Trouble { msg: "id ${made.id} is already in use" } }
+            if made.parent != 0 && d.index(made.parent) is .None { fail missing(made.parent) }
+            keep(d, mut b, made.id)
+            made.name = d.free_name(if made.name == "" { "Object" } else { made.name }, made.id)
+            if made.id >= d.next { d.next = made.id + 1 }
+            d.put(move made)
+        }
+        .Edit { id, patch } => {
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            stuck(d.objects[i], patch)?
+            keep(d, mut b, id)
+            if patch.name is .Some(n) {
+                if n.trim() == "" { fail Trouble { msg: "a name can't be empty" } }
+                let fresh = d.free_name(n, id)
+                d.objects[i].name = move fresh
+            }
+            if patch.parent is .Some(p) {
+                if p != 0 {
+                    if d.index(p) is .None { fail missing(p) }
+                    if p == id || d.below(id).contains(p) {
+                        fail Trouble { msg: "\"${d.objects[i].name}\" can't go inside itself or its own child" }
+                    }
+                }
+                d.objects[i].parent = p
+            }
+            if patch.shape is .Some(v) { d.objects[i].shape = v }
+            if patch.pos is .Some(v) { d.objects[i].pos = v }
+            if patch.turn is .Some(v) { d.objects[i].turn = v }
+            if patch.scale is .Some(v) { d.objects[i].scale = v }
+            if patch.size is .Some(v) { d.objects[i].size = v }
+            if patch.center is .Some(v) { d.objects[i].center = v }
+            if patch.color is .Some(v) { d.objects[i].color = v }
+            if patch.rough is .Some(v) { d.objects[i].rough = v }
+            if patch.metal is .Some(v) { d.objects[i].metal = v }
+            if patch.glow is .Some(v) { d.objects[i].glow = v }
+            if patch.fov is .Some(v) { d.objects[i].fov = v }
+            if patch.hidden is .Some(v) { d.objects[i].hidden = v }
+            if patch.decor is .Some(v) { d.objects[i].decor = v }
+            if patch.bend is .Some(v) { d.objects[i].bend = v }
+            if patch.skin is .Some(v) {
+                if d.objects[i].kind != .Shape { fail Trouble { msg: "\"${d.objects[i].name}\" has no surface to bend; only a shape can have a skin" } }
+                for x in v { if d.index(x) is .None { fail missing(x) }; if x == id { fail Trouble { msg: "a shape can't be its own joint" } } }
+                d.objects[i].skin = v.clone()
+            }
+            if patch.while_ is .Some(v) { d.objects[i].while_ = v }
+            if patch.reach is .Some(v) {
+                if v != 0 {
+                    let .Some(g) = d.index(v) else { fail missing(v) }
+                    let (top, _) = limb_of(d, i, 0)
+                    if top == 0 { fail Trouble { msg: "\"${d.objects[i].name}\" isn't on a limb: it needs a joint above it that can turn, such as an arm group" } }
+                    if inside(d, g, top) { fail Trouble { msg: "\"${d.objects[g].name}\" is part of the same limb, so it can't be what the limb reaches for" } }
+                }
+                d.objects[i].reach = v
+            }
+            if patch.made is .Some(v) { d.objects[i].made = v.clone() }
+            if patch.made is .Some(_) || ((patch.shape is .Some(_) || patch.size is .Some(_)) && d.objects[i].cast != 0) || patch.shape is .Some(_) { d.objects[i].bake()? }
+        }
+        .Key { id, ch, key } => {
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            if key.t < 0.0 { fail Trouble { msg: "time can't be below 0" } }
+            keep(d, mut b, id)
+            d.objects[i].set_key(ch, key)
+            if key.t > d.length { d.length = key.t }
+        }
+        .Unkey { id, ch, t } => {
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            keep(d, mut b, id)
+            let k: u64 = 0
+            let hit = false
+            while k < d.objects[i].tracks.len() {
+                if d.objects[i].tracks[k].ch != ch {
+                    k += 1
+                    continue
+                }
+                if t < 0.0 {
+                    hit = true
+                    d.objects[i].tracks[k].keys.clear()
+                } else {
+                    let j: u64 = 0
+                    while j < d.objects[i].tracks[k].keys.len() {
+                        if std.f32.abs(d.objects[i].tracks[k].keys[j].t - t) <= 0.0005 {
+                            remove_at(mut d.objects[i].tracks[k].keys, j)
+                            hit = true
+                        } else { j += 1 }
+                    }
+                }
+                if d.objects[i].tracks[k].keys.len() == 0 { remove_at(mut d.objects[i].tracks, k) } else { k += 1 }
+            }
+            if !hit {
+                fail Trouble { msg: "\"${d.objects[i].name}\" has no ${CHANNELS[ch.to_u64()]} key there" }
+            }
+        }
+        .Pin { id, pin } => {
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            if pin.to < pin.from || pin.from < 0.0 { fail Trouble { msg: "a pin's \"to\" must come after its \"from\"" } }
+            let (top, _) = limb_of(d, i, pin.limb)
+            if top == 0 { fail Trouble { msg: "\"${d.objects[i].name}\" isn't on a limb: it needs a joint above it that can turn, such as a leg group" } }
+            keep(d, mut b, id)
+            clear_pins(mut d.objects[i], pin.from, pin.to)
+            let k: u64 = 0
+            while k < d.objects[i].pins.len() && d.objects[i].pins[k].from < pin.from { k += 1 }
+            insert_at(mut d.objects[i].pins, k, pin)
+            if pin.to > d.length { d.length = pin.to }
+        }
+        .Unpin { id, from, to } => {
+            let .Some(i) = d.index(id) else { fail missing(id) }
+            keep(d, mut b, id)
+            if trim_pins(mut d.objects[i], from, to) == 0 { fail Trouble { msg: "\"${d.objects[i].name}\" has no pins there" } }
+        }
+        .Delete { id } => {
+            if d.index(id) is .None { fail missing(id) }
+            let all = d.below(id)
+            all.push(id)
+            // Nothing goes on reaching for, or bending with, something that is gone.
+            for i in 0..d.objects.len() {
+                let o = d.objects[i]
+                if all.contains(o.id) { continue }
+                let soft = false
+                for j in o.skin { if all.contains(j) { soft = true } }
+                if !soft && (o.reach == 0 || !all.contains(o.reach)) { continue }
+                keep(d, mut b, o.id)
+                if d.objects[i].reach != 0 && all.contains(d.objects[i].reach) { d.objects[i].reach = 0 }
+                if soft {
+                    let left: Vec<u32> = []
+                    for j in d.objects[i].skin { if !all.contains(j) { left.push(j) } }
+                    d.objects[i].skin = move left
+                }
+            }
+            for x in all {
+                keep(d, mut b, x)
+                d.drop(x)
+            }
+        }
+        .Scene { name, length, ground, light } => {
+            if name is .Some(n) { d.name = n.clone() }
+            if length is .Some(l) {
+                if l < 0.1 || l > 3600.0 { fail Trouble { msg: "length must be between 0.1 and 3600 seconds" } }
+                d.length = l
+            }
+            if ground is .Some(g) { d.ground = g }
+            if light is .Some(l) { d.light = l }
+        }
+        .Clip { name, from, to } => {
+            if name.trim() == "" { fail Trouble { msg: "a clip needs a name, like \"walk\"" } }
+            let k: u64 = 0
+            while k < d.clips.len() { if d.clips[k].name == name { remove_at(mut d.clips, k) } else { k += 1 } }
+            if to > from {
+                if from < 0.0 { fail Trouble { msg: "a clip can't start before 0" } }
+                d.clips.push(Clip { name: name.clone(), from, to })
+                if to > d.length { d.length = to }
+            }
+        }
+        .Beat { name, t } => {
+            if name.trim() == "" { fail Trouble { msg: "a beat needs a name, like \"face lands\"" } }
+            let k: u64 = 0
+            while k < d.beats.len() { if d.beats[k].name == name { remove_at(mut d.beats, k) } else { k += 1 } }
+            if t >= 0.0 {
+                k = 0
+                while k < d.beats.len() && d.beats[k].t <= t { k += 1 }
+                insert_at(mut d.beats, k, Beat { name: name.clone(), t })
+                if t > d.length { d.length = t }
+            }
+        }
+        .Restore { next, put, gone } => {
+            for x in gone {
+                keep(d, mut b, x)
+                d.drop(x)
+            }
+            for o in put {
+                keep(d, mut b, o.id)
+                d.put(o.clone())
+            }
+            if next > d.next { d.next = next }
+        }
+    }
+}
+
+/// Lets go between two times. A pin that runs on past either end keeps the rest.
+priv fn trim_pins(mut o: Object, from: f32, to: f32) -> u32 {
+    let n: u32 = 0
+    let out: Vec<Pin> = []
+    for p in o.pins {
+        if p.from > to + 0.0005 || p.to < from - 0.0005 || (p.to > p.from && (p.from >= to || p.to <= from)) { out.push(p); continue }
+        n += 1
+        if p.from < from - 0.0005 { let a = p; a.to = from; out.push(a) }
+        if p.to > to + 0.0005 { let b = p; b.from = to; out.push(b) }
+    }
+    o.pins = move out
+    n
+}
+
+priv fn clear_pins(mut o: Object, from: f32, to: f32) -> u32 {
+    let n: u32 = 0
+    let k: u64 = 0
+    while k < o.pins.len() {
+        if o.pins[k].from < to - 0.0005 && o.pins[k].to > from + 0.0005 || (o.pins[k].from >= from - 0.0005 && o.pins[k].to <= to + 0.0005) {
+            remove_at(mut o.pins, k)
+            n += 1
+        } else { k += 1 }
+    }
+    n
+}
+
+// ── History ─────────────────────────────────────────────────────────────────────────────────
+
+/// One undoable step: a batch of commands that went in together.
+pub struct Step {
+    pub label: str
+    pub who: str
+    pub cmds: Vec<Cmd>
+    pub other: Before
+    /// Steps with the same non-zero group fold into one, so a drag is a single undo.
+    pub group: u32
+}
+
+pub struct Mark {
+    pub name: str
+    pub doc: Doc
+}
+
+pub struct Session {
+    pub doc: Doc
+    pub done: Vec<Step>
+    pub undone: Vec<Step>
+    pub marks: Vec<Mark>
+    /// Private command logs. Folded into ordinary undoable steps only on merge.
+    pub branches: Vec<Branch> = []
+    /// Goes up with every change, so a viewer knows when to redraw.
+    pub rev: u64
+    /// Bounded frame-zero warnings from the last normal apply.
+    pub checked: u64 = 0
+    pub issues: Vec<str> = []
+    /// Everything that has happened, for telling each worker what the others did.
+    pub news: Vec<News> = []
+    pub crew: Vec<Hand> = []
+    pub board: Board = Board { posts: [], jobs: [] }
+    /// Parts to build with.
+    pub shelf: Shelf = Shelf { parts: [], told: [] }
+    /// The last batch each one had turned back, ready to run again.
+    pub held: Vec<(str, str)> = []
+    /// What the one sending a batch calls it.
+    pub title: str = ""
+    /// They have seen why it was turned back and want it anyway.
+    pub sure: bool = false
+    /// Things worth telling whoever sent the last batch.
+    pub notes: Vec<str> = []
+    /// New objects from the last batch whose names were taken: what was asked for, and what they got.
+    pub renamed: Vec<(str, str)> = []
+    pub query_rev: u64 = 0
+    pub queries: Vec<QueryMemo> = []
+    pub watches: Vec<Watch> = []
+}
+
+pub fn Session.new() -> Session { Session { doc: Doc.new(), done: [], undone: [], marks: [], rev: 1 } }
+
+/// Steps back to where a drag began, and hands back how to return.
+pub fn Session.unfold(mut s: Session, group: u32) -> Option<Before> {
+    let n = s.done.len()
+    if group == 0 || n == 0 || s.done[n - 1].group != group { return .None }
+    .Some(swap_back(mut s.doc, s.done[n - 1].other))
+}
+
+/// Applies a batch as one step. All of it happens, or none of it.
+pub fn Session.run(mut s: Session, move cmds: Vec<Cmd>, label: str, who: str, group: u32, dry: bool) fails { Trouble } {
+    // A continued drag starts again from where the drag began.
+    let latest: Option<Before> = if dry { .None } else { s.unfold(group) }
+    let b = Before { facts: s.doc.facts(), objects: [] }
+    let bad: Option<Trouble> = try {
+        for c in cmds { apply(mut s.doc, c, mut b)? }
+        Option<Trouble>.None
+    } catch { Trouble { msg } => Option.Some(Trouble { msg }) }
+    if bad is .Some(t) {
+        let _ = swap_back(mut s.doc, b)
+        if latest is .Some(l) { let _ = swap_back(mut s.doc, l) }
+        fail Trouble { msg: t.msg.clone() }
+    }
+    if dry {
+        let _ = swap_back(mut s.doc, b)
+        return
+    }
+    s.record(move cmds, move b, label, who, group, latest is .Some(_))
+}
+
+/// Both typed batches and JSON batches have already applied their commands at this point.
+pub fn Session.record(mut s: Session, move cmds: Vec<Cmd>, move b: Before, label: str, who: str, group: u32, folded: bool) {
+    if folded { s.done.truncate(s.done.len() - 1) }
+    s.undone.clear()
+    let ids: Vec<u32> = []
+    let spans: Vec<(f32, f32)> = []
+    let adds = true
+    let reset = folded
+    let settings = s.doc.length != b.facts.length
+    for c in cmds {
+        if !(c is .Add(_)) { adds = false }
+        if c is .Restore { .. } { reset = true; break }
+        if c is .Beat { .. } || c is .Clip { .. } || c is .Scene { .. } { settings = true }
+    }
+    for x in b.objects {
+        ids.push(x.id)
+        spans.push(if adds { ALWAYS } else { span_of(cmds, x.id) })
+    }
+    s.rev += 1
+    // A drag is one piece of news, however many steps it takes.
+    if folded && s.news.len() > 0 {
+        let last = s.news.len() - 1
+        s.news[last].rev = s.rev
+        s.news[last].reset = true
+        s.news[last].ids = move ids
+        s.news[last].spans = move spans
+    } else {
+        s.news.push(News { rev: s.rev, reset, settings, who: who.clone(), text: label.clone(), ids: move ids, spans: move spans })
+    }
+    s.done.push(Step { label: label.clone(), who: who.clone(), cmds: move cmds, other: move b, group })
+}
+
+pub fn Session.undo(mut s: Session) -> bool {
+    let .Some(step) = (try s.done.pop()).ok() else { return false }
+    step.other = swap_back(mut s.doc, step.other)
+    let ids: Vec<u32> = []
+    for x in step.other.objects { ids.push(x.id) }
+    s.rev += 1
+    s.tell("you", "Undo ${step.label}", ids)
+    s.undone.push(move step)
+    true
+}
+
+pub fn Session.redo(mut s: Session) -> bool {
+    let .Some(step) = (try s.undone.pop()).ok() else { return false }
+    step.other = swap_back(mut s.doc, step.other)
+    let ids: Vec<u32> = []
+    for x in step.other.objects { ids.push(x.id) }
+    s.rev += 1
+    s.tell("you", "Redo ${step.label}", ids)
+    s.done.push(move step)
+    true
+}
+
+/// Remembers the scene as it is now under a name.
+pub fn Session.mark(mut s: Session, name: str) {
+    let i: u64 = 0
+    while i < s.marks.len() {
+        if s.marks[i].name == name { remove_at(mut s.marks, i) } else { i += 1 }
+    }
+    s.marks.push(Mark { name: name.clone(), doc: s.doc.clone() })
+}
+
+/// The commands that turn scene `a` into scene `b`.
+pub fn between(a: Doc, b: Doc) -> Vec<Cmd> {
+    let put: Vec<Object> = []
+    let gone: Vec<u32> = []
+    for o in a.objects { if b.index(o.id) is .None { gone.push(o.id) } }
+    for o in b.objects {
+        let same = match a.index(o.id) {
+            .Some(i) => a.objects[i] == o,
+            .None => false,
+        }
+        if !same { put.push(o.clone()) }
+    }
+    let out: Vec<Cmd> = []
+    if put.len() > 0 || gone.len() > 0 { out.push(Cmd.Restore { next: b.next, put: move put, gone: move gone }) }
+    for c in a.clips {
+        let kept = false
+        for e in b.clips { if e.name == c.name { kept = true } }
+        if !kept { out.push(Cmd.Clip { name: c.name.clone(), from: 0.0, to: 0.0 }) }
+    }
+    if a.clips != b.clips { for c in b.clips { out.push(Cmd.Clip { name: c.name.clone(), from: c.from, to: c.to }) } }
+    // These are literal beat times. Restored objects already have the right keys and pins.
+    if a.beats != b.beats {
+        for beat in a.beats { out.push(Cmd.Beat { name: beat.name.clone(), t: -1.0 }) }
+        for beat in b.beats { out.push(Cmd.Beat { name: beat.name.clone(), t: beat.t }) }
+    }
+    if a.name != b.name || a.length != b.length || a.ground != b.ground || a.light != b.light {
+        out.push(Cmd.Scene { name: .Some(b.name.clone()), length: .Some(b.length), ground: .Some(b.ground), light: .Some(b.light) })
+    }
+    out
+}

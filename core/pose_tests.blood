@@ -1,0 +1,136 @@
+namespace studio
+
+test "pose samples animated subtrees in the requested column and time order" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Lift"},
+        {"op":"add","shape":"box","name":"Left","parent":"Lift","pos":[-1,0.62346,0]},
+        {"op":"add","shape":"box","name":"Right","parent":"Lift","pos":[1,1,0]},
+        {"op":"beat","name":"pass","time":1},
+        {"op":"key","object":"Lift","time":0,"pos.y":0,"ease":"linear"},
+        {"op":"key","object":"Lift","time":2,"pos.y":2}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "measure", r#"{"what":"pose","objects":[3,"Lift"],"times":["pass + 0.5",0,"pass","pass - 0.5",1.5,7]}"#)
+    assert !a.bad && a.text == "[[1.5,2,1.6235],[0,0.5,0.1235],[1,1.5,1.1235],[0.5,1,0.6235],[1.5,2,1.6235],[7,2.5,2.1235]]"
+}
+
+test "pose gives world bounds and pivots under a rotated and scaled parent" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Rack","pos":[10,3,-2],"turn":[0,0,90],"scale":[2,1,1]},
+        {"op":"add","shape":"box","name":"Tip","parent":"Rack","pos":[1,2,3],"size":[1,2,4],"origin":"bottom"},
+        {"op":"add","shape":"box","name":"Base","parent":"Rack","pos":[-1,0,0]}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "measure", r#"{"what":"pose","field":"bounds","objects":["Tip","Rack"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,[6,4,-1,8,6,3],[6,0,-2.5,10.5,6,3]]]"
+    a = ask(mut s, "measure", r#"{"what":"pose","field":"position","object":1,"objects":[2,"Rack"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,[8,5,1],[10,3,-2]]]"
+}
+
+test "pose prefixes match visible shape names while exact selectors include descendants" {
+    let s = Session.new()
+    let _ = s.run_json(r#"[
+        {"op":"add","shape":"group","name":"Toe rig"},
+        {"op":"add","shape":"box","name":"Toe L","parent":"Toe rig","pos":[-1,2,0]},
+        {"op":"add","shape":"box","name":"Heel","parent":"Toe L","pos":[0,-3,2]},
+        {"op":"add","shape":"box","name":"Toe R","parent":"Toe rig","pos":[1,1,0],"decor":true},
+        {"op":"add","shape":"box","name":"Toe hidden","parent":"Toe rig","pos":[0,-5,0],"hidden":true},
+        {"op":"add","shape":"group","name":"Spare","parent":"Toe rig","hidden":true},
+        {"op":"add","shape":"box","name":"Toe spare","parent":"Spare","pos":[0,-6,0]},
+        {"op":"add","shape":"box","name":"Toe outside","pos":[0,-7,0]}
+    ]"#, "agent", 0, false)?
+    let a = ask(mut s, "measure", r#"{"what":"pose","object":"Toe rig","objects":["Toe*","Toe L",["Missing*","Toe*"]],"field":"min_y","times":[0]}"#)
+    assert !a.bad && a.text == "[[0,0.5,-1.5,0.5]]"
+    a = ask(mut s, "measure", r#"{"what":"pose","object":1,"objects":[["Toe*",3]],"field":"bounds","times":[0]}"#)
+    assert !a.bad && a.text == "[[0,[-1.5,-1.5,-0.5,1.5,2.5,2.5]]]"
+    a = ask(mut s, "measure", r#"{"what":"pose","objects":["Toe*"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,-7.5]]"
+    for selector in ["Toe hidden", "Toe spare", "Toe outside", "Missing*"] {
+        a = ask(mut s, "measure", "{\"what\":\"pose\",\"object\":1,\"objects\":[\"$selector\"],\"times\":[0]}")
+        assert a.bad
+    }
+}
+
+test "pose resolves trial objects in private and leaves the session unchanged" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","shape":"box","name":"Box"}"#, "agent", 0, false)?
+    let was = s.doc.clone()
+    let rev = s.rev
+    let a = ask(mut s, "measure", r#"{"what":"pose","objects":["Box","Trial"],"times":[0],"try":[
+        {"op":"move","object":"Box","by":[0,3,0]},
+        {"op":"add","shape":"box","name":"Trial","parent":"Box","pos":[0,2,0]}
+    ]}"#)
+    assert !a.bad && a.text == "[[0,2.5,4.5]]"
+    a = ask(mut s, "measure", r#"{"what":"pose","objects":["Box"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,-0.5]]"
+    assert s.doc == was && s.rev == rev && s.done.len() == 1
+}
+
+test "pose keeps JSON clean and leaves unread edits and mail for the next call" {
+    let s = Session.new()
+    let a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"add","shape":"box","name":"Box"}]}"#)
+    assert !a.bad
+    a = ask(mut s, "scene", r#"{"who":"Ben"}"#)
+    let ben = s.hand("Ben")
+    let seen = s.crew[ben].seen
+    s.rest("Ben")
+    a = ask(mut s, "apply", r#"{"who":"Ana","commands":[{"op":"move","object":"Box","by":[0,1,0]}]}"#)
+    assert !a.bad
+    a = ask(mut s, "board", r#"{"who":"Ana","action":"post","to":"Ben","text":"Check the lift"}"#)
+    assert !a.bad
+    a = ask(mut s, "measure", r#"{"who":"Ben","what":"pose","objects":["Box"],"times":[0]}"#)
+    assert !a.bad && a.text == "[[0,0.5]]"
+    assert !s.crew[ben].idle && s.crew[ben].seen == seen && s.has_mail("Ben")
+    a = ask(mut s, "apply", r#"{"who":"Ben","commands":[{"op":"move","object":"Box","by":[1,0,0]}]}"#)
+    assert a.bad && a.text.contains("since you last looked") && s.doc.objects[0].pos.x == 0.0
+    assert a.text.contains("Check the lift") && a.text.contains("Since you last looked") && !s.has_mail("Ben")
+}
+
+test "pose rejects missing or malformed lists, fields and selectors" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","shape":"box","name":"Box"}"#, "agent", 0, false)?
+    for args in [
+        r#""times":[0]"#, r#""objects":[1]"#, r#""objects":[],"times":[0]"#, r#""objects":"Box","times":[0]"#,
+        r#""objects":[1],"times":[]"#, r#""objects":[1],"times":2"#, r#""objects":[1],"times":[0,-1]"#,
+        r#""objects":[1],"times":[true]"#, r#""objects":[1],"times":[1e100]"#, r#""objects":[1],"times":["typo"]"#,
+        r#""objects":[1],"times":[0],"field":"min_z""#, r#""objects":[1],"times":[0],"field":false"#,
+        r#""objects":[1.5],"times":[0]"#, r#""objects":[4294967297],"times":[0]"#, r#""objects":[0],"times":[0]"#,
+        r#""objects":[1],"times":[0],"steps":1"#, r#""objects":[1],"times":[0],"time":1"#,
+        r#""objects":[1,"Missing"],"times":[0]"#, r#""objects":[[]],"times":[0]"#, r#""objects":[[[1]]],"times":[0]"#,
+        r#""objects":["B*"],"times":[0],"field":"position""#, r#""objects":[[1]],"times":[0],"field":"position""#
+    ] {
+        let a = ask(mut s, "measure", "{\"what\":\"pose\",$args}")
+        assert a.bad
+    }
+}
+
+test "pose accepts each list limit and rejects excess entries without truncating" {
+    let s = Session.new()
+    let _ = s.run_json(r#"{"op":"add","shape":"box","name":"Box"}"#, "agent", 0, false)?
+    let times = std.text.repeat("0,", 240)
+    let columns = std.text.repeat("1,", 31)
+    let members = std.text.repeat("1,", 15)
+    let a = ask(mut s, "measure", "{\"what\":\"pose\",\"objects\":[${columns}[${members}1]],\"times\":[${times}0]}")
+    let row = "[0${std.text.repeat(",-0.5", 32)}]"
+    assert !a.bad && a.text == "[${std.text.repeat("$row,", 240)}$row]"
+    for args in ["\"objects\":[1],\"times\":[${times}0,0]", "\"objects\":[${columns}1,1],\"times\":[0]", "\"objects\":[[${members}1,1]],\"times\":[0]"] {
+        a = ask(mut s, "measure", "{\"what\":\"pose\",$args}")
+        assert a.bad
+    }
+}
+
+test "pose heights follow deformed skin bounds" {
+    let s = Session.new()
+    let _ = s.run_json(SOFT, "test", 0, false)?
+    let _ = s.run_json(r#"[
+        {"op":"key","object":"Hips","time":0},
+        {"op":"key","object":"Hips","time":1,"pos.y":1.6}
+    ]"#, "test", 0, false)?
+    let w: Vec<math.Transform> = []
+    s.doc.worlds(1.0, mut w)
+    let i = s.doc.objects.len() - 1
+    let y = box_of(s.doc, i, w).min.y
+    assert y > 0.5
+    let a = ask(mut s, "measure", r#"{"what":"pose","objects":["Body","B*"],"times":[1]}"#)
+    assert a.json && a.text == "[[1,${short(y)},${short(y)}]]"
+}
